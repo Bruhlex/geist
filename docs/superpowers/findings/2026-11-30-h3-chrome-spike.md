@@ -50,7 +50,7 @@ request headers.
   `openssl x509 -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64`
   (identical). No private key was ever written to disk.
 - **TCP `127.0.0.1:8443`.** Peeks the raw ClientHello and computes JA4/JA3 with the
-  geist fingerprint crate. Saves it as `tcp-hello-NNNN.hex`. Then does TLS (rustls, ALPN
+  Geist fingerprint crate. Saves it as `tcp-hello-NNNN.hex`. Then does TLS (rustls, ALPN
   `h2`, `http/1.1`) and serves HTTP/2 (`h2` crate) or HTTP/1.1. Logs the SNI, the ALPN,
   every request with its headers, and the HTTP/2 SETTINGS / WINDOW_UPDATE / pseudo-header
   order. It can add an `Alt-Svc` header.
@@ -342,7 +342,7 @@ parameter and the GREASE version inside `version_information` were normalised aw
 - **HTTP/2.** Akamai fingerprint, e7c (minimal + pin) against e2 (QUIET + `--test-type` +
   pin) and e8 (with `--proxy-server`): `1:65536;2:0;4:6291456;6:262144;<GREASE>|15663105|1:1:0:256|m,a,s,p`.
   It is identical apart from one GREASE setting whose id (0x1afa, 0xeada, 0x1a2a: form
-  0x?a?a) and value are random per connection. The geist `akamai()` string includes that
+  0x?a?a) and value are random per connection. The Geist `akamai()` string includes that
   setting verbatim, so it is not stable across connections. That is worth knowing for the
   existing window.
 - **Request headers and the page's view.** Same header names, order and values in all
