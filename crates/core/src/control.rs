@@ -5,6 +5,17 @@
 //! - `{"cmd":"record","on":true|false}` → recording is switched on or off
 //!   ([`crate::session::Session::set_recording`]), then `{"ok":true,"recording":true|false}`;
 //!   without an `on` that is `true` or `false`, `{"ok":false,"error":"…"}` and nothing changes
+//! - `{"cmd":"repeat","seq":12,"count":1,"concurrency":1,"delay_ms":0}` → the request of
+//!   exchange 12 is sent again ([`crate::replay`]), then `{"ok":true,"seqs":[…]}`: the new
+//!   exchanges' numbers, once the last of them has begun (`count`, `concurrency` and
+//!   `delay_ms` may be left out: 1, 1, 0)
+//! - `{"cmd":"compose","request":{"method","url","headers":[["n","v"]],"body_b64":null|"…","proto":null|"h2"|"http/1.1"},"identity":null|"mirror:CONN"|"profile:NAME"|"plain"}`
+//!   → the request is sent as given, then `{"ok":true,"seq":N}` once its exchange has begun
+//!   (the answer is not waited for: it is in the session, and on `attach`, when it comes).
+//!   `"from":SEQ` beside a null identity: as the client of that recorded exchange
+//! - both answer `{"ok":false,"error":"…"}` and send nothing when they cannot: an exchange
+//!   or connection that is not there, a URL that cannot be requested, an unknown profile, a
+//!   limit exceeded, recording switched off
 //! - `{"cmd":"stop"}` → the proxy shuts down and the socket is removed, then `{"ok":true}`
 //! - `{"cmd":"attach"}` → `{"ok":true}`, then every index line as it is written (exchanges
 //!   beginning and ending, tunnels, connections, recording switched off or on), until the
@@ -111,6 +122,8 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
                 }
                 None => json!({"ok": false, "error": "record: \"on\" must be true or false"}),
             },
+            Some("repeat") => crate::replay::control_repeat(&shared, &asked).await,
+            Some("compose") => crate::replay::control_compose(&shared, &asked).await,
             Some("stop") => {
                 crate::shutdown_then(&shared, async {
                     let _ = write.write_all(b"{\"ok\":true}\n").await;

@@ -45,6 +45,7 @@ pub(crate) async fn serve_h2<IO: Io>(io: IO, authority: &str, ctx: &ConnCtx) {
             let host = host_of(named.as_deref().unwrap_or(authority));
             let deciding = identify(&ctx.shared, conn, Some((&request.client, request.stream)), user_agent.as_deref(), &host);
             identity = Some(connection.while_driving(deciding).await);
+            conn.first_stream(request.stream);
             conn.h2(&request.client);
             described = true;
         }

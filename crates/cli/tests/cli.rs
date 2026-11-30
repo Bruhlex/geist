@@ -1056,3 +1056,153 @@ fn window_without_its_program_says_where_it_should_be() {
     // The directory it looked in, as the system names it.
     assert!(said.contains(tmp.path().canonicalize().unwrap().to_str().unwrap()) || said.contains(tmp.path().to_str().unwrap()), "{said}");
 }
+
+/// An origin that keeps every request it gets, head and body (by `Content-Length`), as text.
+fn keeping_origin() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let kept: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = kept.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let sink = sink.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let (mut request, mut length) = (String::new(), 0usize);
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
+                        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap();
+                        }
+                        request.push_str(&line);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0u8; length];
+                    if reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    request.push_str(&String::from_utf8_lossy(&body));
+                    sink.lock().unwrap().push(request);
+                    if stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, kept)
+}
+
+#[test]
+fn repeat_and_compose_send_requests_of_the_proxys_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (site, kept) = keeping_origin();
+    let run = Run::start(tmp.path(), "s", &[]);
+    let control = run.control.to_str().unwrap().to_string();
+    let kept = || kept.lock().unwrap().clone();
+    let numbers = |out: &Output| lines(out).iter().map(|line| line.trim().parse::<u64>().unwrap_or_else(|_| panic!("not a number: {line:?}"))).collect::<Vec<_>>();
+
+    // What a client sent: exchange 1.
+    let mut client = TcpStream::connect(&run.http).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    client
+        .write_all(format!("POST http://{site}/one?a=1 HTTP/1.1\r\nHost: {site}\r\nX-Token: abc\r\nX-Gone: 1\r\nContent-Length: 3\r\nConnection: close\r\n\r\nxyz").as_bytes())
+        .unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    run.wait_index(1);
+    let first = format!("POST /one?a=1 HTTP/1.1\r\nHost: {site}\r\nX-Token: abc\r\nX-Gone: 1\r\nContent-Length: 3\r\n\r\nxyz");
+    assert_eq!(kept(), [first.clone()]);
+
+    // `repeat` sends it again and prints the new exchange's number.
+    let out = geist(&["repeat", "1", "--control", &control]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(numbers(&out), [2]);
+    run.wait_index(2);
+    assert_eq!(kept(), [first.clone(), first.clone()]);
+
+    // Several, and waited for: one line each as `show` lists them, when they have ended.
+    let out = geist(&["repeat", "1", "--count", "3", "--concurrency", "2", "--delay", "10", "--wait", "--control", &control]);
+    assert!(out.status.success(), "{out:?}");
+    let listed = lines(&out);
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    for (line, seq) in listed.iter().zip(3..) {
+        assert!(line.trim_start().starts_with(&format!("{seq}  ")) && line.contains("  200  POST  ") && line.contains("/one?a=1"), "{line}");
+    }
+    assert_eq!(run.index().len(), 5, "--wait came back before the exchanges had ended");
+    assert_eq!(kept().len(), 5);
+
+    // `compose --from`: the recorded request with what the flags change, in its place.
+    let out = geist(&[
+        "compose", "--from", "1", "--method", "PUT", "--url", &format!("http://{site}/two"), "-H", "x-token: changed", "-H", "X-New:1", "--remove-header", "x-gone", "--data", "hello", "--wait",
+        "--control", &control,
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(lines(&out).len() == 1 && lines(&out)[0].contains("  200  PUT  ") && lines(&out)[0].trim_start().starts_with("6  "), "{:?}", lines(&out));
+    assert_eq!(kept()[5], format!("PUT /two HTTP/1.1\r\nHost: {site}\r\nx-token: changed\r\nContent-Length: 5\r\nX-New: 1\r\n\r\nhello"));
+    let raw: serde_json::Value = serde_json::from_str(&stdout(&geist(&["show", run.session.to_str().unwrap(), "6", "--raw"]))).unwrap();
+    assert_eq!((raw["client"].as_str(), raw["method"].as_str(), raw.get("repeat_of")), (Some("compose"), Some("PUT"), None));
+    let again: serde_json::Value = serde_json::from_str(&stdout(&geist(&["show", run.session.to_str().unwrap(), "2", "--raw"]))).unwrap();
+    assert_eq!((again["client"].as_str(), again["repeat_of"].as_u64()), (Some("repeat"), Some(1)));
+
+    // A body out of a file, bytes as they are.
+    let body = tmp.path().join("body.bin");
+    std::fs::write(&body, b"from a file").unwrap();
+    let out = geist(&["compose", "--from", "1", "--data-file", body.to_str().unwrap(), "--wait", "--control", &control]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(kept()[6].ends_with("Content-Length: 11\r\n\r\nfrom a file") && kept()[6].starts_with("POST /one?a=1 "), "{}", kept()[6]);
+
+    // `compose --request`: a request written down, as the control socket takes it …
+    let file = tmp.path().join("request.json");
+    std::fs::write(&file, serde_json::json!({"method": "DELETE", "url": format!("http://{site}/three"), "headers": [["Host", site.to_string()], ["X-File", "1"]]}).to_string()).unwrap();
+    let out = geist(&["compose", "--request", file.to_str().unwrap(), "--identity", "plain", "--wait", "--control", &control]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(kept()[7], format!("DELETE /three HTTP/1.1\r\nHost: {site}\r\nX-File: 1\r\n\r\n"));
+    // … or the record of an exchange of any session (`show --raw`), its body beside it.
+    let record = run.session.join("raw/000001.json");
+    let out = geist(&["compose", "--request", record.to_str().unwrap(), "--wait", "--control", &control]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(kept()[8], first);
+    // And one made of flags alone.
+    let out = geist(&["compose", "--url", &format!("http://{site}/four"), "-H", &format!("Host: {site}"), "--control", &control]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(numbers(&out), [10]);
+    run.wait_index(10);
+    assert_eq!(kept()[9], format!("GET /four HTTP/1.1\r\nHost: {site}\r\n\r\n"));
+
+    // What cannot be done is said, and nothing is sent.
+    let refused = |args: &[&str], what: &[&str]| {
+        let out = geist(&[args, &["--control", &control]].concat());
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        for what in what {
+            assert!(stderr(&out).contains(what), "{args:?}: {}", stderr(&out));
+        }
+        assert!(stdout(&out).is_empty(), "{args:?}: {}", stdout(&out));
+    };
+    refused(&["repeat", "99"], &["no exchange 99"]);
+    refused(&["repeat", "1", "--count", "1001"], &["1001", "1000"]);
+    refused(&["repeat", "1", "--concurrency", "33"], &["32"]);
+    refused(&["compose", "--from", "99"], &["no exchange 99"]);
+    refused(&["compose", "--from", "1", "--identity", "profile:nope_1"], &["unknown profile", "nope_1"]);
+    refused(&["compose", "--from", "1", "--identity", "somebody"], &["mirror:CONN"]);
+    refused(&["compose", "--from", "1", "--url", "nowhere"], &["URL", "nowhere"]);
+    refused(&["compose", "--from", "1", "-H", "no colon"], &["no colon", "NAME: VALUE"]);
+    refused(&["compose", "--request", tmp.path().join("missing.json").to_str().unwrap()], &["missing.json"]);
+    refused(&["compose"], &["--from", "--request", "--url"]);
+    refused(&["compose", "--from", "1", "--request", file.to_str().unwrap()], &[]);
+    refused(&["compose", "--from", "1", "--data", "x", "--data-file", body.to_str().unwrap()], &[]);
+    let out = geist(&["repeat", "1", "--control", tmp.path().join("nobody.sock").to_str().unwrap()]);
+    assert!(!out.status.success() && stderr(&out).contains("no proxy answers"), "{out:?}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(kept().len(), 10);
+    assert_eq!(run.index().len(), 10);
+}

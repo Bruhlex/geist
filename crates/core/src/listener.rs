@@ -218,6 +218,11 @@ impl Tasks {
         set.spawn(task);
     }
 
+    /// Whether the proxy is stopping or has stopped: nothing is spawned any more.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     /// Ends every task without waiting for them to be gone, for when nobody can wait.
     pub fn abort(&self) {
         let mut set = self.set.lock().unwrap_or_else(|e| e.into_inner());

@@ -374,6 +374,12 @@ impl ClientIdentity {
         &self.why
     }
 
+    /// Whether a TLS connection made with this identity offers HTTP/2: a mirror offers what
+    /// its client did, a profile and the plain client offer it.
+    pub(crate) fn offers_h2(&self) -> bool {
+        self.mirror().is_none_or(|mirror| mirror.alpn.iter().any(|protocol| protocol == "h2"))
+    }
+
     /// A mirror offers the client's ALPN list, so its requests force no HTTP version.
     fn mirror(&self) -> Option<&Mirror> {
         match &self.make {
@@ -706,6 +712,15 @@ impl Upstream {
     /// connections share one.
     pub(crate) async fn identity_for(&self, facts: Option<&ClientFacts>, first_stream: Option<u32>, user_agent: Option<&str>, host: &str) -> Arc<ClientIdentity> {
         let (Identity::Mirror, Some(facts)) = (&self.cfg.identity, facts) else { return self.fixed.clone() };
+        self.mirror_of(facts, first_stream, user_agent, host).await
+    }
+
+    /// The mirror of the client that showed `facts`, for requests to `host`, or what stands
+    /// in for it — whatever identity this proxy runs with: [`Self::identity_for`] when it
+    /// mirrors, and a request the proxy makes itself that asks for the mirror of a
+    /// connection on record (`replay.rs`). Rehearsed like any other, and labelled by what
+    /// the rehearsal found.
+    pub(crate) async fn mirror_of(&self, facts: &ClientFacts, first_stream: Option<u32>, user_agent: Option<&str>, host: &str) -> Arc<ClientIdentity> {
         let built = match mirror::build(facts, first_stream, user_agent) {
             Built::Mirrored(candidate) => match self.mirror_differs(&candidate, &facts.hello).await {
                 None => Built::Mirrored(candidate),
@@ -735,9 +750,48 @@ impl Upstream {
         Arc::new(identity)
     }
 
+    /// Whether this proxy shows sites each client's own identity (and not one for all).
+    pub(crate) fn mirrors(&self) -> bool {
+        self.cfg.identity == Identity::Mirror
+    }
+
+    /// What a request that came on no client connection goes out as: the fixed profile, or
+    /// no emulation when there is none.
+    pub(crate) fn fixed(&self) -> Arc<ClientIdentity> {
+        self.fixed.clone()
+    }
+
+    /// One profile by name, or no emulation (`None`), for a request that asks for it itself
+    /// (`replay.rs`). Its clients are the ones every request of that profile shares.
+    pub(crate) fn identity_named(&self, profile: Option<&str>, why: &str) -> Result<Arc<ClientIdentity>, UpstreamError> {
+        Ok(Arc::new(match profile {
+            Some(name) => ClientIdentity::new("profile", Some(name.to_string()), why.to_string(), Make::Profile(find_profile(name)?)),
+            None => ClientIdentity::new("plain", None, why.to_string(), Make::Plain),
+        }))
+    }
+
+    /// What stands in for a client of which no ClientHello is to be had any more (its
+    /// connection's record is gone): the nearest profile its User-Agent names a family
+    /// for, no emulation when it names none. `why` says what became of the hello.
+    pub(crate) fn identity_by_user_agent(&self, user_agent: Option<&str>, why: String) -> Arc<ClientIdentity> {
+        Arc::new(ClientIdentity::stand_in(mirror::nearest_by_user_agent(user_agent, why)))
+    }
+
     /// Sends the request and returns once the response head is there; the body follows as
     /// a stream.
     pub async fn send(&self, req: UpstreamRequest) -> Result<UpstreamResponse, UpstreamError> {
+        self.send_as(req, false).await
+    }
+
+    /// [`Self::send`] for a request behind which no client speaks one HTTP version (one the
+    /// proxy makes itself, `replay.rs`): no version is forced and none is expected, the site
+    /// chooses among what the identity offers and [`UpstreamResponse::version`] says what
+    /// it chose. `req.version` only decides how `te` is treated.
+    pub(crate) async fn send_any_version(&self, req: UpstreamRequest) -> Result<UpstreamResponse, UpstreamError> {
+        self.send_as(req, true).await
+    }
+
+    async fn send_as(&self, req: UpstreamRequest, any_version: bool) -> Result<UpstreamResponse, UpstreamError> {
         let method = wreq::Method::from_bytes(req.method.as_bytes())
             .map_err(|_| UpstreamError::Request(format!("invalid method {:?}", req.method)))?;
         let (headers, orig, reordered) = forwardable(&req.headers, req.version)?;
@@ -755,6 +809,7 @@ impl Upstream {
             Some((crate::tls::AlpnCache::site(&host, at.as_deref().unwrap_or(&host), port), mirror.alpn.join(","), format!("{host}:{port}")))
         });
         if let Some((site, offered, name)) = &site
+            && !any_version
             && let Some(chosen) = self.alpn.chosen(site, offered).filter(|chosen| *chosen != req.version)
         {
             return Err(UpstreamError::Send(format!(
@@ -766,7 +821,7 @@ impl Upstream {
             )));
         }
         let mut builder = self.client_for(&req, &identity)?.request(method, req.url.as_str());
-        if unforced.is_none() {
+        if unforced.is_none() && !any_version {
             builder = builder.version(match req.version {
                 HttpVersion::H1 => wreq::Version::HTTP_11,
                 HttpVersion::H2 => wreq::Version::HTTP_2,
@@ -790,7 +845,7 @@ impl Upstream {
             // What the site chose for this ALPN list is known from here on, whichever it
             // was: the next client connection is answered in it.
             self.alpn.chose(site, offered, version);
-            if version != req.version {
+            if version != req.version && !any_version {
                 return Err(UpstreamError::Send(format!(
                     "{name} chose {} for this client's hello (it offers {offered}) while the client speaks {} with the proxy: the request \
                      went out as {}, and its response is not passed on (the proxy translates nothing). Nothing more is sent there on \

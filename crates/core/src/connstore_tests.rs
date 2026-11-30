@@ -702,3 +702,53 @@ fn frames_that_pass_while_recording_is_off_are_not_logged_and_the_log_says_so() 
     assert!(!read(&s, "raw/conn/000001.events.jsonl").contains("secret"));
     assert!(!s.complained.load(Ordering::SeqCst));
 }
+
+/// What a record holds of a client is enough to make that client anew: the hello from its
+/// bytes and its record's version, the HTTP/2 opening from its numbers, the first stream.
+#[test]
+fn a_client_is_made_anew_from_its_record() {
+    let (_tmp, s) = session(&[0]);
+    let hello = match client_hello(&hello_bytes()) {
+        Hello::Complete(hello) => hello,
+        other => panic!("{other:?}"),
+    };
+    let from_disk = |id: u64| serde_json::from_str::<Value>(&read(&s, &format!("raw/conn/{id:06}.json"))).unwrap();
+
+    // HTTP/1: the hello alone.
+    let h1 = s.connection("127.0.0.1:50123", "example.com:443", "connect");
+    h1.client_hello(&hello);
+    assert_eq!(from_disk(1)["client_hello"]["record_version"], 0x0301);
+    assert_eq!(facts_from_record(&from_disk(1)), Ok((ClientFacts { hello: hello.clone(), h2: None }, None)));
+
+    // HTTP/2: what the client opened with, and the stream it began on.
+    let h2 = s.connection("127.0.0.1:50124", "example.com:443", "connect");
+    h2.client_hello(&hello);
+    h2.first_stream(3);
+    h2.h2(&chrome_h2());
+    // Only the first stream is the first.
+    h2.first_stream(5);
+    h2.closed();
+    assert_eq!(from_disk(2)["h2_first_stream"], 3);
+    assert_eq!(facts_from_record(&from_disk(2)), Ok((ClientFacts { hello: hello.clone(), h2: Some(chrome_h2()) }, Some(3))));
+    assert_eq!(h2.client_facts().as_deref(), Some(&facts_from_record(&from_disk(2)).unwrap().0));
+
+    // A record that does not hold a client says what it lacks.
+    let plain = s.connection("127.0.0.1:50125", "", "plain");
+    plain.closed();
+    assert!(facts_from_record(&from_disk(3)).unwrap_err().contains("no ClientHello"));
+    let mut record = from_disk(2);
+    record["client_hello"].as_object_mut().unwrap().remove("record_version");
+    assert!(facts_from_record(&record).unwrap_err().contains("version"), "a record version was made up");
+    let mut record = from_disk(2);
+    record["client_hello"]["raw"] = "AAAA".into();
+    assert!(facts_from_record(&record).unwrap_err().contains("not a ClientHello"));
+    let mut record = from_disk(2);
+    record["client_hello"]["raw"] = Value::Null;
+    assert!(facts_from_record(&record).unwrap_err().contains("no bytes"));
+    let mut record = from_disk(2);
+    record["h2"]["settings"] = json!([[1, "many"]]);
+    assert!(facts_from_record(&record).unwrap_err().contains("settings"));
+    let mut record = from_disk(2);
+    record["h2"]["priorities"][0]["weight"] = Value::Null;
+    assert!(facts_from_record(&record).unwrap_err().contains("priority"));
+}

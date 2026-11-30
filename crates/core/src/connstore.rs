@@ -90,6 +90,8 @@ struct State {
     server: Option<Server>,
     identity: Option<Identity>,
     facts: Option<Arc<ClientFacts>>,
+    /// HTTP/2: the id of the client's first stream, which is part of what it is mirrored by.
+    first_stream: Option<u32>,
     /// Why the handshake with the client did not come about, when it did not.
     failed: Option<String>,
     /// The `conn` line is in the index.
@@ -170,6 +172,7 @@ impl Session {
                 server: None,
                 identity: None,
                 facts: None,
+                first_stream: None,
                 failed: None,
                 indexed: false,
                 process: None,
@@ -310,6 +313,11 @@ impl ConnRecord {
             "h2": st.facts.as_ref().and_then(|facts| facts.h2.as_ref()).map(h2_json),
             "identity": identity,
         });
+        // Kept so that the client's HTTP/2 opening can be made anew from the record alone
+        // (a repeat after the connection is gone): absent on HTTP/1 and before a request.
+        if let Some(stream) = st.first_stream {
+            record["h2_first_stream"] = stream.into();
+        }
         // Two facts that are there only when something went wrong.
         if let Some(why) = &st.failed {
             record["handshake_failed"] = why.as_str().into();
@@ -590,6 +598,12 @@ impl ConnRecord {
         self.write(st);
     }
 
+    /// The id of the HTTP/2 client's first stream. Said before [`ConnRecord::h2`], which
+    /// writes it out with the rest.
+    pub fn first_stream(&self, id: u32) {
+        self.lock().first_stream.get_or_insert(id);
+    }
+
     /// Which identity the site is shown for this connection: `mirrored`, `nearest`,
     /// `profile` or `plain`; the profile where there is one; and why it is not the mirror.
     pub fn identity(&self, kind: &str, profile: Option<&str>, why: &str) {
@@ -702,6 +716,55 @@ impl FrameLog for ConnRecord {
         }
         self.append_frames(&lines, events);
     }
+}
+
+/// What a client showed of itself, made anew from its connection's record
+/// (`raw/conn/NNNNNN.json`, parsed): the ClientHello from its bytes, the HTTP/2 opening from
+/// its numbers, and the id of the first stream. For a request the proxy makes in that
+/// client's name when the connection itself is long gone. `Err` says what the record lacks.
+pub(crate) fn facts_from_record(record: &Value) -> Result<(ClientFacts, Option<u32>), String> {
+    let hello = &record["client_hello"];
+    if hello.is_null() {
+        return Err("it holds no ClientHello (the connection was not TLS)".into());
+    }
+    let raw = hello["raw"].as_str().and_then(|raw| BASE64.decode(raw).ok()).ok_or("its ClientHello has no bytes that can be read")?;
+    // Sessions recorded before the record's version was kept cannot say what it was, and a
+    // guess would be compared with the rehearsal as if the client had sent it.
+    let record_version = hello["record_version"].as_u64().and_then(|v| u16::try_from(v).ok()).ok_or("it does not say which version the ClientHello's record had")?;
+    let hello = ClientHello::from_recorded(&raw, record_version).ok_or("the bytes it holds are not a ClientHello")?;
+    let h2 = &record["h2"];
+    if h2.is_null() {
+        return Ok((ClientFacts { hello, h2: None }, None));
+    }
+    let number = |value: &Value, what: &str| value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or(format!("its HTTP/2 {what} cannot be read"));
+    let priority = |value: &Value| -> Result<Priority, String> {
+        Ok(Priority {
+            exclusive: value["exclusive"].as_bool().ok_or("an HTTP/2 priority in it cannot be read")?,
+            depends_on: number(&value["depends_on"], "priority")?,
+            weight: number(&value["weight"], "priority")? as u16,
+        })
+    };
+    let list = |value: &Value, what: &str| value.as_array().cloned().ok_or(format!("its HTTP/2 {what} cannot be read"));
+    let mut client = ClientH2::default();
+    for pair in list(&h2["settings"], "settings")? {
+        client.settings.push((number(&pair[0], "settings")? as u16, number(&pair[1], "settings")?));
+    }
+    client.window_update = match &h2["window_update"] {
+        Value::Null => None,
+        increment => Some(number(increment, "window update")?),
+    };
+    for entry in list(&h2["priorities"], "priorities")? {
+        client.priorities.push((number(&entry["stream"], "priority")?, priority(&entry)?));
+    }
+    client.headers_priority = match &h2["headers_priority"] {
+        Value::Null => None,
+        value => Some(priority(value)?),
+    };
+    for name in list(&h2["pseudo_order"], "pseudo-header order")? {
+        client.pseudo_order.push(name.as_str().ok_or("its HTTP/2 pseudo-header order cannot be read")?.to_string());
+    }
+    let first_stream = record["h2_first_stream"].as_u64().and_then(|id| u32::try_from(id).ok());
+    Ok((ClientFacts { hello, h2: Some(client) }, first_stream))
 }
 
 #[cfg(test)]

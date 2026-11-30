@@ -20,6 +20,11 @@
 //! in the middle of, the request, the response head if it had one, and the bodies so far;
 //! [`SessionReader`] presents such an exchange as `unfinished`.
 //!
+//! An exchange the proxy made itself ([`crate::replay`]) is recorded like one a client
+//! sent ([`Session::begin_repeat`]): its `client` is `repeat` or `compose` instead of an
+//! address, and a repeat has `repeat_of`, the number of the exchange it repeats, in
+//! `raw/NNNNNN.json` and in both of its index lines.
+//!
 //! **Recording can be switched off and on** ([`Session::set_recording`]). Whether a thing
 //! is recorded is decided once, when it begins: an exchange ([`Session::begin`]), a client
 //! connection (`Session::connection`), a tunnel, an exchange's WebSocket frames. What
@@ -177,6 +182,10 @@ pub struct RawExchange {
     /// a request that went through an upstream proxy (which resolved the name itself).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_addr: Option<String>,
+    /// For an exchange the proxy made itself by repeating another (`client` is then
+    /// `repeat`): the number of the exchange that was repeated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_of: Option<u64>,
     #[serde(default)]
     pub timings: Timings,
 }
@@ -270,6 +279,8 @@ struct HttpLine<'a> {
     conn: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeat_of: Option<u64>,
     file: String,
     raw: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -295,6 +306,8 @@ struct BeginLine<'a> {
     conn: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeat_of: Option<u64>,
     raw: String,
 }
 
@@ -495,6 +508,13 @@ impl Session {
     /// ([`ExchangeWriter::recorded`] is false): it has no number, and nothing said to it
     /// reaches the disk.
     pub fn begin(self: &Arc<Self>, meta: ExchangeMeta) -> io::Result<ExchangeWriter> {
+        self.begin_repeat(meta, None)
+    }
+
+    /// [`Session::begin`] for an exchange the proxy makes itself (`meta.client` is then
+    /// `repeat` or `compose`, not a peer). `repeat_of` is the number of the exchange a
+    /// repeat repeats: it is in the record and in both of the exchange's index lines.
+    pub fn begin_repeat(self: &Arc<Self>, meta: ExchangeMeta, repeat_of: Option<u64>) -> io::Result<ExchangeWriter> {
         let recorded = self.recording();
         let mut writer = ExchangeWriter {
             // A number is taken only by what is recorded.
@@ -503,6 +523,7 @@ impl Session {
             start: (self.clock)(),
             session: self.clone(),
             meta,
+            repeat_of,
             headers_at: None,
             status: 0,
             res_headers: Vec::new(),
@@ -544,6 +565,7 @@ impl Session {
                     upstream: &writer.meta.upstream,
                     conn: writer.meta.conn,
                     stream: writer.meta.stream,
+                    repeat_of: writer.repeat_of,
                     raw: raw_name.clone(),
                 },
                 false,
@@ -678,6 +700,8 @@ pub struct ExchangeWriter {
     /// False when the exchange began while recording was off: nothing of it is written.
     recorded: bool,
     meta: ExchangeMeta,
+    /// See [`Session::begin_repeat`].
+    repeat_of: Option<u64>,
     start: OffsetDateTime,
     headers_at: Option<OffsetDateTime>,
     status: u16,
@@ -766,6 +790,13 @@ impl ExchangeWriter {
         self.done.get_or_insert_with(Instant::now);
     }
 
+    /// The HTTP version the exchange turned out to be spoken in, where that was not known
+    /// when it began: a request the proxy makes itself without being told a version leaves
+    /// the choice to the site. What was written when it began said the version expected.
+    pub fn proto(&mut self, proto: &str) {
+        self.meta.proto = proto.to_string();
+    }
+
     /// What the site was shown for this exchange: `mirrored`, `nearest:chrome_149`,
     /// `profile:chrome_149`, `plain`.
     pub fn identity(&mut self, identity: &str) {
@@ -825,6 +856,7 @@ impl ExchangeWriter {
             stream: self.meta.stream,
             identity: self.identity.clone(),
             remote_addr: self.remote_addr.map(|addr| addr.to_string()),
+            repeat_of: self.repeat_of,
             timings: self.timings(),
         }
     }
@@ -998,6 +1030,7 @@ impl ExchangeWriter {
             upstream: &raw.upstream,
             conn: raw.conn,
             stream: raw.stream,
+            repeat_of: raw.repeat_of,
             file: txt_name,
             raw: raw_name,
             err: raw.error.as_deref(),
