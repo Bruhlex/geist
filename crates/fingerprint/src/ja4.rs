@@ -1,7 +1,7 @@
 //! JA4, the TLS client fingerprint of FoxIO's specification (technical_details/JA4.md):
 //! `a_b_c` with
 //!
-//! - `a`: `t` (TLS over TCP, the only transport seen here), the version, `d` with an SNI
+//! - `a`: the transport (`t` for TLS over TCP, `q` for QUIC), the version, `d` with an SNI
 //!   extension and `i` without, the number of cipher suites and of extensions (two digits,
 //!   at most 99, GREASE not counted, SNI and ALPN counted), the first and last character
 //!   of the first ALPN protocol;
@@ -21,6 +21,15 @@ use crate::{ClientHello, is_grease};
 pub struct Ja4 {
     pub ja4: String,
     pub ja4_r: String,
+}
+
+/// What carried the hello: the first character of JA4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// TLS over TCP: `t`.
+    Tcp,
+    /// The CRYPTO frames of QUIC Initial packets: `q`.
+    Quic,
 }
 
 const NOTHING: &str = "000000000000";
@@ -65,12 +74,16 @@ fn hash12(list: &str) -> String {
     digest
 }
 
-pub(crate) fn ja4(hello: &ClientHello) -> Ja4 {
+pub(crate) fn ja4(hello: &ClientHello, transport: Transport) -> Ja4 {
     let mut ciphers: Vec<u16> = hello.cipher_suites.iter().copied().filter(|c| !is_grease(*c)).collect();
     let all_extensions: Vec<u16> =
         hello.extensions.iter().map(|e| e.id).filter(|id| !is_grease(*id)).collect();
     let a = format!(
-        "t{}{}{:02}{:02}{}",
+        "{}{}{}{:02}{:02}{}",
+        match transport {
+            Transport::Tcp => 't',
+            Transport::Quic => 'q',
+        },
         version(hello),
         if all_extensions.contains(&0) { 'd' } else { 'i' },
         ciphers.len().min(99),

@@ -1,6 +1,6 @@
 [package]
 name = "geist-fingerprint"
-description = "Geist: ClientHello / ServerHello parsing, JA3, JA4, HTTP/2 fingerprint. No I/O."
+description = "Geist: ClientHello / ServerHello parsing, JA3, JA4, HTTP/2 fingerprint, the QUIC Initial. No I/O."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,3 +14,4 @@ serde_json.workspace = true
 base64.workspace = true
 sha2.workspace = true
 md-5.workspace = true
+ring.workspace = true

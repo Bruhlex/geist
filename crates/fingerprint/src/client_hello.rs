@@ -3,7 +3,7 @@
 use base64::Engine as _;
 
 use crate::record::{Hello, Reader, handshake_message, u16s};
-use crate::{Fingerprint, Ja4, names};
+use crate::{Fingerprint, Ja4, Transport, names};
 
 /// One extension as sent: its number and its content, untouched.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,9 +239,14 @@ impl ClientHello {
         }
     }
 
-    /// JA4 and its raw form.
+    /// JA4 and its raw form, of a hello that came over TCP.
     pub fn ja4(&self) -> Ja4 {
-        crate::ja4::ja4(self)
+        self.ja4_with(Transport::Tcp)
+    }
+
+    /// JA4 and its raw form, of a hello that came over `transport`.
+    pub fn ja4_with(&self, transport: Transport) -> Ja4 {
+        crate::ja4::ja4(self, transport)
     }
 
     /// The `client_hello` object of a connection record. Numbers are as sent, GREASE
