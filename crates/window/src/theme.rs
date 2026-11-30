@@ -2,7 +2,7 @@
 //! value for value (no code is shared with the app), and the few controls every part of
 //! the window uses.
 
-use rune::{Color, Cursor, El, TextStyle, el, text};
+use rune::{Align, Color, Cursor, El, PointerPress, Side, TextStyle, el, text};
 use rune_kit::{Kit, PaletteSeed, ScrollBar, ScrollBarStyle};
 
 /// Inter, which Rune embeds. No extra font files.
@@ -115,6 +115,15 @@ pub fn mono(size: f32) -> TextStyle {
 pub fn scroll(ui: &Ui, content: El) -> El {
     let style = ScrollBarStyle::from_kit(&ui.k).thumb(ui.scrollbar).thumb_hover(ui.scrollbar).width(4.0).hover_width(4.0);
     content.min_h(0.0).motion(LAYOUT).scroll(Default::default()).scroll_bar_styled(style)
+}
+
+/// A menu where the pointer was pressed, kept inside the window: `menu` opens below and to
+/// the right of the point, above or to the left of it where there is no room, and never
+/// nearer than 8 points to the window's edge. The first of the two is the point itself;
+/// both go into the layer over the window.
+pub fn at_pointer(menu: El, key: &str, at: PointerPress) -> [El; 2] {
+    let point = format!("{key}-point");
+    [el().key(point.clone()).absolute(at.x, at.y).size(1.0, 1.0), menu.anchored(point, Side::Bottom, Align::Start, 0.0)]
 }
 
 /// A small flat button of a bar.

@@ -259,7 +259,9 @@ fn repeat_from_traffic_selects_the_new_entry() {
 
     // "Repeat…": three times.
     s.repeat(vec![first], 3, 2, 1);
-    pump_until(&mut s, "three more", |s| s.selection().len() == 3);
+    // Selected once they have begun; counted by the session once they have ended.
+    pump_until(&mut s, "three more", |s| s.selection().len() == 3 && s.selection().iter().all(|seq| ended(s, *seq)));
+    pump_until(&mut s, "the session to have counted them", |_| running.session().count() == 5);
     assert_eq!(running.session().count(), 5);
     assert_eq!(s.status.error, "");
 

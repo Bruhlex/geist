@@ -18,10 +18,14 @@ use geist_core::http1::Header;
 use geist_core::marks;
 use geist_core::render;
 use geist_core::session::{ExchangeMeta, Outcome, Session, TunnelRecord};
+use geist_core::upstream::UpstreamConfig;
+use geist_core::{Config, Control, Limits, LocalTargets, Probe, Proxy};
 
 use crate::compose::draft::{Body, Draft, Identity};
 use crate::compose::store::{Folder, Sent};
 use crate::compose::{Answer, AnswerState, List, Popup, Section, Target, curl, now};
+use crate::find::Place;
+use crate::menu::Certificate;
 use crate::model::View;
 use crate::viewers::Viewer;
 use crate::window::{Origin, RepeatDialog, Screen, Status, Tab, WinState};
@@ -49,24 +53,7 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
     }),
     ("proxy-marks", |s| {
         fill(s);
-        let marked = marks::update(s.model.dir(), |m| {
-            m.entries.entry(1).or_default().highlight = Some("blue".into());
-            m.entries.entry(3).or_default().bookmark = true;
-            let cart = m.entries.entry(4).or_default();
-            (cart.bookmark, cart.highlight) = (true, Some("green".into()));
-            m.entries.entry(5).or_default().strike = true;
-            m.entries.entry(6).or_default().strike = true;
-            m.entries.entry(7).or_default().highlight = Some("red".into());
-            m.entries.entry(8).or_default().highlight = Some("orange".into());
-            m.entries.entry(9).or_default().highlight = Some("yellow".into());
-            let failed = m.entries.entry(10).or_default();
-            (failed.bookmark, failed.highlight, failed.strike) = (true, Some("purple".into()), true);
-            m.entries.entry(11).or_default().highlight = Some("pink".into());
-            m.entries.entry(12).or_default().highlight = Some("gray".into());
-        });
-        if let Ok(marked) = marked {
-            s.model.set_marks(marked);
-        }
+        marked(s);
         s.select(Some(3));
     }),
     // The proxy the window was attached to has gone; what it recorded is still there.
@@ -191,7 +178,113 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         s.select(Some(CART));
         s.repeat_dialog = Some(RepeatDialog::of(vec![CART]));
     }),
+    // Find, open under the list: the whole session searched, and a hit in a body opened.
+    ("proxy-find", |s| {
+        fill(s);
+        find(s, "listing");
+        let hit = s.find.as_ref().and_then(|find| find.hits.iter().position(|hit| hit.seq == LISTINGS && hit.place == Place::ResponseBody));
+        s.open_hit(hit.unwrap_or(0));
+    }),
+    // The menu of the list's rows on three selected exchanges, two of them marked.
+    ("proxy-context-menu", |s| {
+        fill(s);
+        marked(s);
+        s.select_many(&[CART, LISTINGS, 7]);
+        s.context = Some(rune::PointerPress { x: 300.0, y: 206.0 });
+    }),
+    // The same, asked for in the window's last corner: it opens where there is room.
+    ("proxy-context-menu-edge", |s| {
+        fill(s);
+        s.select(Some(15));
+        s.context = Some(rune::PointerPress { x: 1340.0, y: 780.0 });
+    }),
+    // The toolbar's menu, for the window's own proxy: one that runs here, on a loopback
+    // port the system picked, with everything it writes in the scene's own directory.
+    ("proxy-menu", |s| {
+        own(s);
+        s.menu = true;
+    }),
+    ("proxy-certificate", |s| {
+        fill(s);
+        s.select(Some(CART));
+        // As the real window says it; the directory is not looked into from a scene.
+        let mut panel = Certificate::of(None);
+        (panel.path, panel.exists) = (Some("/Users/you/Library/Application Support/geist/ca.pem".into()), true);
+        s.certificate = Some(panel);
+    }),
 ];
+
+/// Opens Find on what is shown and waits until the session has been searched for `needle`.
+fn find(s: &mut WinState, needle: &str) {
+    s.open_find();
+    if let Some(find) = &mut s.find {
+        find.query = TextEdit::new(needle);
+    }
+    s.find_changed();
+    // A picture is taken once: the search has to be through by then.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while s.find.as_ref().is_some_and(|find| !find.done()) && std::time::Instant::now() < deadline {
+        s.pump();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// A proxy of the scene's own, as the window starts one when none is running: on loopback,
+/// on a port the system picks, with its certificate authority, its session and its control
+/// socket in a temporary directory. Nothing is sent through it. The system proxy is "run"
+/// by something that refuses: a scene changes no setting of the machine.
+fn own(s: &mut WinState) {
+    let made = tempfile::tempdir().and_then(|tmp| {
+        let cfg = Config {
+            listen: "127.0.0.1:0".parse().map_err(io::Error::other)?,
+            socks: None,
+            ca_dir: tmp.path().join("config"),
+            session_dir: tmp.path().join("session"),
+            upstream: UpstreamConfig::default(),
+            passthrough: Vec::new(),
+            focus: Vec::new(),
+            probe: Probe::Off,
+            control: Control::At(tmp.path().join("control.sock")),
+            limits: Limits::default(),
+            local_targets: LocalTargets::default(),
+            api: None,
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let running = runtime.block_on(Proxy::start(cfg))?;
+        Ok((WinState::own(running, runtime, || {})?, tmp))
+    });
+    match made {
+        Ok((shown, tmp)) => {
+            *s = shown;
+            s.config_dir = Some(tmp.path().join("config"));
+            s.runners = Some(std::sync::Arc::new(|| Err(io::Error::other("a scene switches nothing"))));
+            s.scene = Some(tmp);
+        }
+        Err(e) => s.status.error = format!("the scene's proxy could not be started: {e}"),
+    }
+}
+
+/// Marks on the canned session: every colour, bookmarks, and lines struck through.
+fn marked(s: &mut WinState) {
+    let marked = marks::update(s.model.dir(), |m| {
+        m.entries.entry(1).or_default().highlight = Some("blue".into());
+        m.entries.entry(3).or_default().bookmark = true;
+        let cart = m.entries.entry(4).or_default();
+        (cart.bookmark, cart.highlight) = (true, Some("green".into()));
+        m.entries.entry(5).or_default().strike = true;
+        m.entries.entry(6).or_default().strike = true;
+        m.entries.entry(7).or_default().highlight = Some("red".into());
+        m.entries.entry(8).or_default().highlight = Some("orange".into());
+        m.entries.entry(9).or_default().highlight = Some("yellow".into());
+        let failed = m.entries.entry(10).or_default();
+        (failed.bookmark, failed.highlight, failed.strike) = (true, Some("purple".into()), true);
+        m.entries.entry(11).or_default().highlight = Some("pink".into());
+        m.entries.entry(12).or_default().highlight = Some("gray".into());
+    });
+    if let Ok(marked) = marked {
+        s.model.set_marks(marked);
+    }
+}
 
 /// The exchanges of the canned session the scenes open, by their numbers.
 const LISTINGS: u64 = 3;

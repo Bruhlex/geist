@@ -394,6 +394,9 @@ pub enum Popup {
     Item(Target, Option<PointerPress>),
 }
 
+/// How many closed drafts are kept to be reopened.
+pub const CLOSED_KEPT: usize = 10;
+
 /// What the Compose tab holds.
 pub struct Compose {
     /// Where its files are kept. `None`: nothing is read and nothing is written (a scene, a
@@ -403,6 +406,9 @@ pub struct Compose {
     pub history: History,
     pub open: Vec<OpenDraft>,
     pub active: usize,
+    /// The drafts that were closed last, the last one at the end: closing a tab loses
+    /// nothing that "Reopen closed draft" does not bring back.
+    pub closed: Vec<Draft>,
     pub search: TextEdit,
     pub popup: Option<Popup>,
     /// The saved request or folder whose name is being typed.
@@ -434,6 +440,7 @@ impl Default for Compose {
             history: History::default(),
             open: Vec::new(),
             active: 0,
+            closed: Vec::new(),
             search: TextEdit::new(""),
             popup: None,
             renaming: None,
@@ -553,14 +560,49 @@ impl Compose {
         }
     }
 
+    /// Closes the tab at `at`. Its draft is kept, with the last [`CLOSED_KEPT`] that were
+    /// closed, to be brought back ([`Compose::reopen_closed`]); when the saved requests do
+    /// not have what it holds, that is said. An empty draft nobody typed into is not kept.
     pub fn close(&mut self, at: usize) {
         if at < self.open.len() {
-            self.open.remove(at);
+            let gone = self.open.remove(at);
             if self.active > at || self.active >= self.open.len() {
                 self.active = self.active.saturating_sub(1);
             }
+            if gone.draft != Draft::new(gone.draft.id) {
+                if gone.unsaved() {
+                    self.notice = format!("Closed \"{}\" with changes that are not saved. Reopen closed draft (⇧⌘T) brings it back.", gone.draft.title());
+                }
+                self.closed.push(gone.draft);
+                if self.closed.len() > CLOSED_KEPT {
+                    self.closed.remove(0);
+                }
+            }
             self.touch();
         }
+    }
+
+    /// Brings back the draft that was closed last. False when none is kept.
+    pub fn reopen_closed(&mut self) -> bool {
+        let Some(draft) = self.closed.pop() else { return false };
+        let saved = self.saved.get(draft.id).cloned();
+        match self.open.iter().position(|open| open.draft.id == draft.id) {
+            // Its request was opened again from the list meanwhile and not changed since:
+            // that tab takes what was closed.
+            Some(at) if !self.open[at].unsaved() => {
+                self.active = at;
+                self.open[at].draft = draft;
+                self.open[at].refresh();
+                self.touch();
+            }
+            // That tab has changes of its own: what was closed comes back beside it.
+            Some(_) => {
+                self.open_draft(draft);
+            }
+            None => self.add(draft).saved = saved,
+        }
+        self.notice.clear();
+        true
     }
 
     pub fn duplicate(&mut self, id: u64) {

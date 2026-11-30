@@ -335,7 +335,8 @@ fn nothing_open(ui: &Ui) -> El {
             .child(way("⌘E", "in Traffic: edit the selected exchange here"))
             .child(way("⌘R", "in Traffic: send the selected exchange again, as recorded"))
             .child(way("⌘↵", "send the request"))
-            .child(way("⌘S", "save it to the list on the left")))
+            .child(way("⌘S", "save it to the list on the left"))
+            .child(way("⇧⌘T", "bring back the draft that was closed last")))
 }
 
 /// The line with the method, the URL and Send.
@@ -737,7 +738,7 @@ fn answer(s: &WinState, ui: &Rc<Ui>) -> El {
 }
 
 /// The menu of a saved request or a folder: where the pointer was, or under the line.
-fn item_menu(c: &Compose, ui: &Ui, target: Target, at: Option<rune::PointerPress>) -> El {
+fn item_menu(c: &Compose, ui: &Ui, target: Target, at: Option<rune::PointerPress>) -> Vec<El> {
     let line = |label: String, danger: bool| {
         row().w_full().h(28.0).px(10.0).center_y().radius(4.0).hover(theme::ink().alpha(0.06)).cursor(Cursor::Pointer).role("menuitem").label(label.clone())
             .child(text(label).font(font(500.0, 12.5, 16.0)).color(if danger { ui.accent_red } else { ui.text_primary }).truncate())
@@ -748,12 +749,7 @@ fn item_menu(c: &Compose, ui: &Ui, target: Target, at: Option<rune::PointerPress
         .shadow(8.0, 24.0, Color::BLACK.alpha(0.35))
         .role("menu").label("Saved request").transition(rune::Transition::none())
         .modal(true, done);
-    menu = match (at, target) {
-        (Some(at), _) => menu.absolute(at.x, at.y),
-        (None, Target::Saved(id)) => menu.anchored(saved_key(id), Side::Bottom, Align::End, 2.0),
-        (None, Target::Folder(folder)) => menu.anchored(format!("compose-folder-{folder}"), Side::Bottom, Align::End, 2.0),
-    };
-    match target {
+    menu = match target {
         Target::Saved(id) => {
             menu = menu
                 .child(line("Open".into(), false).on_press(move |s: &mut WinState| {
@@ -798,13 +794,19 @@ fn item_menu(c: &Compose, ui: &Ui, target: Target, at: Option<rune::PointerPress
                 done(s);
             }))
         }
+    };
+    // Where the pointer was, or under its line; either way inside the window.
+    match (at, target) {
+        (Some(at), _) => theme::at_pointer(menu, "compose-item-menu", at).into(),
+        (None, Target::Saved(id)) => vec![menu.anchored(saved_key(id), Side::Bottom, Align::End, 2.0)],
+        (None, Target::Folder(folder)) => vec![menu.anchored(format!("compose-folder-{folder}"), Side::Bottom, Align::End, 2.0)],
     }
 }
 
 /// The Compose tab.
 pub fn screen(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
     if let Some(Popup::Item(target, at)) = s.compose.popup {
-        layer.push(item_menu(&s.compose, ui, target, at));
+        layer.extend(item_menu(&s.compose, ui, target, at));
     }
     row().w_full().grow(1.0).min_h(0.0)
         .child(sidebar(s, ui))

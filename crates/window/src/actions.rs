@@ -17,18 +17,21 @@
 //! `repeat` knows only the running proxy's own exchanges.
 
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use serde_json::{Value, json};
 use geist_core::session::Session;
-use geist_core::{RunningProxy, control};
+use geist_core::trust::Runner;
+use geist_core::{RunningProxy, control, sysproxy};
 
 use crate::compose::draft::Draft;
 use crate::compose::{Answer, AnswerState, OpenDraft, now};
 use crate::detail::Waker;
-use crate::window::{RunState, Screen, WinState, summary};
+use crate::feed::{Feed, Source};
+use crate::window::{Origin, RunState, Screen, WinState, summary};
 
 /// Gets the window a proxy when it has none. Called on a worker thread.
 pub type Launcher = Arc<dyn Fn() -> io::Result<Launched> + Send + Sync>;
@@ -40,8 +43,27 @@ pub enum Launched {
     Attached(PathBuf),
 }
 
+/// Hands out what runs `networksetup` when the system proxy is switched. Called on a
+/// worker thread, once for each switch.
+///
+/// The window is given one from outside, as it is given its [`Launcher`]: the real window
+/// gets [`system_runner`], a test or a scene one that runs nothing.
+pub type Runners = Arc<dyn Fn() -> io::Result<Box<dyn Runner + Send>> + Send + Sync>;
+
+/// The real `networksetup`, for the real window and for nothing else: a test and a
+/// headless run (a scene, a script) are refused, whoever asks and whatever was pressed.
+pub fn system_runner() -> io::Result<Box<dyn Runner + Send>> {
+    // The test build is asked first: it must not even read the process's arguments.
+    if cfg!(test) || rune::is_headless() {
+        return Err(io::Error::other("the system's network settings are never run against from a test or a headless run"));
+    }
+    Ok(Box::new(geist_core::trust::SystemRunner))
+}
+
 /// What is to be done once the window has a proxy.
 pub enum Pending {
+    /// Nothing more: the proxy was what was asked for (Menu, Start proxy).
+    Show,
     /// Send the open draft of this number.
     Send(u64),
     /// Send these requests (`compose`'s `request`), in order: recorded exchanges of the
@@ -64,6 +86,8 @@ pub enum Done {
     /// before it.
     Repeated { began: Vec<u64>, error: Option<String> },
     Launched { result: io::Result<Launched>, then: Pending },
+    /// The system proxy was switched: what to say of it, or why it was not.
+    SystemProxy { result: Result<String, String> },
 }
 
 /// The window's workers and what they have handed back.
@@ -247,6 +271,128 @@ impl WinState {
         self.reveal = true;
     }
 
+    /// Whether "Start proxy" has anything to do: no proxy is followed, and the window was
+    /// given the means to get one.
+    pub fn can_start_proxy(&self) -> bool {
+        self.launcher.is_some() && self.proxy().is_none()
+    }
+
+    /// Whether the proxy that is followed is the window's own and running.
+    pub fn can_stop_proxy(&self) -> bool {
+        self.status.origin == Origin::Own && self.proxy().is_some()
+    }
+
+    /// Menu, Start proxy: the proxy that is running on the usual port, else one of the
+    /// window's own, shown in place of what is shown now.
+    pub fn start_proxy(&mut self) {
+        self.menu = false;
+        if self.proxy().is_some() {
+            self.status.error = "a proxy is running here already".into();
+        } else if self.launcher.is_none() {
+            self.status.error = "this window cannot start a proxy: `geist run` does it".into();
+        } else {
+            self.status.error.clear();
+            self.status.notice = "Starting a proxy…".into();
+            self.launch(Pending::Show);
+        }
+    }
+
+    /// Menu, Stop proxy: ends the window's own proxy, in order (what is in flight is
+    /// written as incomplete). What it recorded stays shown, to be read.
+    pub fn stop_proxy(&mut self) {
+        self.menu = false;
+        if self.status.origin != Origin::Own || self.proxy().is_none() {
+            self.status.error = match self.status.origin {
+                Origin::Attached if self.proxy().is_some() => "the proxy that is shown is not this window's to stop: `geist stop` does it".into(),
+                _ => "no proxy of this window's is running".into(),
+            };
+            return;
+        }
+        if self.status.system_proxy {
+            // Stopped now, it would leave the system pointing at a port nobody listens on.
+            self.status.error = "the system proxy points at this proxy: switch it off first (Menu, System proxy), then stop".into();
+            return;
+        }
+        // Letting go of the feed stops the proxy and waits until it has; its runtime after.
+        self.feed = Feed::start(Source::Closed, || {});
+        self.drop_runtime();
+        self.model.set_stopped();
+        self.status.error.clear();
+        self.status.notice = format!("The proxy on {} was stopped. Its session stays here to be read.", self.status.address);
+    }
+
+    /// Whether the system proxy can be switched now: the window was given the means, no
+    /// switch is under way, and there is a proxy to point at or something to put back.
+    pub fn can_switch_system_proxy(&self) -> bool {
+        self.runners.is_some() && self.config_dir.is_some() && !self.system_busy && (self.status.system_proxy || self.proxy().is_some())
+    }
+
+    /// The addresses the system is told for the proxy that is followed: where it listens,
+    /// or this machine's own address when it listens on every interface.
+    fn system_target(&self) -> Result<(SocketAddr, Option<SocketAddr>), String> {
+        if self.proxy().is_none() {
+            return Err("no proxy is running here to point the system at".into());
+        }
+        let reachable = |addr: SocketAddr| match addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port()),
+            IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port()),
+            _ => addr,
+        };
+        let http: SocketAddr = self.status.address.parse().map_err(|_| format!("the proxy's address {:?} is not one the system can be pointed at", self.status.address))?;
+        let socks = self.status.socks.as_deref().and_then(|socks| socks.parse::<SocketAddr>().ok());
+        Ok((reachable(http), socks.map(reachable)))
+    }
+
+    /// Menu, System proxy: points the system's network services at the proxy, or puts
+    /// back what they had, as `geist system-proxy on|off` does and with the same
+    /// saved state. The commands run on a worker, through the runner the window was given;
+    /// what came of it is said in the status line.
+    pub fn switch_system_proxy(&mut self) {
+        self.menu = false;
+        if self.system_busy {
+            return;
+        }
+        let (Some(runners), Some(dir)) = (self.runners.clone(), self.config_dir.clone()) else {
+            self.status.error = "this window cannot switch the system proxy: `geist system-proxy on|off` does it".into();
+            return;
+        };
+        let target = if self.status.system_proxy {
+            None
+        } else {
+            match self.system_target() {
+                Ok(target) => Some(target),
+                Err(why) => {
+                    self.status.error = why;
+                    return;
+                }
+            }
+        };
+        self.system_busy = true;
+        self.status.error.clear();
+        self.status.notice.clear();
+        self.jobs.run(move || {
+            let switched = || -> io::Result<String> {
+                let mut runner = runners()?;
+                let Some((http, socks)) = target else {
+                    return Ok(if sysproxy::off(&dir, &mut *runner)? {
+                        "System proxy off: the network services have what they had before.".to_string()
+                    } else {
+                        "System proxy off: there was nothing to put back.".to_string()
+                    });
+                };
+                sysproxy::on(&dir, http, socks, &mut *runner)?;
+                let saved = sysproxy::status(&dir);
+                let services: Vec<&str> = saved.iter().flat_map(|saved| &saved.services).map(|service| service.name.as_str()).collect();
+                let mut said = format!("System proxy on: {} now go through {http}.", if services.is_empty() { "the network services".to_string() } else { services.join(", ") });
+                for service in saved.iter().flat_map(sysproxy::Saved::authenticated) {
+                    said.push_str(&format!(" {service} had a user name and password: switching off puts the address back, the password has to be entered again."));
+                }
+                Ok(said)
+            };
+            Done::SystemProxy { result: switched().map_err(|e| e.to_string()) }
+        });
+    }
+
     fn launch(&mut self, then: Pending) {
         let Some(launcher) = self.launcher.clone() else { return };
         self.jobs.run(move || Done::Launched { result: launcher(), then });
@@ -264,8 +410,12 @@ impl WinState {
             Launched::Own(running, runtime) => (WinState::own(running, runtime, wake)?, "Started a proxy on"),
             Launched::Attached(control) => (WinState::attached(&control, wake)?, "Using the proxy that is running on"),
         };
+        let had = !self.model.dir().as_os_str().is_empty();
         self.replace_session(opened);
-        self.compose.notice = format!("{how} {} to send this. The window now shows that proxy's session; the one that was open is still on disk (Menu, Open session…).", self.status.address);
+        self.refresh_status();
+        let kept = if had { "; the one that was open is still on disk (Menu, Open session…)" } else { "" };
+        self.compose.notice = format!("{how} {} to send this. The window now shows that proxy's session{kept}.", self.status.address);
+        self.status.notice = format!("{how} {}. The window now shows its session{kept}.", self.status.address);
         Ok(())
     }
 
@@ -292,9 +442,22 @@ impl WinState {
                     }
                     self.select_when_there = began;
                 }
+                Done::SystemProxy { result } => {
+                    self.system_busy = false;
+                    self.refresh_status();
+                    match result {
+                        Ok(said) => self.status.notice = said,
+                        Err(why) => self.status.error = why,
+                    }
+                }
                 Done::Launched { result, then } => {
                     let adopted = result.and_then(|launched| self.adopt(launched));
                     match (adopted, then) {
+                        (Ok(()), Pending::Show) => self.compose.notice.clear(),
+                        (Err(e), Pending::Show) => {
+                            self.status.notice.clear();
+                            self.status.error = format!("the proxy could not be started: {e}");
+                        }
                         (Ok(()), Pending::Send(id)) => self.send_now(id),
                         (Ok(()), Pending::Compose(requests)) => {
                             let Some((control, _)) = self.proxy() else { continue };

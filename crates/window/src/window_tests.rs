@@ -317,3 +317,470 @@ fn opening_a_session_replaces_what_is_shown() {
     assert_eq!(s.model.dir(), dir);
     assert!(s.status.error.contains("is not a session"), "{}", s.status.error);
 }
+
+fn text(key: &str) -> Key {
+    Key::Text(key.into())
+}
+
+fn mark_of(dir: &Path, seq: u64) -> Option<marks::Mark> {
+    marks::read(dir).unwrap().entries.get(&seq).cloned()
+}
+
+#[test]
+fn the_b_key_bookmarks_the_selected_rows_in_marks_json() {
+    let (_tmp, mut s) = canned();
+    let dir = s.model.dir().to_path_buf();
+    // With nothing selected there is nothing to mark: the key is not the list's.
+    assert!(!press(&mut s, text("b")));
+    assert!(!dir.join("marks.json").exists());
+
+    s.select(Some(4));
+    assert!(press(&mut s, text("b")));
+    assert_eq!(mark_of(&dir, 4), Some(marks::Mark { bookmark: true, ..marks::Mark::default() }), "what the Data API's ?bookmarked reads");
+    assert!(s.model.marks().entries[&4].bookmark, "and the window shows it without reading the file again");
+    assert_eq!(selection(&dir), [4], "the selection is still what it was");
+    s.filter = TextEdit::new("is:bookmarked");
+    assert_eq!(s.rows().len(), 1, "the rows follow");
+    s.filter = TextEdit::new("");
+
+    // A second press takes it back, and a mark with nothing set is not kept.
+    assert!(press(&mut s, text("b")));
+    assert_eq!(mark_of(&dir, 4), None);
+    assert!(!s.model.marks().entries.contains_key(&4));
+
+    // `s` strikes through, and takes that back.
+    assert!(press(&mut s, text("s")));
+    assert_eq!(mark_of(&dir, 4), Some(marks::Mark { strike: true, ..marks::Mark::default() }));
+    s.filter = TextEdit::new("is:struck");
+    assert_eq!(s.rows().len(), 1);
+    s.filter = TextEdit::new("");
+    assert!(press(&mut s, text("s")));
+    assert_eq!(mark_of(&dir, 4), None);
+
+    // What somebody else has said about another exchange meanwhile is not written over.
+    marks::update(&dir, |m| m.entries.entry(7).or_default().highlight = Some("red".into())).unwrap();
+    assert!(press(&mut s, text("b")));
+    let written = marks::read(&dir).unwrap();
+    assert!(written.entries[&4].bookmark && written.entries[&7].highlight.as_deref() == Some("red"));
+
+    // With a modifier held, in capitals, or in Compose, the key is somebody else's.
+    assert!(!s.key(&KeyEvent { key: text("b"), mods: Mods { cmd: true, ..Mods::default() } }));
+    assert!(!press(&mut s, text("B")));
+    assert!(!press(&mut s, text("x")));
+    assert!(marks::read(&dir).unwrap().entries[&4].bookmark);
+    assert_eq!(s.status.error, "");
+}
+
+#[test]
+fn number_keys_set_and_clear_the_highlight() {
+    let (_tmp, mut s) = canned();
+    let dir = s.model.dir().to_path_buf();
+    assert!(!press(&mut s, text("1")), "nothing is selected");
+    s.select(Some(7));
+    // 1 to 8, in the order of the colours.
+    for (n, colour) in marks::COLOURS.iter().enumerate() {
+        assert!(press(&mut s, text(&(n + 1).to_string())));
+        assert_eq!(mark_of(&dir, 7).and_then(|mark| mark.highlight).as_deref(), Some(*colour), "key {}", n + 1);
+        assert_eq!(s.model.marks().entries[&7].highlight.as_deref(), Some(*colour));
+    }
+    assert_eq!(marks::COLOURS, ["red", "orange", "yellow", "green", "blue", "purple", "pink", "gray"]);
+    assert!(!press(&mut s, text("9")), "there is no ninth colour");
+    assert_eq!(mark_of(&dir, 7).and_then(|mark| mark.highlight).as_deref(), Some("gray"));
+
+    // 0 clears the colour and nothing else.
+    assert!(press(&mut s, text("b")));
+    assert!(press(&mut s, text("0")));
+    assert_eq!(mark_of(&dir, 7), Some(marks::Mark { bookmark: true, ..marks::Mark::default() }));
+    assert!(press(&mut s, text("b")));
+    assert!(press(&mut s, text("0")), "clearing what is clear is still the list's key");
+    assert_eq!(mark_of(&dir, 7), None);
+    assert_eq!(s.status.error, "");
+}
+
+#[test]
+fn marks_are_set_on_everything_that_is_selected() {
+    use crate::window::MarkChange;
+    let (_tmp, mut s) = canned();
+    let dir = s.model.dir().to_path_buf();
+    // Three rows, a tunnel among them.
+    s.select_many(&[3, 4, 13]);
+    assert!(press(&mut s, text("3")));
+    for seq in [3, 4, 13] {
+        assert_eq!(mark_of(&dir, seq).and_then(|mark| mark.highlight).as_deref(), Some("yellow"), "exchange {seq}");
+    }
+    assert_eq!(mark_of(&dir, 5), None, "and nothing else");
+    assert_eq!(selection(&dir), [3, 4, 13]);
+
+    // One of them is bookmarked already (the command line did it): `b` bookmarks the
+    // rest, and only when all of them are does it take the bookmark off.
+    marks::update(&dir, |m| m.entries.entry(4).or_default().bookmark = true).unwrap();
+    s.model.reload_marks();
+    assert!(press(&mut s, text("b")));
+    assert!([3, 4, 13].iter().all(|seq| mark_of(&dir, *seq).unwrap().bookmark));
+    assert!(press(&mut s, text("b")));
+    assert!([3, 4, 13].iter().all(|seq| !mark_of(&dir, *seq).unwrap().bookmark));
+
+    // Strikethrough the same way; the colour stays.
+    marks::update(&dir, |m| m.entries.entry(13).or_default().strike = true).unwrap();
+    s.model.reload_marks();
+    assert!(press(&mut s, text("s")));
+    assert!([3, 4, 13].iter().all(|seq| mark_of(&dir, *seq) == Some(marks::Mark { bookmark: false, highlight: Some("yellow".into()), strike: true })));
+    assert!(press(&mut s, text("s")));
+    assert!(press(&mut s, text("0")));
+    assert!([3, 4, 13].iter().all(|seq| mark_of(&dir, *seq).is_none()));
+
+    // The menu does what the keys do.
+    s.context = Some(rune::PointerPress { x: 10.0, y: 10.0 });
+    s.mark(MarkChange::Highlight(Some("pink")));
+    assert!(s.context.is_none(), "and closes");
+    s.mark(MarkChange::Bookmark);
+    s.mark(MarkChange::Strike);
+    assert!([3, 4, 13].iter().all(|seq| mark_of(&dir, *seq) == Some(marks::Mark { bookmark: true, highlight: Some("pink".into()), strike: true })));
+    s.mark(MarkChange::Highlight(None));
+    assert!([3, 4, 13].iter().all(|seq| mark_of(&dir, *seq).unwrap().highlight.is_none()));
+
+    // In a session that cannot be written to, the reason is said.
+    let (_other, mut gone) = canned();
+    gone.select(Some(1));
+    std::fs::remove_dir_all(gone.model.dir()).unwrap();
+    assert!(press(&mut gone, text("b")));
+    assert!(gone.status.error.contains("marks.json"), "{}", gone.status.error);
+}
+
+#[test]
+fn find_lists_hits_and_a_hit_opens_its_exchange_and_tab() {
+    use crate::find::Place;
+    use crate::viewers::Viewer;
+    use crate::window::{FIND_KEY, Screen};
+    let (_tmp, mut s) = canned();
+    let find = KeyEvent { key: Key::Command('f'), mods: Mods { cmd: true, ..Mods::default() } };
+    // From Compose too: what is searched is the traffic.
+    s.screen = Screen::Compose;
+    assert!(s.shortcut(&find));
+    assert_eq!(s.screen, Screen::Traffic);
+    assert!(s.find.is_some());
+    assert_eq!(s.focus, Some(FIND_KEY));
+
+    let look_for = |s: &mut WinState, needle: &str| {
+        s.find.as_mut().unwrap().query = TextEdit::new(needle);
+        s.find_changed();
+        pump_until(s, "the search", |s| s.find.as_ref().is_some_and(|find| find.done()));
+        s.find.as_ref().unwrap().hits.iter().map(|hit| (hit.seq, hit.place)).collect::<Vec<_>>()
+    };
+    assert_eq!(look_for(&mut s, "seen_fees"), [(4, Place::ResponseHeader)]);
+    s.detail.view.response = Viewer::Json;
+    s.open_hit(0);
+    assert_eq!((s.selected, s.tab, s.detail.view.response), (Some(4), Tab::Response, Viewer::Headers));
+    assert_eq!(selection(s.model.dir()), [4]);
+    assert_eq!(s.find.as_ref().unwrap().at, Some(0));
+
+    // A hit in a body opens the body; a viewer that shows the body already is kept.
+    assert_eq!(look_for(&mut s, "listing_id"), [(10, Place::RequestBody), (8, Place::RequestBody), (4, Place::RequestBody)]);
+    assert_eq!(s.find.as_ref().unwrap().at, None, "new hits: none of them is open");
+    s.open_hit(1);
+    assert_eq!((s.selected, s.tab, s.detail.view.request), (Some(8), Tab::Request, Viewer::Text));
+    s.detail.view.request = Viewer::Json;
+    s.open_hit(2);
+    assert_eq!((s.selected, s.tab, s.detail.view.request), (Some(4), Tab::Request, Viewer::Json));
+
+    // A message of a WebSocket is opened in its list.
+    assert_eq!(look_for(&mut s, "another buyer"), [(14, Place::WebSocket)]);
+    s.open_hit(0);
+    assert_eq!((s.selected, s.tab, s.detail.view.message), (Some(14), Tab::WebSocket, Some(2)));
+    assert_eq!(look_for(&mut s, "pinned.example"), [(13, Place::Url)]);
+    s.open_hit(0);
+    assert_eq!((s.selected, s.tab), (Some(13), Tab::Overview));
+    s.open_hit(99);
+    assert_eq!(s.selected, Some(13), "a hit that is not there opens nothing");
+
+    // An empty field finds nothing and searches nothing; the case switch searches again.
+    assert_eq!(look_for(&mut s, ""), []);
+    assert_eq!(look_for(&mut s, "MAX-AGE"), [(4, Place::ResponseHeader)]);
+    s.toggle_find_case();
+    pump_until(&mut s, "the search", |s| s.find.as_ref().is_some_and(|find| find.done()));
+    assert!(s.find.as_ref().unwrap().hits.is_empty());
+
+    // The same key again goes back to the field; closing ends the search.
+    assert!(s.shortcut(&find));
+    assert!(s.find.is_some());
+    s.close_find();
+    assert!(s.find.is_none());
+    // Another session has other things to find.
+    assert!(s.shortcut(&find));
+    let other = tempfile::tempdir().unwrap();
+    let dir = other.path().join("other");
+    demo::canned(&dir).unwrap();
+    s.open_session(&dir);
+    assert!(s.find.is_none());
+}
+
+#[test]
+fn a_closed_draft_is_kept_to_be_reopened() {
+    use crate::compose::CLOSED_KEPT;
+    use crate::window::Screen;
+    let (_tmp, mut s) = canned();
+    let reopen = KeyEvent { key: Key::Command('t'), mods: Mods { cmd: true, shift: true, ..Mods::default() } };
+    assert!(!s.shortcut(&reopen), "nothing was closed");
+
+    // A draft that was never saved, closed: it is said, and it comes back as it was.
+    s.edit_in_compose(4);
+    let made = s.compose.current().unwrap().draft.clone();
+    assert!(s.compose.current().unwrap().unsaved());
+    s.compose.close(0);
+    assert!(s.compose.open.is_empty());
+    assert_eq!(s.compose.closed.len(), 1);
+    assert!(s.compose.notice.contains("Reopen"), "{}", s.compose.notice);
+    s.screen = Screen::Traffic;
+    assert!(s.shortcut(&reopen));
+    assert_eq!(s.screen, Screen::Compose);
+    assert_eq!(s.compose.current().map(|open| &open.draft), Some(&made));
+    assert_eq!(s.compose.current().unwrap().edits.url.text, made.url, "its fields are filled again");
+    assert!(s.compose.closed.is_empty());
+    assert!(!s.shortcut(&reopen));
+
+    // An empty draft nobody typed into is not worth keeping.
+    s.compose.close(0);
+    s.compose.closed.clear();
+    s.compose.new_draft();
+    s.compose.close(0);
+    assert!(s.compose.closed.is_empty());
+
+    // A saved request with changes that were not saved: reopened with the changes, and
+    // still the saved request's tab.
+    s.edit_in_compose(3);
+    s.compose.save_current(0);
+    let id = s.compose.current().unwrap().draft.id;
+    let open = s.compose.current_mut().unwrap();
+    open.draft.method = "PUT".into();
+    assert!(open.unsaved());
+    s.compose.close(0);
+    assert!(s.compose.reopen_closed());
+    let open = s.compose.current().unwrap();
+    assert_eq!((open.draft.id, open.draft.method.as_str(), open.unsaved()), (id, "PUT", true));
+    assert_eq!(open.saved.as_ref().map(|saved| saved.method.as_str()), Some("GET"));
+    // Reopened while the request is open again from the list: that tab, not a second one.
+    s.compose.close(0);
+    s.compose.open_saved(id);
+    assert!(s.compose.reopen_closed());
+    assert_eq!(s.compose.open.len(), 1);
+
+    // The last ten that were closed, the last one first.
+    s.compose.close(0);
+    s.compose.closed.clear();
+    for n in 0..CLOSED_KEPT + 3 {
+        let open = s.compose.new_draft();
+        open.draft.set_url(&format!("https://shop.example.com/{n}"));
+        s.compose.close(0);
+    }
+    assert_eq!((CLOSED_KEPT, s.compose.closed.len()), (10, 10));
+    for n in (3..CLOSED_KEPT + 3).rev() {
+        assert!(s.compose.reopen_closed());
+        assert_eq!(s.compose.current().unwrap().draft.url, format!("https://shop.example.com/{n}"));
+    }
+    assert!(!s.compose.reopen_closed());
+}
+
+/// A `networksetup` that exists only here: one service that has no proxy set. It keeps
+/// what it was asked to run and runs nothing.
+#[derive(Default)]
+struct Network {
+    reads: Vec<Vec<String>>,
+    sets: Vec<Vec<String>>,
+    /// The command of this name exits with 1 (`-setwebproxy`: pointing a service at a proxy).
+    fail: Option<&'static str>,
+}
+
+struct FakeRunner(std::sync::Arc<std::sync::Mutex<Network>>);
+
+impl geist_core::trust::Runner for FakeRunner {
+    fn run(&mut self, program: &str, args: &[String]) -> std::io::Result<i32> {
+        assert_eq!(program, "networksetup");
+        let mut network = self.0.lock().unwrap();
+        network.sets.push(args.to_vec());
+        Ok(if network.fail == Some(args[0].as_str()) { 1 } else { 0 })
+    }
+
+    fn output(&mut self, program: &str, args: &[String]) -> std::io::Result<(i32, String)> {
+        assert_eq!(program, "networksetup");
+        self.0.lock().unwrap().reads.push(args.to_vec());
+        let said = match args[0].as_str() {
+            "-listallnetworkservices" => "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\n",
+            "-getwebproxy" | "-getsecurewebproxy" | "-getsocksfirewallproxy" => "Enabled: No\nServer: \nPort: 0\nAuthenticated Proxy Enabled: 0\n",
+            "-getproxybypassdomains" => "There aren't any bypass domains set on Wi-Fi.\n",
+            other => panic!("the window asked networksetup for {other}"),
+        };
+        Ok((0, said.to_string()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_system_proxy_is_switched_through_the_runner_it_is_given() {
+    use std::sync::{Arc, Mutex};
+    let tmp = tempfile::tempdir().unwrap();
+    let control: PathBuf = tmp.path().join("c.sock");
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let running = runtime.block_on(Proxy::start(config(tmp.path(), &control))).unwrap();
+    let port = running.http_addr().port().to_string();
+    let state = tmp.path().join("ca/system-proxy.json");
+
+    let mut s = WinState::attached(&control, || {}).unwrap();
+    assert!(!s.status.system_proxy);
+    assert!(!s.can_switch_system_proxy(), "a window that was given no runner offers no switch");
+    s.switch_system_proxy();
+    assert!(!s.system_busy && s.status.error.contains("cannot switch the system proxy"), "{}", s.status.error);
+
+    // The real one cannot be had here, whoever asks.
+    let Err(refused) = crate::actions::system_runner() else { panic!("a test was handed the real networksetup") };
+    assert!(refused.to_string().contains("never run"), "{refused}");
+
+    let network = Arc::new(Mutex::new(Network::default()));
+    let handed = network.clone();
+    s.runners = Some(Arc::new(move || Ok(Box::new(FakeRunner(handed.clone())))));
+    // Where the proxy keeps what the system had: its own directory, a temporary one here.
+    s.config_dir = Some(tmp.path().join("ca"));
+    assert!(s.can_switch_system_proxy());
+
+    // On: asked on a worker, and said in the status line when it is through.
+    s.switch_system_proxy();
+    assert!(s.system_busy, "the window does not wait for it");
+    s.switch_system_proxy();
+    pump_until(&mut s, "the switch", |s| !s.system_busy);
+    assert_eq!(s.status.error, "");
+    assert!(s.status.system_proxy);
+    assert!(s.status.notice.contains("System proxy on") && s.status.notice.contains("Wi-Fi"), "{}", s.status.notice);
+    assert!(state.is_file(), "what the system had is saved where `geist system-proxy off` finds it");
+    assert_eq!(control::request(&control, "status").unwrap()["system_proxy"], true, "the proxy says the same");
+    {
+        let network = network.lock().unwrap();
+        let on: Vec<String> = ["-setwebproxy", "Wi-Fi", "127.0.0.1", &port].map(String::from).to_vec();
+        assert!(network.sets.contains(&on), "{:?}", network.sets);
+        assert_eq!(network.sets.len(), 3, "once, although it was pressed twice: web, secure web, the bypass list");
+        assert!(network.sets.iter().all(|set| set[1] == "Wi-Fi"), "a service that is switched off is left alone");
+    }
+
+    // Off: what was there is put back.
+    network.lock().unwrap().sets.clear();
+    s.switch_system_proxy();
+    pump_until(&mut s, "the switch", |s| !s.system_busy);
+    assert_eq!(s.status.error, "");
+    assert!(!s.status.system_proxy);
+    assert!(s.status.notice.contains("System proxy off"), "{}", s.status.notice);
+    assert!(!state.exists());
+    let off: Vec<String> = ["-setwebproxystate", "Wi-Fi", "off"].map(String::from).to_vec();
+    assert!(network.lock().unwrap().sets.contains(&off));
+
+    // On, and the first setting cannot be changed: the error is shown in its own words,
+    // and the window does not say the system points here.
+    network.lock().unwrap().fail = Some("-setwebproxy");
+    s.switch_system_proxy();
+    pump_until(&mut s, "the switch", |s| !s.system_busy);
+    assert!(!s.status.system_proxy);
+    assert!(s.status.error.contains("networksetup -setwebproxy Wi-Fi 127.0.0.1") && s.status.error.contains("failed with exit code 1"), "{}", s.status.error);
+    assert!(s.status.error.contains("put back"), "{}", s.status.error);
+    assert_eq!(s.status.notice, "");
+    assert!(!state.exists(), "nothing is left to put back");
+
+    // A runner that cannot be had at all is said too.
+    s.runners = Some(Arc::new(|| Err(std::io::Error::other("no runner today"))));
+    s.switch_system_proxy();
+    pump_until(&mut s, "the switch", |s| !s.system_busy);
+    assert!(s.status.error.contains("no runner today"), "{}", s.status.error);
+
+    // Left on by somebody (`geist system-proxy on`): the window shows it when it
+    // attaches, and can put it back even when the proxy has gone.
+    network.lock().unwrap().fail = None;
+    let handed = network.clone();
+    geist_core::sysproxy::on(&tmp.path().join("ca"), running.http_addr(), None, &mut FakeRunner(network.clone())).unwrap();
+    let mut late = WinState::attached(&control, || {}).unwrap();
+    assert!(late.status.system_proxy, "from the proxy's status");
+    late.runners = Some(Arc::new(move || Ok(Box::new(FakeRunner(handed.clone())))));
+    late.config_dir = Some(tmp.path().join("ca"));
+    runtime.block_on(running.stop());
+    pump_until(&mut late, "the end of the feed", |s| s.model.stopped());
+    assert!(late.can_switch_system_proxy());
+    late.switch_system_proxy();
+    pump_until(&mut late, "the switch", |s| !s.system_busy);
+    assert!(!late.status.system_proxy && !state.exists(), "{}", late.status.error);
+    // With no proxy and nothing to put back there is nothing to switch.
+    assert!(!late.can_switch_system_proxy());
+}
+
+#[test]
+fn the_menu_starts_and_stops_the_windows_own_proxy() {
+    use crate::actions::Launched;
+    let (tmp, mut s) = canned();
+    let read_only = s.model.dir().to_path_buf();
+    assert!(!s.can_start_proxy(), "a window that was given no launcher cannot start one");
+    let (dir, control) = (tmp.path().join("own"), tmp.path().join("own.sock"));
+    let (at, socket) = (dir.clone(), control.clone());
+    s.launcher = Some(std::sync::Arc::new(move || {
+        std::fs::create_dir_all(&at)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let running = runtime.block_on(Proxy::start(config(&at, &socket)))?;
+        Ok(Launched::Own(running, runtime))
+    }));
+    assert!(s.can_start_proxy() && !s.can_stop_proxy());
+
+    s.menu = true;
+    s.start_proxy();
+    assert!(!s.menu);
+    pump_until(&mut s, "the window's own proxy", |s| s.status.origin == Origin::Own);
+    assert_eq!(s.run_state(), RunState::Recording);
+    assert_eq!(s.model.dir(), dir.join("session"));
+    assert!(s.status.notice.contains("Started a proxy on 127.0.0.1:"), "{}", s.status.notice);
+    assert!(control::request(&control, "status").is_ok());
+    assert!(!s.can_start_proxy() && s.can_stop_proxy());
+
+    // Not while the system points at it: that would leave the system without a network.
+    s.status.system_proxy = true;
+    s.stop_proxy();
+    assert_eq!(s.run_state(), RunState::Recording);
+    assert!(s.status.error.contains("switch it off first"), "{}", s.status.error);
+    s.status.system_proxy = false;
+
+    // Stop: the proxy ends in order, and what it recorded stays to be read.
+    s.stop_proxy();
+    assert_eq!(s.run_state(), RunState::Stopped);
+    assert!(control::request(&control, "status").is_err(), "the proxy still answers");
+    assert_eq!(s.model.dir(), dir.join("session"));
+    assert!(s.status.notice.contains("stopped"), "{}", s.status.notice);
+    assert!(s.can_start_proxy() && !s.can_stop_proxy());
+    assert!(read_only.join("index.jsonl").is_file());
+
+    // A proxy somebody else started is not the window's to stop.
+    let other: PathBuf = tmp.path().join("other.sock");
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let running = runtime.block_on(Proxy::start(config(&tmp.path().join("other"), &other))).unwrap();
+    let mut attached = WinState::attached(&other, || {}).unwrap();
+    assert!(!attached.can_stop_proxy() && !attached.can_start_proxy());
+    attached.stop_proxy();
+    assert!(control::request(&other, "status").is_ok());
+    assert!(attached.status.error.contains("not this window's"), "{}", attached.status.error);
+    runtime.block_on(running.stop());
+}
+
+#[test]
+fn the_certificate_panel_says_where_the_ca_is_and_installs_nothing() {
+    let (tmp, mut s) = canned();
+    // Without a directory (a scene, a test that names none) nothing on the disk is asked.
+    s.menu = true;
+    s.open_certificate();
+    assert!(!s.menu);
+    let panel = s.certificate.take().unwrap();
+    assert_eq!((panel.path.as_deref(), panel.exists), (None, false));
+    assert_eq!(panel.address, "http://geist.proxy/");
+    assert_eq!(panel.install, "geist ca install");
+
+    let dir = tmp.path().join("config");
+    s.config_dir = Some(dir.clone());
+    s.open_certificate();
+    let panel = s.certificate.take().unwrap();
+    assert_eq!((panel.path.clone(), panel.exists), (Some(dir.join("ca.pem")), false), "no proxy has made one yet");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ca.pem"), "-----BEGIN CERTIFICATE-----\n").unwrap();
+    s.open_certificate();
+    assert!(s.certificate.as_ref().unwrap().exists);
+    // Looking is all it did.
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}

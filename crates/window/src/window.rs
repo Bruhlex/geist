@@ -9,14 +9,18 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::io;
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rune::{Align, Color, Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, Mods, Side, TextEdit, Tx, col, el, row, text, text_input};
 use serde_json::json;
-use geist_core::{RunningProxy, control, marks, session};
+use geist_core::{RunningProxy, control, marks, session, sysproxy};
 
-use crate::actions::{Jobs, Launcher};
+use crate::actions::{Jobs, Launcher, Runners};
+use crate::find::{Hit, Place, Search};
+use crate::menu::Certificate;
+use crate::viewers::Viewer;
 use crate::compose::Compose;
 use crate::detail::{self, Pane};
 use crate::feed::{self, Feed, Source};
@@ -74,6 +78,44 @@ pub struct RepeatDialog {
     pub error: String,
 }
 
+/// What a key or the menu of a row says about the exchanges that are selected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MarkChange {
+    /// Bookmarks them all; takes the bookmark off when all of them have one.
+    Bookmark,
+    /// Strikes them all through; takes that back when all of them are.
+    Strike,
+    /// One of [`marks::COLOURS`] for all of them, or none.
+    Highlight(Option<&'static str>),
+}
+
+/// The key of Find's field, for whoever gives it the focus.
+pub const FIND_KEY: &str = "find-input";
+
+/// Find, open under the list: what is looked for and what was found.
+pub struct Find {
+    pub query: TextEdit,
+    pub case_sensitive: bool,
+    /// The search the hits are of, while it runs.
+    search: Option<Search>,
+    pub hits: Vec<Hit>,
+    /// The hit that was opened last.
+    pub at: Option<usize>,
+    /// There was more to find than is listed.
+    pub capped: bool,
+}
+
+impl Find {
+    fn new() -> Find {
+        Find { query: TextEdit::new(""), case_sensitive: false, search: None, hits: Vec::new(), at: None, capped: false }
+    }
+
+    /// Nothing is being looked for: every hit there is, is listed.
+    pub fn done(&self) -> bool {
+        self.search.as_ref().is_none_or(Search::done)
+    }
+}
+
 /// Where what the window shows comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Origin {
@@ -94,12 +136,17 @@ pub struct Status {
     pub origin: Origin,
     /// Where the proxy listens for HTTP, `127.0.0.1:8888`. Empty without a proxy.
     pub address: String,
+    /// Where it listens for SOCKS5, when it does.
+    pub socks: Option<String>,
     /// The Data API of the run, `http://127.0.0.1:7777`, when it has one.
     pub api: Option<String>,
-    /// Whether this program has pointed the system's proxy settings at the proxy.
+    /// Whether the system's proxy settings point at the proxy: what the proxy's `status`
+    /// says, or the state saved in the window's own config directory.
     pub system_proxy: bool,
     /// The last thing that went wrong, for the status line. Empty when nothing did.
     pub error: String,
+    /// The last thing that was done and is worth saying, for the status line.
+    pub notice: String,
 }
 
 /// What the recording light says.
@@ -164,6 +211,19 @@ pub struct WinState {
     pub status: Status,
     /// The toolbar's menu is open.
     pub menu: bool,
+    /// Find is open under the list.
+    pub find: Option<Find>,
+    /// "Certificate…" is open.
+    pub certificate: Option<Certificate>,
+    /// Where the proxy keeps its certificate authority and what it saved of the system's
+    /// proxy settings. `None`: nothing there is read or written (a scene, a test that
+    /// names no directory).
+    pub config_dir: Option<PathBuf>,
+    /// What runs `networksetup` when the system proxy is switched. `None`: the window
+    /// cannot switch it.
+    pub runners: Option<Runners>,
+    /// A switch of the system proxy is under way.
+    pub system_busy: bool,
     /// The list's scroll offset and the height of what it shows, as the list last reported
     /// them: what a key needs to know to keep the selection in sight.
     pub scroll: Rc<Cell<[f32; 2]>>,
@@ -202,6 +262,11 @@ impl Default for WinState {
             detail: Pane::default(),
             status: Status::default(),
             menu: false,
+            find: None,
+            certificate: None,
+            config_dir: None,
+            runners: None,
+            system_busy: false,
             scroll: Rc::new(Cell::new([0.0, 0.0])),
             rows_cache: RefCell::new(None),
             marks_read: 0.0,
@@ -230,7 +295,14 @@ impl WinState {
         Ok(WinState {
             model: Model::open(Path::new(&dir))?,
             feed,
-            status: Status { origin: Origin::Attached, address: text("http").unwrap_or_default(), api: text("api"), ..Status::default() },
+            status: Status {
+                origin: Origin::Attached,
+                address: text("http").unwrap_or_default(),
+                socks: text("socks"),
+                api: text("api"),
+                system_proxy: status["system_proxy"] == true,
+                ..Status::default()
+            },
             ..WinState::default()
         })
     }
@@ -241,11 +313,36 @@ impl WinState {
         let status = Status {
             origin: Origin::Own,
             address: running.http_addr().to_string(),
+            socks: running.socks_addr().map(|addr| addr.to_string()),
             api: running.api_addr().map(|addr| format!("http://{addr}")),
             ..Status::default()
         };
         let feed = Feed::start(Source::Own(running), waker);
-        Ok(WinState { model: Model::open(&dir)?, feed, status, _runtime: Some(runtime), ..WinState::default() })
+        let mut own = WinState { model: Model::open(&dir)?, feed, status, _runtime: Some(runtime), ..WinState::default() };
+        // The system may have been left pointing at this port by a proxy before this one.
+        own.refresh_status();
+        Ok(own)
+    }
+
+    /// Lets go of the runtime the window's own proxy ran on, once that proxy has stopped.
+    pub(crate) fn drop_runtime(&mut self) {
+        self._runtime = None;
+    }
+
+    /// Asks the proxy that is followed what it is now (`status`): its Data API, its SOCKS
+    /// port, whether the system points at it. Beside what the proxy says of the system
+    /// proxy counts what is saved in the window's own config directory: the two are the
+    /// same directory unless the proxy was started with another.
+    pub fn refresh_status(&mut self) {
+        let said = self.proxy().and_then(|(control, _)| control::request(&control, "status").ok()).filter(|said| said["ok"] == true);
+        let saved = self.config_dir.as_ref().map(|dir| self.status.address.parse::<SocketAddr>().is_ok_and(|http| sysproxy::points_at(dir, http)));
+        if let Some(said) = &said {
+            let text = |key: &str| said[key].as_str().map(str::to_string);
+            (self.status.api, self.status.socks) = (text("api"), text("socks"));
+        }
+        if said.is_some() || saved.is_some() {
+            self.status.system_proxy = said.is_some_and(|said| said["system_proxy"] == true) || saved == Some(true);
+        }
     }
 
     /// A window with nothing in it but the reason.
@@ -281,6 +378,9 @@ impl WinState {
         self.context = None;
         self.repeat_dialog = None;
         self.menu = false;
+        // What was found was found in the session that was shown.
+        self.find = None;
+        self.certificate = None;
         *self.rows_cache.borrow_mut() = None;
         // The pane's workers go on waking this window.
         self.detail = Pane::with_waker(self.detail.waker());
@@ -400,6 +500,166 @@ impl WinState {
         }
     }
 
+    /// Says `change` about everything that is selected, in `marks.json`: where the command
+    /// line and the Data API read it (`?bookmarked`, `?highlighted`).
+    pub fn mark(&mut self, change: MarkChange) {
+        self.context = None;
+        let selection = self.selection();
+        if selection.is_empty() || self.model.dir().as_os_str().is_empty() {
+            return;
+        }
+        let marked = marks::update(self.model.dir(), |marks| {
+            let has = |marks: &marks::Marks, seq: &u64, of: fn(&marks::Mark) -> bool| marks.entries.get(seq).is_some_and(of);
+            // A switch for several rows: on for all unless all are on already.
+            let on = match change {
+                MarkChange::Bookmark => !selection.iter().all(|seq| has(marks, seq, |mark| mark.bookmark)),
+                MarkChange::Strike => !selection.iter().all(|seq| has(marks, seq, |mark| mark.strike)),
+                MarkChange::Highlight(_) => true,
+            };
+            for seq in &selection {
+                let mark = marks.entries.entry(*seq).or_default();
+                match change {
+                    MarkChange::Bookmark => mark.bookmark = on,
+                    MarkChange::Strike => mark.strike = on,
+                    MarkChange::Highlight(colour) => mark.highlight = colour.map(str::to_string),
+                }
+            }
+        });
+        match marked {
+            Ok(marks) => {
+                self.model.set_marks(marks);
+                self.status.error.clear();
+            }
+            Err(e) => self.status.error = format!("the marks could not be written to marks.json: {e}"),
+        }
+    }
+
+    /// What `key`, typed with nothing held, says about the selected rows: `b` bookmarks,
+    /// `s` strikes through, `1` to `8` highlight in the order of [`marks::COLOURS`], `0`
+    /// takes the colour off.
+    fn mark_of_key(key: &str) -> Option<MarkChange> {
+        match key {
+            "b" => Some(MarkChange::Bookmark),
+            "s" => Some(MarkChange::Strike),
+            "0" => Some(MarkChange::Highlight(None)),
+            digit => {
+                let n: usize = digit.parse().ok().filter(|_| digit.len() == 1)?;
+                marks::COLOURS.get(n.checked_sub(1)?).map(|colour| MarkChange::Highlight(Some(colour)))
+            }
+        }
+    }
+
+    /// `mod+f`: Find, open under the list with the focus in its field.
+    pub fn open_find(&mut self) {
+        self.screen = Screen::Traffic;
+        self.menu = false;
+        self.context = None;
+        self.find.get_or_insert_with(Find::new);
+        self.focus = Some(FIND_KEY);
+    }
+
+    pub fn close_find(&mut self) {
+        // Dropped, its search ends.
+        self.find = None;
+    }
+
+    /// What Find's field says has changed: what was found is forgotten, and the session is
+    /// searched for what it says now.
+    pub fn find_changed(&mut self) {
+        let dir = self.model.dir().to_path_buf();
+        let waker = self.jobs.waker.clone();
+        let Some(find) = &mut self.find else { return };
+        if let Some(search) = &mut find.search {
+            search.cancel();
+        }
+        (find.hits, find.at, find.capped) = (Vec::new(), None, false);
+        let needle = find.query.text.to_string();
+        find.search = (!needle.is_empty() && !dir.as_os_str().is_empty()).then(|| {
+            Search::start(dir, needle, find.case_sensitive, move || {
+                if let Some(wake) = &waker {
+                    wake();
+                }
+            })
+        });
+    }
+
+    /// Whether capitals and small letters are told apart; the session is searched again.
+    pub fn toggle_find_case(&mut self) {
+        if let Some(find) = &mut self.find {
+            find.case_sensitive = !find.case_sensitive;
+        }
+        self.find_changed();
+    }
+
+    /// Takes what the search has found. True when something changed.
+    fn take_hits(&mut self) -> bool {
+        let Some(find) = &mut self.find else { return false };
+        let Some(search) = &mut find.search else { return false };
+        let found = search.poll();
+        let changed = !found.is_empty() || search.done();
+        find.hits.extend(found);
+        find.capped = search.capped();
+        if search.done() {
+            find.search = None;
+        }
+        changed
+    }
+
+    /// Selects the exchange of hit `at` and opens the tab the hit is in.
+    pub fn open_hit(&mut self, at: usize) {
+        let Some(hit) = self.find.as_ref().and_then(|find| find.hits.get(at)).cloned() else { return };
+        if self.model.entry(hit.seq).is_none() {
+            self.status.error = format!("exchange {} is not in the list yet", hit.seq);
+            return;
+        }
+        self.select(Some(hit.seq));
+        self.reveal = true;
+        if let Some(find) = &mut self.find {
+            find.at = Some(at);
+        }
+        // A viewer that shows the body is kept; one that shows something else gives way.
+        let body = |viewer: Viewer| if matches!(viewer, Viewer::Headers | Viewer::Query) { Viewer::Text } else { viewer };
+        let view = &mut self.detail.view;
+        self.tab = match hit.place {
+            Place::Url => Tab::Overview,
+            Place::RequestHeader => {
+                view.request = Viewer::Headers;
+                Tab::Request
+            }
+            Place::RequestBody => {
+                view.request = body(view.request);
+                Tab::Request
+            }
+            Place::ResponseHeader => {
+                view.response = Viewer::Headers;
+                Tab::Response
+            }
+            Place::ResponseBody => {
+                view.response = body(view.response);
+                Tab::Response
+            }
+            Place::WebSocket => {
+                view.message = hit.message;
+                Tab::WebSocket
+            }
+        };
+    }
+
+    /// The hit after the one that is open (the first when none is), opened: what Enter in
+    /// Find's field does. After the last comes the first.
+    pub fn next_hit(&mut self) {
+        let Some(find) = &self.find else { return };
+        if !find.hits.is_empty() {
+            self.open_hit(find.at.map_or(0, |at| (at + 1) % find.hits.len()));
+        }
+    }
+
+    /// Menu, Certificate…: where the proxy's certificate authority is to be had.
+    pub fn open_certificate(&mut self) {
+        self.menu = false;
+        self.certificate = Some(Certificate::of(self.config_dir.as_deref()));
+    }
+
     /// Hides everything recorded so far. No file is deleted.
     pub fn clear(&mut self) {
         self.select(None);
@@ -443,18 +703,29 @@ impl WinState {
             feed::apply(&mut self.model, event);
             changed = true;
         }
-        changed | self.take_done()
+        changed | self.take_done() | self.take_hits()
     }
 
     /// The keys of the two tabs: `mod+enter` sends, `mod+s` saves, `mod+t` opens a new
     /// draft and `mod+w` closes the one in front (Compose); `mod+r` repeats what is selected
-    /// and `mod+e` opens it in Compose (Traffic). True when the key was one of these.
+    /// and `mod+e` opens it in Compose (Traffic); `mod+f` opens Find and `mod+shift+t`
+    /// brings back the draft that was closed last (both). True when the key was one of these.
     pub fn shortcut(&mut self, event: &KeyEvent) -> bool {
         let mods = event.mods;
-        if !mods.cmd || mods.alt || mods.shift || self.repeat_dialog.is_some() {
+        if !mods.cmd || mods.alt || self.repeat_dialog.is_some() || self.certificate.is_some() {
             return false;
         }
+        if mods.shift {
+            // With no draft to bring back the key is nobody's.
+            if event.key != Key::Command('t') || !self.compose.reopen_closed() {
+                return false;
+            }
+            self.screen = Screen::Compose;
+            self.focus = Some(crate::compose::view::URL_KEY);
+            return true;
+        }
         match (self.screen, &event.key) {
+            (_, Key::Command('f')) => self.open_find(),
             (Screen::Compose, Key::Enter) if self.compose.current().is_some() => self.send_draft(),
             (Screen::Compose, Key::Command('s')) if self.compose.current().is_some() => self.compose.save_current(0),
             (_, Key::Command('t')) => {
@@ -476,14 +747,21 @@ impl WinState {
     }
 
     /// A key nobody else wanted. Up and down move the selection through the rows the list
-    /// shows; true when the key was the list's.
+    /// shows; `b`, `s` and `0` to `8` mark what is selected. True when the key was the
+    /// list's.
     pub fn key(&mut self, event: &KeyEvent) -> bool {
         if event.mods != Mods::default() {
             return false;
         }
-        let down = match event.key {
+        let down = match &event.key {
             Key::Down => true,
             Key::Up => false,
+            Key::Text(key) => {
+                // With nothing selected there is nothing to mark.
+                let Some(change) = Self::mark_of_key(key).filter(|_| self.selected.is_some()) else { return false };
+                self.mark(change);
+                return true;
+            }
             _ => return false,
         };
         let rows = self.rows();
@@ -660,17 +938,26 @@ pub fn view(s: &WinState, _: &mut Cx<WinState>) -> El {
     let ui = Rc::new(Ui::new());
     let mut layer = Vec::new();
     let panes = match s.screen {
-        Screen::Traffic => row().w_full().grow(1.0).min_h(0.0)
-            .child(col().w(LIST_W).h_full().child(list::list(s, &ui)))
-            .child(el().w(1.0).h_full().fill(ui.border))
-            .child(detail(s, &ui)),
+        Screen::Traffic => {
+            let mut left = col().w(LIST_W).h_full().child(list::list(s, &ui));
+            if let Some(find) = &s.find {
+                left = left.child(list::find_panel(&ui, find));
+            }
+            row().w_full().grow(1.0).min_h(0.0)
+                .child(left)
+                .child(el().w(1.0).h_full().fill(ui.border))
+                .child(detail(s, &ui))
+        }
         Screen::Compose => crate::compose::view::screen(s, &ui, &mut layer),
     };
     if let (Screen::Traffic, Some(at)) = (s.screen, s.context) {
-        layer.push(crate::menu::context_menu(s, &ui, at));
+        layer.extend(crate::menu::context_menu(s, &ui, at));
     }
     if let Some(dialog) = &s.repeat_dialog {
         layer.push(crate::menu::repeat_dialog(&ui, dialog));
+    }
+    if let Some(panel) = &s.certificate {
+        layer.push(crate::menu::certificate_panel(&ui, panel));
     }
     let base = col().w_full().h_full().fill(ui.bg_primary)
         // Before any field takes a key: these work wherever the focus is.
@@ -776,7 +1063,13 @@ fn toolbar(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
         bar = bar.child(tool_button(ui, "Clear", false).key("clear").help("Hide what was recorded so far; no file is deleted")
             .on_press(|s: &mut WinState| s.clear()));
     }
-    bar.child(tool_button(ui, "Menu ▾", s.menu).key(MENU_KEY).on_press(|s: &mut WinState| s.menu = !s.menu))
+    bar.child(tool_button(ui, "Menu ▾", s.menu).key(MENU_KEY).on_press(|s: &mut WinState| {
+        s.menu = !s.menu;
+        if s.menu {
+            // What the menu says of the proxy is what the proxy says now.
+            s.refresh_status();
+        }
+    }))
 }
 
 const MENU_KEY: &str = "menu";
@@ -803,8 +1096,34 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
             Err(e) => s.status.error = format!("the folder dialog could not be shown: {e}"),
         });
     });
-    // Switching it is the command line's until the window learns to (`system-proxy on|off`).
-    let system = menu_item(ui, "System proxy", if s.status.system_proxy { "on" } else { "off" }, false);
+    let rule = || el().w_full().h(1.0).my(4.0).fill(ui.border);
+    // The window's own proxy is the window's to start and to stop; one it only follows is not.
+    let live = s.proxy().is_some();
+    let proxy = if s.can_stop_proxy() {
+        menu_item(ui, "Stop proxy", &s.status.address, true).on_press(|s: &mut WinState| s.stop_proxy())
+    } else if live {
+        menu_item(ui, "Stop proxy", "not this window's: geist stop", false)
+    } else if s.can_start_proxy() {
+        menu_item(ui, "Start proxy", "", true).on_press(|s: &mut WinState| s.start_proxy())
+    } else {
+        menu_item(ui, "Start proxy", "geist run", false)
+    };
+    // The same switch as `geist system-proxy on|off`, and the same saved state.
+    let on = s.status.system_proxy;
+    let system = if s.system_busy {
+        menu_item(ui, "System proxy", "switching…", false)
+    } else if s.can_switch_system_proxy() {
+        menu_item(ui, if on { "Switch system proxy off" } else { "Switch system proxy on" }, if on { "on" } else { "off" }, true).on_press(|s: &mut WinState| s.switch_system_proxy())
+    } else {
+        menu_item(ui, "System proxy", if on { "on" } else if live { "off" } else { "off · no proxy runs" }, false)
+    };
+    let certificate = menu_item(ui, "Certificate…", "", true).on_press(|s: &mut WinState| s.open_certificate());
+    let reopen = menu_item(ui, "Reopen closed draft", "⇧⌘T", !s.compose.closed.is_empty()).on_press(|s: &mut WinState| {
+        s.menu = false;
+        if s.compose.reopen_closed() {
+            s.screen = Screen::Compose;
+        }
+    });
     let copy = match api {
         Some(api) => menu_item(ui, "Copy Data API address", &api.clone(), true).on_press_tx(move |s: &mut WinState, tx: &mut Tx| {
             s.menu = false;
@@ -820,7 +1139,12 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         .transition(rune::Transition::none())
         .modal(true, |s: &mut WinState| s.menu = false)
         .child(open)
+        .child(reopen)
+        .child(rule())
+        .child(proxy)
         .child(system)
+        .child(certificate)
+        .child(rule())
         .child(copy)
 }
 
@@ -867,8 +1191,10 @@ fn status_line(s: &WinState, ui: &Rc<Ui>) -> El {
     if s.run_state() == RunState::Stopped {
         line = line.child(small("proxy stopped".into(), ui.accent_amber));
     }
-    if !s.status.error.is_empty() {
-        line = line.child(small(s.status.error.clone(), ui.accent_red).truncate().min_w(0.0));
+    // What went wrong, else what was done: in whole when pointed at.
+    let said = if s.status.error.is_empty() { (&s.status.notice, ui.text_primary) } else { (&s.status.error, ui.accent_red) };
+    if !said.0.is_empty() {
+        line = line.child(small(said.0.clone(), said.1).key("status-said").truncate().shrink().min_w(0.0).help(said.0.clone()).selectable(true));
     }
     line = line.child(el().grow(1.0));
     if !s.model.dir().as_os_str().is_empty() {
@@ -880,5 +1206,10 @@ fn status_line(s: &WinState, ui: &Rc<Ui>) -> El {
             .on_press_tx(move |_: &mut WinState, tx: &mut Tx| tx.copy(dir.to_string_lossy().into_owned()))
             .child(small(name, ui.text_muted)));
     }
-    line.child(small(format!("System proxy {}", if s.status.system_proxy { "on" } else { "off" }), ui.text_muted))
+    let (system, ink) = match (s.system_busy, s.status.system_proxy) {
+        (true, _) => ("System proxy switching…", ui.text_muted),
+        (false, true) => ("System proxy on", ui.accent_amber),
+        (false, false) => ("System proxy off", ui.text_muted),
+    };
+    line.child(small(system.into(), ink))
 }

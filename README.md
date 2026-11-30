@@ -298,6 +298,12 @@ The toolbar switches between the window's two tabs:
 | ⌘↵ | Compose | sends the draft in front (↵ in the URL field does too) |
 | ⌘S | Compose | saves the draft in front |
 | ⌘W | Compose | closes the draft in front (with none open: the window) |
+| ⇧⌘T | both | **Reopen closed draft**: brings back the draft that was closed last |
+| ⌘F | both | **Find** in the whole session (Esc closes it, ↵ goes to the next hit) |
+| B | Traffic | bookmarks what is selected (again: takes the bookmark off) |
+| 1 … 8 | Traffic | highlights what is selected: red, orange, yellow, green, blue, purple, pink, gray |
+| 0 | Traffic | takes the highlight off |
+| S | Traffic | strikes what is selected through (again: takes that back) |
 
 (⌘ is Ctrl off macOS.) The same actions are in the menu of a row (right click) and beside
 the selected exchange's summary: **Repeat**, **Repeat…** (how often, how many in flight
@@ -305,6 +311,49 @@ at once, how long between two starts; the limits are the proxy's: 1000 and 32),
 **Edit in Compose**, and in the menu **Copy as cURL** and **Copy URL**. With several
 rows selected, Repeat sends them in the order they were recorded in, whatever order they
 were pressed in. A tunnel was never read and has no request to send again.
+
+**Marks.** B, S and the digits work on the whole selection when no text field has the
+focus, and so do **Bookmark**, the eight colour swatches and **Strike through** in the menu
+of a row. With several rows selected, B and S switch all of them on unless all of them are
+on already. The window writes them to `marks.json` (see "Marks") and reads that file again
+every second, so a mark set by `geist mark` shows up here and one set here is what
+`?bookmarked` and `?highlighted` of the Data API answer with.
+
+**Find** (⌘F) opens under the list and searches the whole session, whatever the filter
+shows: every URL (of a tunnel: its host), every line of the request and response heads,
+both bodies with their content-encoding undone (as the viewers show them), and every
+WebSocket message. It works on a thread of its own, the newest exchange first, and lists
+what it finds as it finds it: at most 1,000 hits, at most 20 lines of any one body, and of
+a body its first 32 MiB. `Aa` tells capitals and small letters apart (only ASCII letters
+are folded otherwise). A press on a hit selects its exchange and opens the tab the hit is
+in: the head, the body, or the message of the WebSocket. A session that is being recorded
+is searched as it was when the last key was typed.
+
+**The menu** (toolbar, right):
+
+- **Open session…** shows a recorded session directory instead of what is shown.
+- **Reopen closed draft**, see "Compose".
+- **Start proxy** gets the window a proxy when it has none (a session that is only read, a
+  proxy that stopped): the one running on the usual port if there is one, else one of its
+  own. **Stop proxy** ends the window's own proxy in order; its session stays shown. A
+  proxy the window only follows is not the window's to stop (`geist stop`), and its
+  own is not stopped while the system proxy points at it.
+- **Switch system proxy on / off** does what `geist system-proxy on|off` does, with
+  the same saved state (see "The system proxy"), for the proxy the window shows. The
+  commands run on a worker thread and only when this is pressed; the status line says what
+  came of it, or the error in `networksetup`'s own terms. A proxy on every interface is
+  given to the system as this machine's loopback address. **The window does not put the
+  settings back when it is closed**: switch the system proxy off first, or run
+  `geist system-proxy off` afterwards (the saved state survives the window).
+  A proxy started with `--ca DIR` keeps its saved state in that directory, the window in
+  the default one: use the command line for such a proxy.
+- **Certificate…** says where the certificate authority is to be had: the address
+  `http://geist.proxy/` for a device that uses the proxy, the path of `ca.pem` on this
+  machine (Copy path, Reveal in Finder) and the command `geist ca install` to copy.
+  The window installs nothing and trusts nothing itself.
+- **Copy Data API address**, when the proxy has one.
+
+Menus that open at the pointer open where there is room and stay inside the window.
 
 ### Compose
 
@@ -319,6 +368,11 @@ session (`client` is `compose`, or `repeat` with `repeat_of`), so it is in Traff
   first, each with how it ended; a press opens one as a new draft, showing the answer it
   got then while that session is still on disk. The field on top searches both.
 - **Middle: the draft.** Several can be open as tabs; a dot marks what is not saved.
+  Closing a tab loses nothing at once: the last ten drafts that were closed are kept
+  while the window is open, and **Reopen closed draft** (⇧⌘T, or the menu) brings them
+  back, the last one first, changes included. A tab closed with unsaved changes says so
+  under the editor. (They are not kept across a restart of the window; what is to last
+  is saved with ⌘S.)
   The method (the list, or any other word) and the URL stand in one line with **Send**.
   Under it:
   - **Params** — the URL's query as rows. The two stay in step: a row changed is written

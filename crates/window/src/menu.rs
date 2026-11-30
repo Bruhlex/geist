@@ -1,13 +1,42 @@
-//! What the list offers for the exchanges that are selected: the menu of its rows, and
-//! "Repeat…" with its three numbers.
+//! What the list offers for the exchanges that are selected: the menu of its rows (send
+//! again, copy, mark) and "Repeat…" with its three numbers; and the "Certificate…" panel
+//! of the toolbar's menu.
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rune::{Color, Cursor, El, TextEdit, Tx, col, el, row, text, text_input};
+use geist_core::marks;
 use geist_core::replay::{REPEAT_CONCURRENCY_MAX, REPEAT_MAX};
 
-use crate::theme::{self, Ui, font, tool_button};
-use crate::window::{RepeatDialog, WinState};
+use crate::theme::{self, Ui, at_pointer, font, mono, tool_button};
+use crate::window::{MarkChange, RepeatDialog, WinState};
+
+/// "Certificate…": where the proxy's certificate authority is to be had. The window only
+/// says it: it installs nothing and trusts nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Certificate {
+    /// The page a device that uses the proxy opens.
+    pub address: String,
+    /// The certificate's file on this machine, when the window knows its directory.
+    pub path: Option<PathBuf>,
+    /// Whether that file is there.
+    pub exists: bool,
+    /// What makes this machine trust it, to be run in a terminal.
+    pub install: String,
+}
+
+impl Certificate {
+    pub fn of(config_dir: Option<&Path>) -> Certificate {
+        let path = config_dir.map(|dir| dir.join("ca.pem"));
+        Certificate {
+            address: format!("http://{}/", geist_core::caserve::MAGIC_HOST),
+            exists: path.as_ref().is_some_and(|path| path.is_file()),
+            path,
+            install: "geist ca install".to_string(),
+        }
+    }
+}
 
 impl RepeatDialog {
     pub fn of(seqs: Vec<u64>) -> RepeatDialog {
@@ -68,18 +97,41 @@ fn item(ui: &Ui, label: &str, keys: &str, enabled: bool) -> El {
     if enabled { line.hover(theme::ink().alpha(0.06)).cursor(Cursor::Pointer).role("menuitem").label(label) } else { line.disabled(true) }
 }
 
-/// The menu of the list's rows, where the pointer was.
-pub fn context_menu(s: &WinState, ui: &Rc<Ui>, at: rune::PointerPress) -> El {
+/// The colours of the menu, one round swatch each; the one every selected row has is
+/// ringed. The last takes the colour off.
+fn swatches(s: &WinState, ui: &Ui, selection: &[u64]) -> El {
+    let entries = &s.model.marks().entries;
+    let all_have = |colour: Option<&str>| selection.iter().all(|seq| entries.get(seq).and_then(|mark| mark.highlight.as_deref()) == colour);
+    let mut line = row().w_full().h(30.0).px(10.0).gap(5.0).center_y()
+        .child(text("Highlight").font(font(500.0, 12.5, 16.0)).color(ui.text_primary).grow(1.0));
+    for (n, colour) in marks::COLOURS.into_iter().enumerate() {
+        let name = format!("{}{} ({})", colour[..1].to_ascii_uppercase(), &colour[1..], n + 1);
+        line = line.child(el().key(format!("row-menu-{colour}")).size(18.0, 18.0).center().radius(9.0)
+            .border(1.5, if all_have(Some(colour)) { theme::ink() } else { Color::TRANSPARENT })
+            .hover(theme::ink().alpha(0.10)).cursor(Cursor::Pointer).role("menuitem").label(name.clone()).help(name)
+            .on_press(move |s: &mut WinState| s.mark(MarkChange::Highlight(Some(colour))))
+            .child(el().size(12.0, 12.0).radius(6.0).fill(ui.highlight(colour))));
+    }
+    line.child(el().key("row-menu-no-colour").size(18.0, 18.0).center().radius(9.0)
+        .hover(theme::ink().alpha(0.10)).cursor(Cursor::Pointer).role("menuitem").label("No highlight (0)").help("No highlight (0)")
+        .on_press(|s: &mut WinState| s.mark(MarkChange::Highlight(None)))
+        .child(text("×").font(font(500.0, 13.0, 14.0)).color(ui.text_muted)))
+}
+
+/// The menu of the list's rows, where the pointer was and inside the window.
+pub fn context_menu(s: &WinState, ui: &Rc<Ui>, at: rune::PointerPress) -> [El; 2] {
     let selection = s.selection();
+    let entries = &s.model.marks().entries;
+    let bookmarked = !selection.is_empty() && selection.iter().all(|seq| entries.get(seq).is_some_and(|mark| mark.bookmark));
+    let struck = !selection.is_empty() && selection.iter().all(|seq| entries.get(seq).is_some_and(|mark| mark.strike));
     let many = selection.len() > 1;
     // A tunnel was never read: there is no request to send again.
     let requests = selection.iter().filter(|seq| s.model.entry(**seq).is_some_and(|e| e.proto != "tunnel")).count();
     let one = s.selected.filter(|seq| s.model.entry(*seq).is_some_and(|e| e.proto != "tunnel"));
     let repeat = if many { format!("Repeat {requests} requests") } else { "Repeat".to_string() };
-    let mut menu = col().key("row-menu").w(250.0).padding(5.0).radius(6.0)
+    let mut menu = col().key("row-menu").w(304.0).padding(5.0).radius(6.0)
         .fill(ui.bg_elevated).border(1.0, ui.border_subtle).hit()
         .shadow(8.0, 24.0, Color::BLACK.alpha(0.35))
-        .absolute(at.x, at.y)
         .role("menu").label("Exchange").transition(rune::Transition::none())
         .modal(true, |s: &mut WinState| s.context = None)
         .child(item(ui, &repeat, "⌘R", requests > 0).on_press(|s: &mut WinState| {
@@ -108,7 +160,83 @@ pub fn context_menu(s: &WinState, ui: &Rc<Ui>, at: rune::PointerPress) -> El {
             tx.copy(url.clone());
         }));
     }
-    menu
+    // What is said about the rows: in `marks.json`, for the command line and the Data API too.
+    menu = menu
+        .child(el().w_full().h(1.0).my(4.0).fill(ui.border))
+        .child(item(ui, if bookmarked { "Remove bookmark" } else { "Bookmark" }, "B", true).on_press(|s: &mut WinState| s.mark(MarkChange::Bookmark)))
+        .child(swatches(s, ui, &selection))
+        .child(item(ui, if struck { "Remove strikethrough" } else { "Strike through" }, "S", true).on_press(|s: &mut WinState| s.mark(MarkChange::Strike)));
+    at_pointer(menu, "row-menu", at)
+}
+
+/// "Certificate…": where the certificate authority is to be had, over the dimmed window.
+pub fn certificate_panel(ui: &Rc<Ui>, panel: &Certificate) -> El {
+    let small = |t: &str| text(t).font(font(400.0, 11.5, 16.0)).color(ui.text_muted).wrap();
+    // A thing to copy: what it is, the thing itself, and what can be done with it.
+    let part = |title: &str, value: String, note: &str, buttons: El| {
+        col().w_full().gap(6.0)
+            .child(text(title).font(font(600.0, 12.5, 18.0)).color(ui.text_primary))
+            .child(row().w_full().gap(8.0).center_y()
+                .child(row().grow(1.0).min_w(0.0).min_h(30.0).px(10.0).py(6.0).center_y().radius(5.0).fill(ui.bg_primary).border(1.0, ui.border)
+                    .child(text(value).font(mono(12.0)).color(theme::ink()).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0)))
+                .child(buttons))
+            .child(small(note))
+    };
+    let copy = |label: &str, key: &str, what: String| {
+        tool_button(ui, label, false).key(key.to_string()).h(30.0).on_press_tx(move |s: &mut WinState, tx: &mut Tx| {
+            tx.copy(what.clone());
+            s.status.notice = "Copied.".into();
+        })
+    };
+    let file = match &panel.path {
+        Some(path) => {
+            let (shown, reveal) = (path.to_string_lossy().into_owned(), path.clone());
+            let note = if panel.exists {
+                "The public certificate. The key beside it (ca.key) is what must stay on this machine; nothing here hands it out."
+            } else {
+                "Not there yet: the proxy makes it when it first starts (or `geist ca init`). A proxy started with --ca DIR keeps its own in that directory."
+            };
+            let mut buttons = row().gap(6.0).child(copy("Copy path", "certificate-copy-path", shown.clone()));
+            if panel.exists {
+                buttons = buttons.child(tool_button(ui, "Reveal in Finder", false).key("certificate-reveal").h(30.0).on_press_tx(move |s: &mut WinState, tx: &mut Tx| {
+                    if let Err(e) = tx.reveal_path(&reveal) {
+                        s.status.error = format!("{} could not be shown in Finder: {e:?}", reveal.display());
+                    }
+                }));
+            }
+            part("The certificate on this Mac", shown, note, buttons)
+        }
+        None => part("The certificate on this Mac", "ca.pem in the proxy's config directory".into(), "`geist ca export` writes a copy wherever you say.", row()),
+    };
+    let body = col().w_full().gap(18.0)
+        .child(col().w_full().gap(6.0)
+            .child(text("Certificate").font(font(600.0, 15.0, 22.0)).color(theme::ink()))
+            .child(text("The proxy reads TLS by answering with certificates of its own authority, so a client has to trust that authority. Here is where to get it. This window installs nothing and trusts nothing by itself.")
+                .font(font(400.0, 12.5, 19.0)).color(ui.text_muted).wrap()))
+        .child(part(
+            "On a phone or another device",
+            panel.address.clone(),
+            "Set the device to use the proxy, then open this address in its browser: the proxy itself answers with the certificate and the steps for iOS, Android and macOS.",
+            copy("Copy", "certificate-copy-address", panel.address.clone()),
+        ))
+        .child(file)
+        .child(part(
+            "Trust it on this Mac",
+            panel.install.clone(),
+            "Run it in a terminal. macOS asks you to confirm; `geist ca uninstall` takes the trust back.",
+            copy("Copy", "certificate-copy-install", panel.install.clone()),
+        ))
+        .child(row().w_full().justify_end().pt(2.0)
+            .child(tool_button(ui, "Done", false).key("certificate-done").h(30.0).on_press(|s: &mut WinState| s.certificate = None)));
+    let sheet = col().key("certificate-dialog").w(580.0).padding(22.0).radius(8.0)
+        .fill(ui.bg_secondary).border(1.0, ui.border_subtle).hit()
+        .shadow(12.0, 40.0, Color::BLACK.alpha(0.5))
+        .role("dialog").label("Certificate")
+        .modal(true, |s: &mut WinState| s.certificate = None)
+        .child(body);
+    el().key("certificate-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
+        .fill(Color::BLACK.alpha(0.55)).no_window_drag()
+        .child(sheet)
 }
 
 /// "Repeat…": the three numbers, over the dimmed window.

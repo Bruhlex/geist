@@ -17,6 +17,9 @@ mod compose;
 mod demo;
 mod detail;
 mod feed;
+mod find;
+#[cfg(test)]
+mod find_tests;
 mod list;
 mod menu;
 mod model;
@@ -170,6 +173,12 @@ fn setup(s: &mut WinState, waker: Waker) {
     // Whatever works on another thread wakes the window when it is through.
     s.set_waker(waker);
     s.launcher = Some(std::sync::Arc::new(move || launch(&args)));
+    // Where the proxy's certificate authority is, and what was saved of the system's proxy
+    // settings. The real `networksetup` is handed out here and nowhere else: to the window
+    // a person sits at, which runs it when "System proxy" is pressed in the menu.
+    s.config_dir = Some(default_config_dir());
+    s.runners = Some(std::sync::Arc::new(actions::system_runner));
+    s.refresh_status();
 }
 
 fn main() {
