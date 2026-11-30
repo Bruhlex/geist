@@ -1,8 +1,11 @@
 // Draws the extension's icons and writes them as PNGs: `node extension/tools/make-icons.mjs`.
 // Nothing is downloaded; the files in `icons/` are what this wrote.
 //
-// The picture: a rounded square, and on it a ring with a dot in it and a line that enters and
-// leaves: traffic passing through. Green when Chrome is sent through the proxy (`on-N.png`), slate when it is not.
+// The picture: a ring with a dot in it and a line that enters and leaves: traffic passing
+// through. It stands on nothing, so Chrome's toolbar shows through, light or dark: pink (the
+// navy theme's button pink, deepening to its scrollbar pink) when Chrome is sent through the
+// proxy (`on-N.png`), grey when it is not (`off-N.png`). Each colour keeps above 3:1 against a
+// white toolbar and against a dark one (#202124). The strokes sit on whole pixels at 16 and 32.
 
 import { deflateSync } from 'node:zlib';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -27,42 +30,35 @@ function chunk(kind, data) {
   return out;
 }
 
-/** How much of the picture covers the point (x, y) of the unit square: [ground, mark]. */
+/** Whether the point (x, y) of the unit square is on the mark. In sixteenths: a ring of 11
+ *  across and 2 thick, a dot of 3, and a bar 2 high from the edges into the ring. */
 function at(x, y) {
-  const r = 0.22;
-  const cx = Math.min(Math.max(x, r), 1 - r);
-  const cy = Math.min(Math.max(y, r), 1 - r);
-  const ground = Math.hypot(x - cx, y - cy) <= r;
   const d = Math.hypot(x - 0.5, y - 0.5);
-  const ring = d <= 0.3 && d >= 0.19;
+  const ring = d <= 5.5 / 16 && d >= 3.5 / 16;
   // The bar stops at the ring and goes on behind it; what passes is the dot in the middle.
-  const bar = Math.abs(y - 0.5) <= 0.05 && ((x >= 0.1 && x <= 0.24) || (x >= 0.76 && x <= 0.9));
-  const dot = d <= 0.085;
-  return [ground, ground && (ring || bar || dot)];
+  const bar = Math.abs(y - 0.5) <= 1 / 16 && ((x >= 0.5 / 16 && x <= 3.5 / 16) || (x >= 12.5 / 16 && x <= 15.5 / 16));
+  const dot = d <= 1.6 / 16;
+  return ring || bar || dot;
 }
 
-function png(size, [r, g, b]) {
-  const sub = 4;
+const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+
+/** Colours along the diagonal, from the top left to the bottom right, mixed in sRGB. */
+function png(size, [from, to]) {
+  const sub = 8;
+  const [a, b] = [rgb(from), rgb(to)];
   const rows = Buffer.alloc(size * (1 + size * 4));
   for (let py = 0; py < size; py++) {
     const row = py * (1 + size * 4);
     for (let px = 0; px < size; px++) {
-      let ground = 0;
       let mark = 0;
       for (let sy = 0; sy < sub; sy++) {
-        for (let sx = 0; sx < sub; sx++) {
-          const [isGround, isMark] = at((px + (sx + 0.5) / sub) / size, (py + (sy + 0.5) / sub) / size);
-          ground += isGround;
-          mark += isMark;
-        }
+        for (let sx = 0; sx < sub; sx++) mark += at((px + (sx + 0.5) / sub) / size, (py + (sy + 0.5) / sub) / size);
       }
-      const n = sub * sub;
-      const m = ground ? mark / ground : 0;
+      const t = (px + py + 1) / (2 * size);
       const o = row + 1 + px * 4;
-      rows[o] = Math.round(r + (255 - r) * m);
-      rows[o + 1] = Math.round(g + (255 - g) * m);
-      rows[o + 2] = Math.round(b + (255 - b) * m);
-      rows[o + 3] = Math.round((255 * ground) / n);
+      for (let k = 0; k < 3; k++) rows[o + k] = Math.round(a[k] + (b[k] - a[k]) * t);
+      rows[o + 3] = Math.round((255 * mark) / (sub * sub));
     }
   }
   const head = Buffer.alloc(13);
@@ -74,6 +70,8 @@ function png(size, [r, g, b]) {
 
 const dir = fileURLToPath(new URL('../icons/', import.meta.url));
 mkdirSync(dir, { recursive: true });
-for (const [name, colour] of [['on', [0x1f, 0x9d, 0x55]], ['off', [0x4b, 0x55, 0x63]]]) {
-  for (const size of [16, 32, 48, 128]) writeFileSync(`${dir}${name}-${size}.png`, png(size, colour));
+// On: #f050aa is 3.3:1 on white and 4.9:1 on #202124, #e91e8c 4.2:1 and 3.9:1.
+// Off: #7d8192 is 3.9:1 on white and 4.2:1 on #202124.
+for (const [name, colours] of [['on', ['#f050aa', '#e91e8c']], ['off', ['#7d8192', '#7d8192']]]) {
+  for (const size of [16, 32, 48, 128]) writeFileSync(`${dir}${name}-${size}.png`, png(size, colours));
 }

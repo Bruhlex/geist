@@ -61,7 +61,7 @@ shows again), `set` to the old value when it was. Then it is read again and comp
 popup says when it is not what it was. A setting fixed by policy or held by another
 extension is not touched.
 
-While it is on, the icon is green with the badge **ON** and the tooltip says where Chrome
+While it is on, the icon is pink with the badge **ON** and the tooltip says where Chrome
 is being sent. If the proxy stops answering, pages fail to load; the extension then checks
 the proxy (when its connection drops, when Chrome reports a proxy error, when the popup is
 opened), and **after 3 failed checks it switches itself off**, shows `!` on the icon and says

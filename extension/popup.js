@@ -61,6 +61,7 @@ async function render(checked) {
     unpaired: 'Not paired yet. Copy the token from the proxy (Menu, Chrome extension…) and paste it into the options.',
   };
   text('bridge', said[bridge.state] ?? '');
+  $('bridge').dataset.state = bridge.state; // only for its colour (pages.css)
   $('reconnect').hidden = bridge.state === 'connected' || bridge.state === 'unpaired';
 
   text('access', status.all_sites

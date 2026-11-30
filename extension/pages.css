@@ -1,49 +1,85 @@
+/* The popup and the options, in the navy theme of the desktop window: navy surfaces, pink for
+   what to press, light pink for links. The neutrals are the window's dark-theme steps for navy
+   (Oklab lightness above the page, tinted with the hue of its panel colour). Contrast is noted
+   where text is set on a surface. Nothing here is loaded from elsewhere: the policy forbids it. */
 :root {
-  color-scheme: light dark;
-  --ink: #1f2430;
-  --soft: #5b6472;
-  --line: #d9dde3;
-  --ground: #ffffff;
-  --accent: #1f9d55;
-  --warn: #b42318;
+  color-scheme: dark;
+  --page: #080b14;        /* the page */
+  --raised: #0d1121;      /* cards and plain buttons */
+  --hover: #151823;       /* a hovered plain button */
+  --pressed: #1c1f2b;     /* a pressed one, and the OFF pill */
+  --line: #1f232e;        /* rules between sections, card edges */
+  --edge: #2e313d;        /* outlines of fields and buttons */
+  --edge-hover: #3b3f4c;
+  --ink: #eef0f5;         /* 17.2:1 on the page, 16.5:1 on a card */
+  --soft: #9b9ea7;        /* 7.3:1 on the page, 7.0:1 on a card, 6.1:1 on the OFF pill */
+  --pink: #e91e8c;
+  --pink-light: #ff6ec7;
+  --rose: #f687b3;        /* links, accent text, focus: 8.5:1 on the page, 8.1:1 on a card */
+  --purple: #9f7aea;
+  --ok: #48bb78;
+  --wait: #f6ad55;
+  --warn: #fc8181;        /* 8.0:1 on the page */
+  --on-pink: #080b14;     /* text on the pink gradient: 4.7:1 at its dark end, 7.8:1 at its light end */
+  --press: linear-gradient(90deg, var(--pink), var(--pink-light));
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --ink: #e7eaf0;
-    --soft: #9aa3b2;
-    --line: #333a46;
-    --ground: #1a1e26;
-    --warn: #ff8a7a;
-  }
-}
+html { background: var(--page); }
 body {
   margin: 0;
   padding: 14px 16px;
-  font: 13px/1.45 system-ui, sans-serif;
+  font: 13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   color: var(--ink);
-  background: var(--ground);
+  background: var(--page);
+  -webkit-font-smoothing: antialiased;
 }
+::selection { background: rgba(159, 122, 234, 0.4); color: var(--ink); }
 body.popup { width: 340px; }
 body.options { max-width: 640px; margin: 0 auto; padding: 28px 16px; }
 h1 { font-size: 15px; margin: 0; }
 h2 { font-size: 12px; margin: 0 0 4px; color: var(--soft); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
 header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
 section { padding: 10px 0; border-top: 1px solid var(--line); }
+body.options h1 { margin-bottom: 14px; }
+body.options section { margin: 0 0 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
 p { margin: 0 0 8px; }
 .hint { color: var(--soft); }
 .warn { color: var(--warn); }
-.pill { font-weight: 700; font-size: 11px; padding: 2px 8px; border-radius: 9px; background: var(--line); color: var(--soft); }
-.pill.on { background: var(--accent); color: #fff; }
+p.warn { padding: 6px 9px; border-left: 3px solid var(--warn); border-radius: 0 6px 6px 0; background: rgba(252, 129, 129, 0.08); } /* 7.4:1 */
+
+.pill { font-weight: 700; font-size: 11px; padding: 2px 8px; border-radius: 9px; background: var(--pressed); color: var(--soft); }
+.pill.on { background: var(--press); color: var(--on-pink); box-shadow: 0 0 10px rgba(233, 30, 140, 0.35); }
+
+/* The connection to the proxy: a dot in the colour of how it stands; the words say it too. */
+p[data-state]::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; vertical-align: 1px; background: var(--soft); }
+p[data-state="connected"]::before { background: var(--ok); box-shadow: 0 0 6px rgba(72, 187, 120, 0.6); }
+p[data-state="connecting"]::before, p[data-state="unpaired"]::before { background: var(--wait); }
+p[data-state="disconnected"]::before, p[data-state="refused"]::before { background: var(--warn); }
+
 .row { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
-button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer; }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-button.danger { border-color: var(--warn); color: var(--warn); }
+button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--edge); background: var(--raised); color: var(--ink); cursor: pointer; }
+button:hover { background: var(--hover); border-color: var(--edge-hover); }
+button:active { background: var(--pressed); }
+button.primary, button.primary:hover, button.primary:active { background: var(--press); border-color: transparent; color: var(--on-pink); font-weight: 600; }
+button.primary:hover { filter: brightness(1.08); }
+button.primary:active { filter: brightness(0.94); }
+button.danger, button.danger:active { background: transparent; border-color: var(--warn); color: var(--warn); }
+button.danger:hover { background: rgba(252, 129, 129, 0.12); }
+
 label { display: block; margin: 8px 0; }
 label.choice { margin: 4px 0; }
+label.choice:has(input:disabled) { color: var(--soft); }
+input[type="radio"], input[type="checkbox"] { accent-color: var(--pink); }
 input[type="text"], input[type="password"], input[type="number"], textarea {
-  display: block; margin-top: 3px; font: 12px ui-monospace, monospace; padding: 5px 7px;
-  border: 1px solid var(--line); border-radius: 5px; background: transparent; color: var(--ink); max-width: 100%; box-sizing: border-box;
+  display: block; margin-top: 3px; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 5px 7px;
+  border: 1px solid var(--edge); border-radius: 5px; background: var(--page); color: var(--ink); max-width: 100%; box-sizing: border-box;
+  scrollbar-color: var(--edge) transparent;
 }
-code { font: 12px ui-monospace, monospace; }
+input[type="text"]:hover, input[type="password"]:hover, input[type="number"]:hover, textarea:hover { border-color: var(--edge-hover); }
+input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, textarea:focus {
+  outline: 2px solid transparent; border-color: var(--rose); box-shadow: 0 0 0 3px rgba(233, 30, 140, 0.3);
+}
+:focus-visible { outline: 2px solid var(--rose); outline-offset: 2px; }
+code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line); background: var(--page); }
 footer { display: flex; gap: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
-a { color: var(--accent); }
+a { color: var(--rose); text-decoration-color: rgba(246, 135, 179, 0.45); text-underline-offset: 2px; }
+a:hover { color: var(--pink-light); text-decoration-color: currentColor; } /* 7.8:1 */

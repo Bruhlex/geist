@@ -131,10 +131,11 @@ export function createProxySwitch(chrome, { probe = defaultProbe, wait = (ms) =>
 
   async function show(st) {
     const scope = st.hosts.length ? ` (only ${st.hosts.join(', ')})` : ' (every site)';
+    // Pink for ON, red for a problem: both keep white or black badge text above 4:1.
     const [text, color, title, icon] = st.on
-      ? ['ON', '#1f9d55', `Chrome is sent through Geist at ${st.server}${scope}`, 'on']
+      ? ['ON', '#e91e8c', `Chrome is sent through Geist at ${st.server}${scope}`, 'on']
       : st.note
-        ? ['!', '#d64545', `Geist: off. ${st.note}`, 'off']
+        ? ['!', '#e53e3e', `Geist: off. ${st.note}`, 'off']
         : ['', '#6b7280', 'Geist: off. Chrome is not going through the proxy', 'off'];
     await chrome.action.setBadgeText({ text });
     await chrome.action.setBadgeBackgroundColor({ color });
