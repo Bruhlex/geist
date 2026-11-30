@@ -1,7 +1,8 @@
 //! Trusting the CA on this machine: the macOS login keychain, through `security`.
 //!
 //! The commands go through a [`Runner`] so tests can see what would be run without running
-//! it. Nothing in the tests uses [`SystemRunner`].
+//! it. Nothing in the tests uses [`SystemRunner`]. [`crate::sysproxy`] runs `networksetup`
+//! through the same trait.
 
 use std::fmt;
 use std::io;
@@ -12,6 +13,13 @@ use crate::ca::Ca;
 /// Runs a program and reports its exit code.
 pub trait Runner {
     fn run(&mut self, program: &str, args: &[String]) -> io::Result<i32>;
+
+    /// Runs a program that only reports and changes nothing, and returns its exit code
+    /// with what it printed on stdout. A runner that was not made for this says so.
+    fn output(&mut self, program: &str, args: &[String]) -> io::Result<(i32, String)> {
+        let _ = args;
+        Err(io::Error::new(io::ErrorKind::Unsupported, format!("this runner cannot read the output of `{program}`")))
+    }
 }
 
 /// The real thing: `std::process::Command`, with the terminal attached so `security` can
@@ -23,6 +31,11 @@ impl Runner for SystemRunner {
         let status = std::process::Command::new(program).args(args).status()?;
         // No code means it was killed by a signal.
         Ok(status.code().unwrap_or(-1))
+    }
+
+    fn output(&mut self, program: &str, args: &[String]) -> io::Result<(i32, String)> {
+        let out = std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit()).output()?;
+        Ok((out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned()))
     }
 }
 

@@ -565,3 +565,34 @@ assert_eq!((status["recording"].as_bool(), status["exchanges"].as_u64()), (Some(
     assert_eq!(reply, serde_json::json!({"ok": true, "recording": false}));
     assert!(!proxy.running().session().recording());
 }
+
+/// `status` says whether the system's proxy settings point at this proxy, as far as the
+/// saved state beside its CA says. The system is not asked, and nothing here sets anything:
+/// the state is a file written by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_says_whether_the_system_points_at_this_proxy() {
+    use geist_core::sysproxy::{ProxySetting, STATE_FILE, Saved, ServiceState};
+    let (proxy, path) = controlled().await;
+    let mut control = ControlClient::connect(&path).await;
+    assert_eq!(control.ask(r#"{"cmd":"status"}"#).await["system_proxy"], false);
+
+    let none = || ProxySetting { enabled: false, server: String::new(), port: 0, authenticated: false };
+    let mut saved = Saved {
+        version: 1,
+        http: proxy.addr,
+        socks: None,
+        socks_changed: false,
+        services: vec![ServiceState { name: "Wi-Fi".into(), web: none(), secure: none(), socks: none(), bypass: vec![] }],
+    };
+    let file = proxy.tmp.path().join("ca").join(STATE_FILE);
+    std::fs::write(&file, serde_json::to_string(&saved).unwrap()).unwrap();
+    assert_eq!(control.ask(r#"{"cmd":"status"}"#).await["system_proxy"], true);
+
+    // Pointed at another proxy's port: not this one.
+    saved.http.set_port(if proxy.addr.port() == 1 { 2 } else { 1 });
+    std::fs::write(&file, serde_json::to_string(&saved).unwrap()).unwrap();
+    assert_eq!(control.ask(r#"{"cmd":"status"}"#).await["system_proxy"], false);
+    std::fs::write(&file, b"not json").unwrap();
+    let status = control.ask(r#"{"cmd":"status"}"#).await;
+    assert_eq!((&status["system_proxy"], &status["ok"]), (&serde_json::json!(false), &serde_json::json!(true)));
+}

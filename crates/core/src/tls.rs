@@ -732,7 +732,9 @@ pub(crate) async fn after_connect<IO: Io>(mut io: IO, host: &str, port: u16, via
         _ => None,
     };
     let io = Rewind::new(io, first.freeze());
-    let read = intercepts(host, &shared.passthrough, &shared.focus);
+    // The proxy's own page is read whatever the lists say: it is not a site.
+    let own = port == 80 && host.eq_ignore_ascii_case(crate::caserve::MAGIC_HOST);
+    let read = own || intercepts(host, &shared.passthrough, &shared.focus);
     // A client that was told an IP address (SOCKS5 without remote DNS, `curl --resolve`)
     // names the site only in its ClientHello: whether such a tunnel is read is decided by
     // that name as well, unless the address itself is on the passthrough list.

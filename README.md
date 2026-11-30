@@ -36,6 +36,7 @@ geist ca init                 # creates the CA, prints where ca.pem is
 geist ca export --out ca.pem  # the public certificate, for another device or tool
 geist ca install              # macOS: trust it in the login keychain (asks to confirm)
 geist ca uninstall            # undo that
+geist ca serve                # a page with the steps and the certificate over HTTP, for phones (see "Phones and other devices")
 ```
 
 The CA lives in `~/Library/Application Support/geist/` (`--ca-dir` to change):
@@ -89,6 +90,7 @@ ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your
 | `--focus HOST` | Read TLS only to these hosts; everything else is tunnelled. Repeatable. |
 | | Both name **sites**. When a client asks for a tunnel by IP address (SOCKS5 without remote DNS, `curl --resolve`), the proxy reads the ClientHello first and judges by the name in it as well as by the address: either one on `--passthrough` leaves the tunnel unread, either one in `--focus` makes it a focus host. |
 | `--probe rustls\|off` | See "The ALPN probe" below. Default `rustls`. |
+| `--system-proxy` | Point this machine's network settings at the proxy while it runs and put them back when it stops. See "The system proxy". |
 | `--api [PORT]` | Serve this run's session over the Data API on `127.0.0.1`, port 7777 unless one is given. Off unless asked for. See "The Data API". |
 | `--session DIR` | Where to record. Default: a new directory under the cache directory (`GEIST_SESSIONS` changes where). A directory that exists must be empty (it is used as it is; its permissions are not changed); one that holds anything is refused. |
 | `--ca-dir DIR`, `--control PATH` | The CA directory; the control socket. At the control path only a stale socket is ever replaced: any other file there is an error and is left alone. |
@@ -263,6 +265,63 @@ request looks the same and is treated the same. There is no limit on how long a 
 take to answer a client that keeps waiting, on how long a request body may stall, or on
 how long a tunnel may stay open.
 
+## The system proxy
+
+Programs that follow the system's proxy settings (Safari, Chrome, most apps) go through the
+proxy once those settings point at it. macOS only; it runs `networksetup`.
+
+```
+geist run --system-proxy       # on while this run lasts, put back when it stops
+geist system-proxy on          # point the system at the proxy that is running
+geist system-proxy off         # put back what was there
+geist system-proxy status      # what was saved, if anything (reads a file; asks nobody)
+```
+
+**What `on` changes**, for every network service that is switched on (Wi-Fi, Ethernet, …;
+one with a `*` in `networksetup -listallnetworkservices` is left alone): the web proxy and
+the secure web proxy are set to the proxy's HTTP port, the SOCKS proxy to its SOCKS5 port
+when it has one (otherwise the SOCKS setting is not touched), and `localhost`,
+`127.0.0.1`, `::1` and `*.local` are added to the bypass list that is there, so that this
+machine's own ports (the Data API among them) are not sent through the proxy.
+
+**What is saved, and when.** Before the first setting is changed, what every one of those
+services had (the three proxies with host, port and whether they were on, and the bypass
+list) is written to `system-proxy.json` in the config directory (beside `ca.pem`; `--ca-dir`
+moves both). `off` reads only that file: it sets what the file says, removes the file, and
+with no file it runs no command at all. So a proxy that is killed, even between two
+settings, leaves a file from which `off` undoes whatever had been done; and `on` never
+overwrites a file that is there (a second `on` re-points the system and keeps the first
+saved state). When a setting cannot be changed, `on` puts back what it had changed and
+says so; when that fails too, it keeps the file and says to run `off`.
+
+`run --system-proxy` switches it on once the ports are open and puts it back when the run
+ends: on Ctrl-C, on SIGTERM and on `geist stop`. A run that was killed outright
+(`kill -9`, a crash, a power cut) cannot: the system then points at a closed port and
+programs fail to connect until `geist system-proxy off`, or the next
+`run --system-proxy`, which puts the old state back first and says so in one line.
+
+`system-proxy on` asks the running proxy where it listens (its control socket: `--port N`
+or `--control PATH`) and refuses a proxy that does not listen on this machine alone
+(`--lan`): which of the machine's addresses the system should use is then yours to say,
+with `--http ADDR [--socks ADDR]`. An address given that way is used as given, whether or
+not anything listens there. `0.0.0.0` is never set. `geist status` has
+`"system_proxy":true` while a saved state in the proxy's config directory names its HTTP
+port (the system itself is not asked).
+
+What cannot be put back, and what is not touched:
+
+- A proxy that was set **with a user name and password**: the system does not hand them
+  out, so `off` restores the address and the password has to be entered again. `on` and
+  `status` name such services.
+- A setting that had **no address** is switched off again; the proxy's address stays in
+  its (disabled) field.
+- **Automatic proxy configuration** (a PAC URL, auto-discovery) is left as it is. Where it
+  is on, it may still decide where traffic goes.
+- Services switched on or added **while** the system proxy is on are not changed, and a
+  service removed meanwhile makes `off` fail for that one (the others are put back; the
+  file is kept and says what the service had).
+- Settings changed by hand in between are overwritten by `off` with what was saved.
+
 ## Pointing a client at it
 
 ```
@@ -281,6 +340,40 @@ Settings → Certificates). Chrome with a profile of its own, leaving your norma
 
 Other programs: `HTTPS_PROXY=http://127.0.0.1:8888` plus whatever makes them trust
 `ca.pem`.
+
+### Phones and other devices
+
+A phone has to do two things: send its traffic through the proxy, and trust the CA.
+
+1. Start the proxy for the network: `geist run --lan` (read "Opening it to the
+   network" first), and set this machine's address and port 8888 as the HTTP proxy of the
+   phone's Wi-Fi network.
+2. On the phone, open **`http://geist.proxy/`** (http, not https). The proxy answers that
+   name itself: a page with the steps for iOS, Android and macOS, and the certificate as
+
+   | | |
+   |---|---|
+   | `/geist-ca.mobileconfig` | an iOS configuration profile (unsigned) |
+   | `/geist-ca.cer` | DER, what Android installs |
+   | `/geist-ca.pem` | PEM |
+
+The two steps people miss are on the page: on **iOS**, installing the profile is not
+enough. Full trust is a second switch, under Settings → General → About → Certificate
+Trust Settings. On **Android**, apps only trust certificates a user installed if they were
+built to (since Android 7); browsers do, most other apps do not.
+
+`geist.proxy` is answered only for plain HTTP on port 80, through the HTTP proxy port or
+SOCKS5, to any client of the proxy, whatever `--focus` and `--passthrough` say. Nothing is
+resolved or sent anywhere for it. The exchange is recorded like any other, with the note
+`answered by the proxy`. Any site a client visits can make it request that URL and so
+learn that a Geist is in the path (it cannot read the answer across origins).
+
+Without a proxy in between, `geist ca serve` serves the same page and files on a
+port of its own until interrupted: `127.0.0.1:8890` by default, `--listen ADDR` to change.
+An address other machines can reach needs `--lan` (alone, it listens on `0.0.0.0:8890`)
+and is warned about on stderr: whoever can reach it can download the certificate and so
+learns that this proxy is in use here. There are four paths and no others; **the private
+key is never served**, by either way.
 
 ## The session
 
@@ -1037,5 +1130,6 @@ What follows from mirroring:
 - An `https://` upstream proxy is not supported; use `http://` or `socks5://`.
 - Request trailers are recorded but not forwarded. `grep --body` reads each body into
   memory.
-- The helpers for trusting the CA are macOS only, and so is naming the client's process.
+- The helpers for trusting the CA are macOS only, and so are naming the client's process
+  and the system proxy. The iOS profile is unsigned.
   No window yet, no rules, no repeat.
