@@ -743,7 +743,8 @@ struct RunArgs {
     breakpoint_timeout: u64,
     #[command(flatten)]
     ca: CaDir,
-    /// Control socket [default: /tmp/geist-<http port>.sock]
+    /// Control socket [default: geist-<http port>.sock in $TMPDIR, the user's own
+    /// temporary directory, else in the CA's default directory]
     #[arg(long, value_name = "PATH")]
     control: Option<PathBuf>,
     /// Client connections served at once, both ports together; further ones wait
@@ -2311,16 +2312,15 @@ fn network_warning(open: &[String], allow_local_targets: bool) -> Option<String>
     let mut text = format!(
         "warning: listening on {} without authentication. Anyone who can reach that address can send traffic through \
          this proxy: they reach every host this machine can reach, on the internet and on its networks (other machines on \
-         the LAN, and this machine by its LAN address), as if they were this machine; and what they send is recorded \
-         here in clear text.\n",
+         the LAN), as if they were this machine; and what they send is recorded here in clear text.\n",
         open.join(" and ")
     );
     text.push_str(if allow_local_targets {
         "warning: --allow-local-targets: they also reach what listens on this machine's loopback interface (127.0.0.1, \
-         ::1) and on link-local addresses."
+         ::1), on link-local addresses and on this machine's own addresses (its LAN address)."
     } else {
-        "         Targets on loopback and link-local addresses are refused for them (--allow-local-targets lifts that); \
-         clients on this machine itself are not restricted."
+        "         Targets on loopback, link-local and this machine's own addresses (its LAN address included) are refused for \
+         them (--allow-local-targets lifts that); clients on this machine itself are not restricted."
     });
     Some(text)
 }
@@ -2434,6 +2434,10 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
     runtime.block_on(async {
         let running = Proxy::start(cfg).await?;
         warn_about(running.ca());
+        // A limit on open files the proxy could not raise far enough: it serves less at once.
+        if let Some(note) = running.budget().note(args.max_connections) {
+            eprintln!("warning: {note}");
+        }
         let mut lines = running.session().subscribe();
         say!("geist {}", env!("CARGO_PKG_VERSION"));
         say!("http proxy   {}", running.http_addr());
@@ -2795,7 +2799,7 @@ mod tests {
         let warning = network_warning(&["0.0.0.0:9999".to_string(), "0.0.0.0:8889".to_string()], false).unwrap();
         assert!(warning.contains("0.0.0.0:9999 and 0.0.0.0:8889"), "{warning}");
         assert!(warning.contains("without authentication") && warning.contains("other machines on the LAN"), "{warning}");
-        assert!(warning.contains("loopback and link-local addresses are refused") && warning.contains("--allow-local-targets"), "{warning}");
+        assert!(warning.contains("loopback, link-local and this machine's own addresses (its LAN address included) are refused") && warning.contains("--allow-local-targets"), "{warning}");
         let lifted = network_warning(&["192.168.1.5:9999".to_string()], true).unwrap();
         assert!(lifted.contains("they also reach what listens on this machine's loopback"), "{lifted}");
     }

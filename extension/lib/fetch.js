@@ -104,6 +104,14 @@ async function readCapped(response) {
  * Answers the proxy's `fetch` command. `env.proxied(url)` says whether Chrome is being
  * sent through the proxy for that URL: only then does the request carry the marker, which
  * the proxy takes off; a site reached directly never sees it.
+ *
+ * A request that carries the marker is not let follow a redirect (`redirect: 'manual'`):
+ * Chrome would send the marker on to wherever it points, which may be a host it reaches
+ * directly or one the proxy passes through unread. Nor can the extension follow it hop by
+ * hop: what `fetch` hands back for a redirect it did not follow is an opaque redirect,
+ * which does not say where it points. So the answer is that redirect, said to be one
+ * (`redirect_not_followed`); the exchange the proxy recorded for it has the status and the
+ * `Location`. Without the marker, redirects are followed as Chrome follows them.
  */
 export async function runFetch(chrome, command, env = {}) {
   const doFetch = env.fetch ?? fetch;
@@ -147,7 +155,7 @@ export async function runFetch(chrome, command, env = {}) {
       headers: direct,
       credentials: 'include',
       cache: 'no-store',
-      redirect: 'follow',
+      redirect: markerSent ? 'manual' : 'follow',
       signal: AbortSignal.timeout(env.timeoutMs ?? TIMEOUT_MS),
     };
     if (body) init.body = body;
@@ -161,6 +169,16 @@ export async function runFetch(chrome, command, env = {}) {
       // A request fetch will not make is refused by fetch itself, below.
     }
     const response = await doFetch(target.href, init);
+    if (response.type === 'opaqueredirect') {
+      return {
+        ok: true,
+        response: { status: 0, status_text: '', url: target.href, redirected: false, headers: [], body_b64: '', truncated: false, redirect_not_followed: true },
+        not_set: notSet,
+        by_rule: byRule.map(([name]) => name),
+        marker_sent: markerSent,
+        via_proxy: viaProxy,
+      };
+    }
     const { bytes, truncated } = await readCapped(response);
     return {
       ok: true,

@@ -81,7 +81,10 @@
 //!   client disconnects (`{"kind":"lagged","missed":N}` when it read too slowly to get all)
 //! - anything else → `{"ok":false,"error":"unknown command"}`
 //!
-//! The other half of the file is the client side, blocking, for the command line.
+//! The other half of the file is the client side, blocking, for the command line and the
+//! window. It talks only to a socket of this user's: the socket file and the process that
+//! answers on it ([`peer_uid`]) must both belong to the user it runs as ([`connect`]). The
+//! default socket is in a directory only this user can enter ([`default_control_path`]).
 
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -95,16 +98,88 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::listener::Shared;
 
-/// `/tmp/geist-<http port>.sock`. Short on purpose: the path of a Unix socket is
-/// limited to about a hundred bytes.
+/// The longest path a Unix socket can have: `sun_path` less its closing NUL.
+const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+
+/// `geist-<http port>.sock` in a directory only this user can enter: `$TMPDIR` when
+/// it is set, is a directory of this user's that nobody else may enter (on macOS it is, per
+/// user and mode 0700) and the whole path fits a Unix socket's (at most 103 bytes on
+/// macOS); else the configuration directory ([`crate::ca::default_config_dir`]). Never a
+/// directory every user can write to, such as `/tmp`: whoever made a socket there first
+/// would be the "proxy" every client talks to.
 pub fn default_control_path(port: u16) -> PathBuf {
-    PathBuf::from(format!("/tmp/geist-{port}.sock"))
+    control_path_in(port, std::env::var_os("TMPDIR").map(PathBuf::from).as_deref(), &crate::ca::default_config_dir(), current_uid())
+}
+
+/// [`default_control_path`], from the candidates given and as the user `me`.
+pub(crate) fn control_path_in(port: u16, tmpdir: Option<&Path>, config_dir: &Path, me: Option<u32>) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let name = format!("geist-{port}.sock");
+    let private = |dir: &Path| {
+        std::fs::metadata(dir).is_ok_and(|found| found.is_dir() && Some(found.uid()) == me && found.mode() & 0o077 == 0)
+    };
+    match tmpdir.filter(|dir| private(dir)).map(|dir| dir.join(&name)) {
+        Some(path) if path.as_os_str().len() <= SOCKET_PATH_MAX => path,
+        _ => config_dir.join(name),
+    }
+}
+
+/// The user this process acts as. `None` where it is not asked (systems other than macOS):
+/// there the owner of a socket is not checked.
+pub(crate) fn current_uid() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    return Some(unsafe { libc::geteuid() });
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// The user of the process at the other end of a Unix socket (`getpeereid`). `None` where it
+/// is not asked (systems other than macOS).
+pub(crate) fn peer_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<Option<u32>> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let (mut uid, mut gid) = (0, 0);
+        if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(uid))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = stream;
+        Ok(None)
+    }
+}
+
+/// Whether a control socket is this user's: its file (`file_uid`) and the process that
+/// answers on it (`peer_uid`) both belong to `me`. Anything else is refused, whatever it
+/// says: it could hand out its own WireGuard profiles and take every request sent to it.
+fn check_owner(path: &Path, file_uid: u32, peer_uid: Option<u32>, me: Option<u32>) -> io::Result<()> {
+    let Some(me) = me else { return Ok(()) };
+    let refused = |what: String| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("control socket {}: {what}, not to you (user {me}): it is not used", path.display()),
+        ))
+    };
+    if file_uid != me {
+        return refused(format!("the socket file belongs to another user (user {file_uid})"));
+    }
+    match peer_uid {
+        Some(peer) if peer != me => refused(format!("the process answering on it belongs to another user (user {peer})")),
+        _ => Ok(()),
+    }
 }
 
 /// Binds the control socket. A socket file nobody answers on (a proxy that was killed) is
 /// replaced; one that answers means a proxy is running there; anything that is not a socket
 /// is an error and stays.
 pub(crate) fn bind(path: &Path) -> io::Result<UnixListener> {
+    bind_as(path, current_uid())
+}
+
+fn bind_as(path: &Path, me: Option<u32>) -> io::Result<UnixListener> {
     if let Ok(found) = std::fs::symlink_metadata(path) {
         // Only a socket is ever replaced: the path comes from the command line, and
         // whatever else is there is somebody's file.
@@ -114,6 +189,8 @@ pub(crate) fn bind(path: &Path) -> io::Result<UnixListener> {
                 format!("control socket {}: something that is not a socket is already there; it is left alone", path.display()),
             ));
         }
+        // Nor is another user's socket, answering or not: nothing is said to it either.
+        check_owner(path, std::os::unix::fs::MetadataExt::uid(&found), None, me)?;
         if std::os::unix::net::UnixStream::connect(path).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
@@ -288,9 +365,21 @@ fn breakpoints(shared: &Shared, asked: &Value) -> Value {
     }
 }
 
-fn connect(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
-    std::os::unix::net::UnixStream::connect(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("no proxy answers on the control socket {}: {e}", path.display())))
+pub fn connect(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
+    connect_as(path, current_uid())
+}
+
+/// Connects to the control socket at `path` when it is this user's: the socket file is
+/// looked at before anything is sent, the process that answers on it ([`peer_uid`]) once
+/// connected; another user's is refused (`PermissionDenied`) and told nothing. Every client
+/// of this module, and the window, connects through here.
+fn connect_as(path: &Path, me: Option<u32>) -> io::Result<std::os::unix::net::UnixStream> {
+    let nobody = |e: io::Error| io::Error::new(e.kind(), format!("no proxy answers on the control socket {}: {e}", path.display()));
+    let file_uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(path).map_err(nobody)?);
+    check_owner(path, file_uid, None, me)?;
+    let stream = std::os::unix::net::UnixStream::connect(path).map_err(nobody)?;
+    check_owner(path, file_uid, peer_uid(&stream)?, me)?;
+    Ok(stream)
 }
 
 /// How long a proxy is given to take a command and to answer it. A proxy that is suspended
@@ -380,6 +469,88 @@ pub fn attach(path: &Path, mut on_line: impl FnMut(&str) -> bool) -> io::Result<
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    fn me() -> u32 {
+        current_uid().expect("this system says which user a process is")
+    }
+
+    fn mode_of(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The default socket's directory is one only this user can enter: `$TMPDIR` when it is
+    /// that (on macOS it is, per user and 0700) and the path fits a Unix socket's, else the
+    /// configuration directory. Never a directory every user can write to.
+    #[test]
+    fn the_default_socket_is_in_a_directory_only_this_user_can_enter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (private, open, config) = (tmp.path().join("private"), tmp.path().join("open"), tmp.path().join("config"));
+        for dir in [&private, &open] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        mode_of(&private, 0o700);
+        mode_of(&open, 0o1777);
+        let name = "geist-9999.sock";
+        assert_eq!(control_path_in(9999, Some(&private), &config, Some(me())), private.join(name));
+        assert_eq!(control_path_in(9999, Some(&open), &config, Some(me())), config.join(name), "a directory others may enter is not used");
+        assert_eq!(control_path_in(9999, None, &config, Some(me())), config.join(name));
+        assert_eq!(control_path_in(9999, Some(&tmp.path().join("missing")), &config, Some(me())), config.join(name));
+        assert_eq!(control_path_in(9999, Some(&private), &config, Some(me() + 1)), config.join(name), "a directory of another user is not used");
+        // A path longer than a Unix socket's can be is not chosen.
+        let deep = private.join("d".repeat(100));
+        std::fs::create_dir(&deep).unwrap();
+        mode_of(&deep, 0o700);
+        assert!(deep.join(name).as_os_str().len() > 103);
+        assert_eq!(control_path_in(9999, Some(&deep), &config, Some(me())), config.join(name));
+
+        // The real one: under $TMPDIR here (the user's own, 0700 on macOS), short enough.
+        let real = default_control_path(9999);
+        assert!(real.ends_with(name), "{}", real.display());
+        assert!(real.as_os_str().len() <= 103, "{}", real.display());
+        assert!(!real.starts_with("/tmp") && !real.starts_with("/private/tmp"), "{}", real.display());
+        match std::env::var_os("TMPDIR").map(PathBuf::from) {
+            Some(tmpdir) if control_path_in(9999, Some(&tmpdir), &config, Some(me())) != config.join(name) => assert_eq!(real, tmpdir.join(name)),
+            tmpdir => {
+                eprintln!("$TMPDIR ({tmpdir:?}) is not a directory of this user's alone: the default socket is in the configuration directory");
+                assert_eq!(real, crate::ca::default_config_dir().join(name));
+            }
+        }
+    }
+
+    /// The decision, with the users given: a socket file and a peer are both this user's, or
+    /// neither is followed.
+    #[test]
+    fn a_socket_or_a_peer_of_another_user_is_refused() {
+        let path = Path::new("/x/c.sock");
+        assert!(check_owner(path, 501, Some(501), Some(501)).is_ok());
+        for (file, peer) in [(0, Some(501)), (502, Some(502)), (501, Some(502)), (501, Some(0))] {
+            let refused = check_owner(path, file, peer, Some(501)).expect_err("another user's socket was taken").to_string();
+            assert!(refused.contains("/x/c.sock") && refused.contains("another user"), "{refused}");
+        }
+    }
+
+    /// The real socket of a real proxy of this user, and the real `getpeereid`: followed. The
+    /// same socket as somebody else (the user injected): neither followed nor replaced.
+    #[tokio::test]
+    async fn a_socket_of_another_user_is_neither_followed_nor_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("c.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let stream = connect(&path).expect("this user's own socket is followed");
+        let (accepted, _) = listener.accept().unwrap();
+        assert_eq!(peer_uid(&stream).unwrap(), Some(me()), "getpeereid names this user");
+        assert_eq!(peer_uid(&accepted).unwrap(), Some(me()));
+
+        let refused = connect_as(&path, Some(me() + 1)).expect_err("a socket of another user was followed").to_string();
+        assert!(refused.contains("another user"), "{refused}");
+        drop(listener);
+        // Nobody answers there any more: a stale socket of this user's would be replaced; of
+        // another's, it is left alone.
+        let refused = bind_as(&path, Some(me() + 1)).expect_err("another user's socket was replaced").to_string();
+        assert!(refused.contains("another user"), "{refused}");
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_socket(), "and it is still there");
+        bind_as(&path, Some(me())).expect("this user's stale socket is replaced");
+    }
 
     /// A proxy that is suspended (ctrl-Z, a debugger): its socket is bound, nobody accepts.
     /// Whoever asks it gets an error after the timeout, not a wait without end.

@@ -664,6 +664,85 @@ pub async fn read_to_close<R: AsyncRead + Unpin>(r: &mut R) -> Vec<u8> {
     }
 }
 
+/// A site that speaks first, as an SMTP, IMAP or FTP server does: it sends `banner` to
+/// whoever connects (nothing when it is empty), answers a request head with a small `200`,
+/// and keeps, connection by connection, every byte it is sent.
+pub struct SpeakingSite {
+    pub addr: SocketAddr,
+    received: Arc<Mutex<Vec<Arc<Mutex<Vec<u8>>>>>>,
+}
+
+impl SpeakingSite {
+    /// What each connection sent, in the order they were accepted.
+    pub fn received(&self) -> Vec<Vec<u8>> {
+        self.received.lock().unwrap().iter().map(|bytes| bytes.lock().unwrap().clone()).collect()
+    }
+
+    /// Waits until the site has had `n` connections and `done` holds of what they sent.
+    pub async fn until(&self, n: usize, done: impl Fn(&[Vec<u8>]) -> bool) -> Vec<Vec<u8>> {
+        for _ in 0..500 {
+            let got = self.received();
+            if got.len() == n && done(&got) {
+                return got;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the site never got what was expected: {:?}", self.received());
+    }
+}
+
+pub async fn speaking_site(banner: &'static [u8]) -> SpeakingSite {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received: Arc<Mutex<Vec<Arc<Mutex<Vec<u8>>>>>> = Arc::default();
+    let all = received.clone();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let mine = Arc::new(Mutex::new(Vec::new()));
+            all.lock().unwrap().push(mine.clone());
+            tokio::spawn(async move {
+                if !banner.is_empty() && tcp.write_all(banner).await.is_err() {
+                    return;
+                }
+                let mut buf = vec![0u8; 16 * 1024];
+                while let Ok(n) = tcp.read(&mut buf).await {
+                    if n == 0 {
+                        return;
+                    }
+                    let head_done = {
+                        let mut got = mine.lock().unwrap();
+                        got.extend_from_slice(&buf[..n]);
+                        got.windows(4).any(|w| w == b"\r\n\r\n")
+                    };
+                    if head_done {
+                        let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    SpeakingSite { addr, received }
+}
+
+/// A SOCKS5 connection to `target` by its address, once the proxy has said it is made.
+pub async fn socks_by_address(socks: SocketAddr, target: SocketAddr) -> TcpStream {
+    let SocketAddr::V4(target) = target else { panic!("an IPv4 target") };
+    let mut tcp = TcpStream::connect(socks).await.unwrap();
+    tcp.write_all(&[5, 1, 0]).await.unwrap();
+    let mut choice = [0u8; 2];
+    tcp.read_exact(&mut choice).await.unwrap();
+    assert_eq!(choice, [5, 0]);
+    let mut request = vec![5, 1, 0, 1];
+    request.extend_from_slice(&target.ip().octets());
+    request.extend_from_slice(&target.port().to_be_bytes());
+    tcp.write_all(&request).await.unwrap();
+    let mut reply = [0u8; 10];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply[..2], [5, 0], "the SOCKS5 connect was refused: {reply:?}");
+    tcp
+}
+
 /// Bytes that look random and are the same on every run.
 pub fn noise(len: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15u64;

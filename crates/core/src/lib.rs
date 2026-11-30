@@ -6,6 +6,7 @@ pub mod ca;
 pub mod caserve;
 mod connstore;
 pub mod control;
+pub mod fdlimit;
 pub mod files;
 mod h2_inbound;
 mod h2srv;
@@ -56,7 +57,9 @@ pub enum Probe {
 pub enum Control {
     /// No control socket.
     Off,
-    /// `/tmp/geist-<http port>.sock`, the port being the one actually bound.
+    /// `geist-<http port>.sock`, the port being the one actually bound, in a directory
+    /// only this user can enter ([`control::default_control_path`]: `$TMPDIR`, else the
+    /// configuration directory).
     PerPort,
     At(PathBuf),
 }
@@ -159,6 +162,10 @@ impl Proxy {
     /// inside a tokio runtime. The rules are those of [`Config::rules`], or of `rules.json`
     /// in the configuration directory, when there is one.
     pub async fn start(cfg: Config) -> io::Result<RunningProxy> {
+        // The limit on open files, raised before anything is opened, and what can be served
+        // at once under it: the caps are lowered to fit rather than run out ([`fdlimit`]).
+        let budget = fdlimit::budget(fdlimit::raise(), cfg.limits.max_connections);
+        let limits = Limits { max_connections: budget.connections, ..cfg.limits };
         // The rules first of all: with a rule that cannot be applied the proxy does not
         // start, rather than run without a rule somebody relies on.
         let rules_file = cfg.rules.clone().unwrap_or_else(|| cfg.ca_dir.join(rules::file::FILE_NAME));
@@ -210,7 +217,14 @@ impl Proxy {
         let (bridge_listener, bridge) = bridge.unzip();
         let control = match &cfg.control {
             Control::Off => None,
-            Control::PerPort => Some(control::default_control_path(http_addr.port())),
+            Control::PerPort => {
+                let path = control::default_control_path(http_addr.port());
+                // The configuration directory, when that is where it goes, may not be there yet.
+                if let Some(dir) = path.parent().filter(|dir| !dir.exists()) {
+                    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)?;
+                }
+                Some(path)
+            }
             Control::At(path) => Some(path.clone()),
         };
         let control_listener = control.as_deref().map(control::bind).transpose()?;
@@ -282,9 +296,10 @@ impl Proxy {
             upstream_proxy: cfg.upstream.proxy.clone(),
             extra_roots_pem: cfg.upstream.extra_roots_pem.clone(),
             connect_timeout: cfg.upstream.connect_timeout,
-            limits: cfg.limits,
+            limits,
+            budget,
             local_targets: cfg.local_targets,
-            connections: Arc::new(tokio::sync::Semaphore::new(cfg.limits.max_connections.max(1))),
+            connections: Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1))),
             tasks: Tasks::new(),
             http_addr,
             socks_addr,
@@ -398,6 +413,11 @@ impl RunningProxy {
 
     pub fn session(&self) -> &Arc<Session> {
         &self.shared.session
+    }
+
+    /// What this run serves at once under its limit on open files ([`fdlimit::budget`]).
+    pub fn budget(&self) -> fdlimit::Budget {
+        self.shared.budget
     }
 
     /// Where the control socket is, when there is one.

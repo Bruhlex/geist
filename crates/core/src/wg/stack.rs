@@ -533,7 +533,7 @@ fn echo_reply(request: &[u8]) -> Option<Vec<u8>> {
 }
 
 async fn run(endpoint: Endpoint, net: Arc<Net>, dns: Arc<Dns>, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
-    let (flows, mut answers) = Flows::new(shared.session.clone());
+    let (flows, mut answers) = Flows::new(shared.session.clone(), shared.budget.flows, shared.budget.flows_per_peer);
     let to_tunnel = flows.answers();
     let handshake = shared.limits.handshake;
     let per_peer = per_peer(shared.limits.max_connections);

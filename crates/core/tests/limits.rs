@@ -330,3 +330,152 @@ async fn an_http2_header_block_that_never_ends_ends_the_connection() {
     tls.write_all(&frame(9, 0x4, 1, rest)).await.unwrap();
     assert_eq!(proxy.entries(1).await.len(), 1);
 }
+
+/// Sets this process's limit on open files: the soft one, and the hard one when given.
+#[cfg(target_os = "macos")]
+fn set_open_files(soft: u64, hard: Option<u64>) -> (u64, u64) {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+    limit.rlim_cur = soft.min(limit.rlim_max);
+    if let Some(hard) = hard {
+        limit.rlim_max = hard;
+    }
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0, "{}", std::io::Error::last_os_error());
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+    (limit.rlim_cur, limit.rlim_max)
+}
+
+/// The proxy's half of `many_tunnels_under_a_low_limit_on_open_files_do_not_make_recording_fail`,
+/// run in a process of its own, because the limit on open files is the whole process's.
+/// Alone it does nothing. It starts with macOS's default soft limit of 256 (and, with
+/// `hard`, a hard limit of 256 too, which nothing can raise), starts a proxy with a SOCKS
+/// port, says where, and stops it when its standard input is closed.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn open_files_child() {
+    let Ok(mode) = std::env::var("GEIST_TEST_OPEN_FILES") else { return };
+    let dir = std::path::PathBuf::from(std::env::var("GEIST_TEST_OPEN_FILES_DIR").unwrap());
+    set_open_files(256, (mode == "hard").then_some(256));
+    let mut cfg = common::test_config(&dir);
+    cfg.socks = Some("127.0.0.1:0".parse().unwrap());
+    let running = geist_core::Proxy::start(cfg).await.unwrap();
+    let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut now) };
+    println!("READY {} {} {}", running.socks_addr().unwrap(), running.session().dir().display(), now.rlim_cur);
+    let _ = tokio::task::spawn_blocking(|| std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new())).await;
+    running.stop().await;
+    println!("STOPPED");
+}
+
+/// Two hundred SOCKS tunnels at once, each held open, against a proxy whose process starts
+/// with 256 open files allowed. With only the soft limit at 256 the proxy raises it and
+/// serves them all; with the hard limit at 256 as well it serves as many as that allows
+/// and lets the rest wait. Either way recording never fails for want of a descriptor, and
+/// every tunnel it served is in the index.
+#[cfg(target_os = "macos")]
+#[test]
+fn many_tunnels_under_a_low_limit_on_open_files_do_not_make_recording_fail() {
+    use std::io::BufRead;
+    // This side holds the clients and the service: 400 descriptors and more.
+    set_open_files(4096, None);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let service = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let service_addr = service.local_addr().unwrap();
+    let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = held.clone();
+    runtime.spawn(async move {
+        while let Ok((tcp, _)) = service.accept().await {
+            keep.lock().unwrap().push(tcp);
+        }
+    });
+    for mode in ["soft", "hard"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "open_files_child", "--nocapture", "--test-threads=1"])
+            .env("GEIST_TEST_OPEN_FILES", mode)
+            .env("GEIST_TEST_OPEN_FILES_DIR", tmp.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (said, lines) = std::sync::mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = said.send(line);
+            }
+        });
+        let mut stderr = child.stderr.take().unwrap();
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
+            text
+        });
+        let mut out = Vec::new();
+        let ready = loop {
+            let line = lines.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| {
+                let _ = child.kill();
+                panic!("the child never said where its proxy is: {out:?}")
+            });
+            out.push(line.clone());
+            // (After the test harness's own words on the same line.)
+            if let Some((_, ready)) = line.split_once("READY ") {
+                break ready.split(' ').map(str::to_string).collect::<Vec<_>>();
+            }
+        };
+        let (socks, session) = (ready[0].parse::<std::net::SocketAddr>().unwrap(), std::path::PathBuf::from(&ready[1]));
+
+        // The tunnels, all at once: each is one whose SOCKS reply came within 3 s.
+        let tunnels: Vec<Option<TcpStream>> = runtime.block_on(async {
+            let tries = (0..200).map(|_| {
+                tokio::spawn(async move {
+                    let mut tcp = TcpStream::connect(socks).await.ok()?;
+                    let mut request = vec![5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1];
+                    request.extend_from_slice(&service_addr.port().to_be_bytes());
+                    tcp.write_all(&request).await.ok()?;
+                    let mut reply = [0u8; 12];
+                    tokio::time::timeout(Duration::from_secs(3), tcp.read_exact(&mut reply)).await.ok()?.ok()?;
+                    (reply[..4] == [5, 0, 5, 0]).then_some(())?;
+                    // Not TLS, not HTTP: a tunnel at once.
+                    tcp.write_all(b"\0").await.ok()?;
+                    Some(tcp)
+                })
+            });
+            let mut tunnels = Vec::new();
+            for t in tries.collect::<Vec<_>>() {
+                tunnels.push(t.await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tunnels
+        });
+        let served = tunnels.iter().filter(|t| t.is_some()).count();
+        drop(tunnels);
+        drop(child.stdin.take());
+        let began = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if began.elapsed() > Duration::from_secs(60) {
+                let _ = child.kill();
+                panic!("the child did not stop");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        out.extend(lines.try_iter());
+        let errors = errors.join().unwrap();
+        let all = format!("{}\n{errors}", out.join("\n"));
+        assert!(status.success(), "{mode}: {all}");
+        assert!(!all.contains("recording failed") && !all.contains("Too many open files"), "{mode}: {served} tunnels served\n{all}");
+        let index = std::fs::read_to_string(session.join("index.jsonl")).unwrap();
+        let recorded = index.lines().filter(|line| line.contains("\"kind\":\"tunnel\"")).count();
+        assert!(!index.contains("Too many open files"), "{mode}: {index}");
+        assert_eq!(recorded, served, "{mode}: every tunnel served is in the index");
+        match mode {
+            "soft" => assert_eq!(served, 200, "the limit was not raised: {all}"),
+            _ => assert!((10..200).contains(&served), "{mode}: {served} served: {all}"),
+        }
+        held.lock().unwrap().clear();
+    }
+}

@@ -583,8 +583,11 @@ impl FakeExtension {
                 break;
             }
         }
+        // The bridge speaks first: the challenge the hello must cover.
+        let challenge = ws_read(&mut reader).expect("no challenge")["challenge"].as_str().expect("the first message is the challenge").to_string();
         let nonce = format!("{:032x}", std::process::id() as u128 * 1_000_003 + bridge.port() as u128);
-        let hello = serde_json::json!({"hello": 1, "nonce": nonce, "mac": bridge::proof(&token, "client", &nonce), "profile": "window-test", "browser": "Chrome 149"});
+        let mac = bridge::proof(&token, "client", &[&challenge, &nonce, "window-test"]);
+        let hello = serde_json::json!({"hello": 2, "nonce": nonce, "mac": mac, "profile": "window-test", "browser": "Chrome 149"});
         stream.write_all(&ws_frame(hello.to_string().as_bytes())).unwrap();
         assert_eq!(ws_read(&mut reader).expect("no welcome")["ok"], true);
         let commands = Arc::new(Mutex::new(Vec::new()));

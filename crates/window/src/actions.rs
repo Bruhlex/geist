@@ -228,6 +228,9 @@ fn through_chrome(control: &Path, request: Value) -> Result<ChromeAnswer, String
     if !by_rule.is_empty() {
         said.push_str(&format!(" Set by a rule of the extension, for this request alone: {}.", by_rule.join(", ")));
     }
+    if response["redirect_not_followed"] == true {
+        said.push_str(" The answer was a redirect, which Chrome was not let follow: the proxy's marker would have gone with it. The recorded exchange says where it points.");
+    }
     Ok(ChromeAnswer { seq: reply["seq"].as_u64(), direct, said })
 }
 

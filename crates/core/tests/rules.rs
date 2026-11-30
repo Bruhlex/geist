@@ -1739,3 +1739,36 @@ async fn a_composed_request_is_rewritten_like_a_clients() {
     assert_eq!((file(&proxy, "raw/000001.res").as_deref(), file(&proxy, "raw/000001.res.delivered.bin").as_deref()), (Some(&b"ok"[..]), Some(&b"changed"[..])));
     assert!(lines_of(&raw.delivered.as_ref().unwrap().headers).contains(&"content-length: 7".to_string()), "{:?}", raw.delivered);
 }
+
+/// A header step cannot change what frames a message. The reviewer's case: `content-length`
+/// set to 2 on a 10-byte response had the client take the other 8 bytes for the next
+/// response on its connection. Such steps are refused when the rules are set; a step that
+/// names no header (a `replace` across all of them) leaves those two lines alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_step_cannot_change_what_frames_a_message() {
+    let origin = origin_raw_h1();
+    origin.respond_with(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Type: text/plain\r\n\r\n0123456789".to_vec());
+    let proxy = proxy_with(json!({"version": 1}), |_| {}).await;
+    for name in ["content-length", "Transfer-Encoding"] {
+        for side in ["request", "response"] {
+            for step in [
+                json!({"where": side, "what": "header", "op": "set", "name": name, "value": "2"}),
+                json!({"where": side, "what": "header", "op": "add", "name": name, "value": "2"}),
+                json!({"where": side, "what": "header", "op": "remove", "name": name}),
+                json!({"where": side, "what": "header", "op": "replace", "name": name, "find": "1", "value": "2"}),
+            ] {
+                let rules = Rules::from_json(&json!({"version": 1, "rewrite": [{"match": {}, "steps": [step.clone()]}]})).unwrap();
+                let error = proxy.running().set_rules(rules).expect_err(&format!("a step on {name} was taken: {step}"));
+                assert!(error.starts_with("rewrite#0: step 0: ") && error.contains(&name.to_ascii_lowercase()) && error.contains("frames"), "{error}");
+            }
+        }
+    }
+    proxy.running().set_rules(Rules::from_json(&json!({"version": 1, "rewrite": [{"match": {"path": "/cl"}, "steps": [{"where": "response", "what": "header", "op": "replace", "find": "10", "value": "2"}]}]})).unwrap()).unwrap();
+    // Two requests on one connection: each answer is the site's, whole.
+    let mut io = proxy.connect().await;
+    for _ in 0..2 {
+        io.write_all(get(&origin, "/cl", "").as_bytes()).await.unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(5), read_response(&mut io, "GET")).await.expect("no answer").unwrap();
+        assert_eq!((res.status, res.header("content-length").as_deref(), &res.body[..]), (200, Some("10"), &b"0123456789"[..]), "{}", res.head);
+    }
+}

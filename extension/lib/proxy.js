@@ -11,8 +11,9 @@
 // here from names that were checked letter by letter; no text from outside is put into it
 // in any other way.
 //
-// Chrome reaches 127.0.0.1 and localhost without a proxy whatever is set here, and that is
-// left so: the extension's own connection to the proxy goes there.
+// Chrome reaches 127.0.0.1 and localhost without a proxy whatever is set here (its implicit
+// bypass rules, [`chromeBypasses`]), and that is left so: the extension's own connection
+// to the proxy goes there.
 
 export const CHECKS_BEFORE_OFF = 3;
 const CHECK_PAUSE_MS = 2000;
@@ -43,6 +44,31 @@ export function hostListed(hostname, hosts) {
   });
 }
 
+/**
+ * Whether Chrome sends a request for `hostname` (as `URL` gives it) directly whatever the
+ * proxy setting says: its implicit bypass rules (Chromium's net/docs/proxy.md), which no
+ * setting of this extension subtracts (`<-loopback>`): `localhost`, `*.localhost`,
+ * `[::1]`, `127.0.0.1/8`, `169.254/16`, `[FE80::]/10`, `0.0.0.0`, `[::]`,
+ * `[::ffff:0.0.0.0]`.
+ */
+export function chromeBypasses(hostname) {
+  const name = String(hostname).toLowerCase().replace(/\.$/, '');
+  if (name === 'localhost' || name.endsWith('.localhost')) return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(name);
+  if (v4) {
+    const [a, b, c, d] = v4.slice(1).map(Number);
+    return a === 127 || (a === 169 && b === 254) || (a === 0 && b === 0 && c === 0 && d === 0);
+  }
+  if (name.startsWith('[') && name.endsWith(']')) {
+    // `URL` writes IPv6 compressed and in lower case: [::ffff:0.0.0.0] is [::ffff:0:0].
+    const v6 = name.slice(1, -1);
+    if (v6 === '::1' || v6 === '::' || v6 === '::ffff:0:0') return true;
+    const first = v6.split(':')[0];
+    return first !== '' && (parseInt(first, 16) & 0xffc0) === 0xfe80;
+  }
+  return false;
+}
+
 /** Whether a request for `url` goes through the proxy while the switch is as `state` says. */
 export function covers(state, url) {
   if (!state?.on) return false;
@@ -52,7 +78,7 @@ export function covers(state, url) {
   } catch {
     return false;
   }
-  if (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]') return false;
+  if (chromeBypasses(hostname)) return false;
   return state.hosts.length === 0 || hostListed(hostname, state.hosts);
 }
 

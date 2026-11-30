@@ -54,7 +54,10 @@ pub(crate) struct Shared {
     /// Extra roots for what the proxy dials itself (an upgrade to a TLS site).
     pub extra_roots_pem: Option<String>,
     pub connect_timeout: Duration,
+    /// `max_connections` as the limit on open files allows ([`crate::fdlimit`]).
     pub limits: crate::Limits,
+    /// What is served at once under the limit on open files: also the UDP flows' caps.
+    pub budget: crate::fdlimit::Budget,
     pub local_targets: crate::LocalTargets,
     /// One permit per client connection being served.
     pub connections: Arc<tokio::sync::Semaphore>,
@@ -1196,9 +1199,15 @@ where
     }
     let mut need_flush = false;
     let mut received: u64 = 0;
+    // Set when the body ran past the length the client was told: what was sent is that
+    // length, and the connection is closed after it.
+    let mut overran: Option<String> = None;
     let outcome = loop {
         if out.is_empty() && body_done && !need_flush {
-            break Outcome::Complete;
+            break match overran.take() {
+                Some(why) => Outcome::Failed(why),
+                None => Outcome::Complete,
+            };
         }
         tokio::select! {
             // Write what is waiting; once it is all out, flush.
@@ -1220,13 +1229,29 @@ where
                     if !whole_response {
                         let _ = record.response_body(&piece);
                     }
+                    let before = received;
                     received += piece.len() as u64;
                     if chunked {
                         out.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
                         out.extend_from_slice(&piece);
                         out.extend_from_slice(b"\r\n");
                     } else {
-                        out.extend_from_slice(&piece);
+                        let (fits, over) = within_length(&piece, length, before);
+                        out.extend_from_slice(fits);
+                        if over {
+                            // Never more than was declared: the bytes after it would be read as
+                            // the next response on this connection.
+                            let length = length.unwrap_or_default();
+                            let why = format!(
+                                "the response body ran past the content-length of {length} bytes the client was told: those {length} bytes were sent, \
+                                 the rest was not, and the connection was closed"
+                            );
+                            record.note(&why);
+                            overran = Some(why);
+                            keep_alive = false;
+                            body_done = true;
+                            record.response_done();
+                        }
                     }
                 }
                 Some(Err(e)) => break Outcome::Failed(format!("the response body broke off after {received} bytes: {e}")),
@@ -1277,7 +1302,33 @@ where
     if reusable { Next::KeepAlive } else { Next::Close }
 }
 
+/// What of `piece` fits under a declared body `length` when `sent` bytes went before it,
+/// and whether the piece ran past it. Without a length all of it fits.
+fn within_length(piece: &[u8], length: Option<u64>, sent: u64) -> (&[u8], bool) {
+    match length {
+        Some(length) if sent + piece.len() as u64 > length => (&piece[..usize::try_from(length.saturating_sub(sent)).unwrap_or(0).min(piece.len())], true),
+        _ => (piece, false),
+    }
+}
+
 /// Binds a listener, saying which address failed when it does.
 pub(crate) async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
     TcpListener::bind(addr).await.map_err(|e| io::Error::new(e.kind(), format!("cannot listen on {addr}: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The HTTP/1 writer sends no more of a body than the head declared: a piece that runs
+    /// past it is cut where the length ends, and said to have run past.
+    #[test]
+    fn no_more_body_is_written_than_was_declared() {
+        assert_eq!(within_length(b"0123456789", Some(2), 0), (&b"01"[..], true));
+        assert_eq!(within_length(b"0123456789", Some(10), 0), (&b"0123456789"[..], false));
+        assert_eq!(within_length(b"456789", Some(6), 2), (&b"4567"[..], true));
+        assert_eq!(within_length(b"89", Some(10), 8), (&b"89"[..], false));
+        assert_eq!(within_length(b"x", Some(10), 10), (&b""[..], true));
+        assert_eq!(within_length(b"anything", None, 1 << 40), (&b"anything"[..], false));
+    }
 }

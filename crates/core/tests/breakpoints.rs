@@ -811,3 +811,25 @@ async fn the_control_socket_lists_resumes_and_aborts() {
     assert_eq!(read_to_close(&mut io).await, b"");
     assert_eq!(ask(json!({"cmd": "breakpoints", "op": "list"})).await, json!({"ok": true, "held": []}));
 }
+
+/// An edit that gives a request without a body a framing line (the reviewer's case: a
+/// `Content-Length: 10` added to a held GET went out with no body, and the site waited for
+/// ten bytes that never came): the request goes out framed as it was, and the record says
+/// that the line was not used.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_cannot_frame_a_message_for_a_body_it_does_not_have() {
+    let origin = origin_raw_h1();
+    let proxy = proxy_with(both_kinds(), None, |_| {}).await;
+    let mut io = begin(&proxy, get(&origin, "/bp-framing")).await;
+    let list = held(&proxy, 1).await;
+    let mut headers: Vec<Value> = list[0].head.headers.iter().map(|h| json!([h.name, String::from_utf8_lossy(&h.value)])).collect();
+    headers.push(json!(["X-Edited", "1"]));
+    headers.push(json!(["Content-Length", "10"]));
+    proxy.running().resume_held(list[0].id, edit(json!({"headers": headers}))).unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), read_response(&mut io, "GET")).await.expect("no answer: the site waits for a body the request does not have").unwrap();
+    assert_eq!(res.status, 200);
+    let seen = origin.seen();
+    assert_eq!((seen[0].header("x-edited"), seen[0].header("content-length")), (Some(&b"1"[..]), None), "{:?}", seen[0].lines());
+    proxy.entries(1).await;
+    assert!(noted(&proxy, list[0].seq, &["Content-Length", "not used"]), "{:?}", proxy.reader().raw(list[0].seq).unwrap().notes);
+}

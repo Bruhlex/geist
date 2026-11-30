@@ -20,16 +20,22 @@
 //! - A program that is no browser can claim any origin, so the upgrade is not enough: the
 //!   first message, within [`HELLO_TIMEOUT`], must prove the pairing token
 //!   (`<config dir>/bridge-token`, [`load_or_create_token`]). Until it has, nothing else is
-//!   read and nothing is said; a wrong proof, anything else, or silence ends the connection
-//!   without a word. The token is never in a URL, a log, `status` or the session.
-//! - The token itself does not travel. The extension sends a nonce and
-//!   `HMAC-SHA256(token, "geist-bridge-v1|client|<nonce>")` ([`proof`]), compared in
-//!   constant time ([`ct_eq`]); the bridge answers with the `server` proof of the same
-//!   nonce, and the extension obeys only a bridge that has given it. A program that merely
-//!   listens on the port while the proxy is not running thus learns nothing it could pair
-//!   with, and cannot command the extension.
+//!   read and nothing but the challenge is said; a wrong proof, anything else, or silence
+//!   ends the connection without a word. The token is never in a URL, a log, `status` or
+//!   the session.
+//! - The token itself does not travel, and a proof is good for one connection. Right after
+//!   the upgrade the bridge sends `{"challenge":"<64 hex>"}`, 32 fresh random bytes. The
+//!   extension's hello carries a nonce of its own and
+//!   `HMAC-SHA256(token, "geist-bridge-v2|client|<challenge>|<nonce>|<profile>")`
+//!   ([`proof`]), compared in constant time ([`ct_eq`]); the bridge answers with
+//!   `HMAC-SHA256(token, "geist-bridge-v2|server|<challenge>|<nonce>")`, and the extension
+//!   obeys only a bridge that has given it. A program that listens on the port while the
+//!   proxy is not running learns nothing it could pair with: a hello it captured covers its
+//!   own challenge, which no later connection is sent, and the profile it names. Nor can
+//!   it command the extension.
 //!
-//! **Messages** are JSON, one per text message. To the extension:
+//! **Messages** are JSON, one per text message. To the extension, first `{"challenge"}`, the
+//! welcome `{"ok":true,"mac","proxy","version"}`, then:
 //! `{"id",cmd:"cookies","url"}`, `{"id","cmd":"fetch","request":{"method","url","headers":[["n","v"]],"body_b64"},"marker":"…"|null}`,
 //! `{"id","cmd":"proxy","on":bool,"hosts":[…]}`. From it: `{"id","ok":true,…}` or
 //! `{"id","ok":false,"error":"…"}`, `{"event":"state",…}` and `{"event":"ping"}` (which
@@ -49,7 +55,7 @@
 //! passes untouched. None is handed out for a host the proxy would not read (passthrough):
 //! there it would reach the site.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -93,8 +99,6 @@ pub const MARKER_HEADER: &str = "x-geist-bridge-fetch";
 pub const PATH: &str = "/bridge";
 /// Connections served at once, the ones that have not proved anything among them.
 const MAX_CONNECTIONS: usize = 8;
-/// How many nonces of past hellos are remembered: one is good once.
-const NONCES_KEPT: usize = 256;
 const NO_EXTENSION: &str = "no Chrome extension is connected";
 /// Every refusal before the upgrade, whatever was wrong.
 const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -219,11 +223,17 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     Sha256::new().chain_update(block.map(|b| b ^ 0x5c)).chain_update(inner).finalize().into()
 }
 
-/// What proves the token without sending it: `HMAC-SHA256` over the role (`client` for the
-/// extension, `server` for the bridge) and the hello's nonce, keyed with the token's text,
-/// as hex.
-pub fn proof(token: &str, role: &str, nonce: &str) -> String {
-    hex(&hmac_sha256(token.as_bytes(), format!("geist-bridge-v1|{role}|{nonce}").as_bytes()))
+/// What proves the token without sending it: `HMAC-SHA256`, keyed with the token's text, over
+/// `geist-bridge-v2|<role>|` and `fields` joined with `|`, as hex. The extension's
+/// (`client`) fields are the connection's challenge, its nonce and its profile id; the
+/// bridge's (`server`) the challenge and that nonce. None of them can hold a `|`.
+pub fn proof(token: &str, role: &str, fields: &[&str]) -> String {
+    let mut message = format!("geist-bridge-v2|{role}");
+    for field in fields {
+        message.push('|');
+        message.push_str(field);
+    }
+    hex(&hmac_sha256(token.as_bytes(), message.as_bytes()))
 }
 
 /// Whether two byte strings are equal, in a time that depends on their length alone.
@@ -412,7 +422,6 @@ pub(crate) struct Bridge {
     conns: Mutex<Vec<Arc<Conn>>>,
     /// The markers of the `fetch` commands being answered, and the exchanges each was seen on.
     markers: Mutex<HashMap<String, Vec<u64>>>,
-    nonces: Mutex<VecDeque<String>>,
     next: AtomicU64,
     places: Arc<Semaphore>,
 }
@@ -439,7 +448,6 @@ impl Bridge {
             token: Mutex::new(token),
             conns: Mutex::default(),
             markers: Mutex::default(),
-            nonces: Mutex::default(),
             next: AtomicU64::new(1),
             places: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         })
@@ -475,21 +483,12 @@ impl Bridge {
         token.clone()
     }
 
-    /// Whether a hello proves the token. A nonce is good once.
-    fn proven(&self, nonce: &str, mac: &str) -> bool {
-        let expected = proof(&self.current_token(), "client", nonce);
-        if !ct_eq(mac.as_bytes(), expected.as_bytes()) {
-            return false;
-        }
-        let mut nonces = locked(&self.nonces);
-        if nonces.iter().any(|seen| seen == nonce) {
-            return false;
-        }
-        if nonces.len() == NONCES_KEPT {
-            nonces.pop_front();
-        }
-        nonces.push_back(nonce.to_string());
-        true
+    /// Whether a hello proves the token for this connection: its MAC covers the challenge
+    /// this connection was sent, the hello's nonce and its profile. A challenge is sent once,
+    /// so a hello is good once.
+    fn proven(&self, challenge: &str, nonce: &str, profile: &str, mac: &str) -> bool {
+        let expected = proof(&self.current_token(), "client", &[challenge, nonce, profile]);
+        ct_eq(mac.as_bytes(), expected.as_bytes())
     }
 
     /// Takes a paired extension in. One of the same profile that was there is let go of.
@@ -663,15 +662,16 @@ fn label(value: &Value, max: usize, also: &[u8]) -> Option<String> {
     (!text.is_empty() && text.len() <= max && text.bytes().all(|b| b.is_ascii_alphanumeric() || also.contains(&b))).then(|| text.to_string())
 }
 
-/// The hello: `{"hello":1,"nonce":"<32 hex>","mac":"…","profile":"…","browser":"…"}`.
-fn hello(bridge: &Bridge, text: &str) -> Option<(String, String, String)> {
+/// The hello, the answer to `challenge`:
+/// `{"hello":2,"nonce":"<32 hex>","mac":"…","profile":"…","browser":"…"}`.
+fn hello(bridge: &Bridge, challenge: &str, text: &str) -> Option<(String, String, String)> {
     let said: Value = serde_json::from_str(text).ok()?;
     let nonce = said["nonce"].as_str().filter(|nonce| nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()))?;
     let mac = said["mac"].as_str()?;
-    if said["hello"] != 1 || !bridge.proven(nonce, mac) {
+    let profile = label(&said["profile"], 64, b"-_")?;
+    if said["hello"] != 2 || !bridge.proven(challenge, nonce, &profile, mac) {
         return None;
     }
-    let profile = label(&said["profile"], 64, b"-_")?;
     let browser = label(&said["browser"], 64, b" .-_/").unwrap_or_else(|| "Chrome".to_string());
     Some((nonce.to_string(), profile, browser))
 }
@@ -693,18 +693,21 @@ async fn connection(tcp: TcpStream, bridge: Arc<Bridge>, shared: Arc<Shared>) {
         }
         return;
     };
-    let accepted = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept_key(key));
-    if write.write_all(accepted.as_bytes()).await.is_err() {
+    // This connection's challenge, which the hello must cover: one no other connection is sent.
+    let Ok(challenge) = random_hex(32) else { return };
+    let mut accepted = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept_key(key)).into_bytes();
+    accepted.extend_from_slice(&server_frame(1, json!({"challenge": challenge}).to_string().as_bytes()));
+    if write.write_all(&accepted).await.is_err() {
         return;
     }
     let mut messages = WsReader { r: reader, cap: bridge.options.max_message, partial: None };
     // The first message is the hello or the connection ends, without a word: not a close
     // frame, not a reason.
     let Ok(Ok(Message::Text(first))) = tokio::time::timeout_at(deadline, messages.next()).await else { return };
-    let Some((nonce, profile, browser)) = hello(&bridge, &first) else { return };
+    let Some((nonce, profile, browser)) = hello(&bridge, &challenge, &first) else { return };
     let welcome = json!({
         "ok": true,
-        "mac": proof(&locked(&bridge.token), "server", &nonce),
+        "mac": proof(&locked(&bridge.token), "server", &[&challenge, &nonce]),
         "proxy": bridge.proxy.to_string(),
         "version": env!("CARGO_PKG_VERSION"),
     });
@@ -1087,13 +1090,17 @@ mod tests {
     }
 
     #[test]
-    fn a_proof_is_good_for_its_role_its_nonce_and_its_token_only() {
+    fn a_proof_is_good_for_its_role_its_fields_and_its_token_only() {
         let token = "ab".repeat(32);
-        let mac = proof(&token, "client", "00112233445566778899aabbccddeeff");
+        let (challenge, nonce) = ("c0".repeat(32), "00112233445566778899aabbccddeeff");
+        let mac = proof(&token, "client", &[&challenge, nonce, "p1"]);
         assert_eq!(mac.len(), 64);
-        assert_ne!(mac, proof(&token, "server", "00112233445566778899aabbccddeeff"));
-        assert_ne!(mac, proof(&token, "client", "00112233445566778899aabbccddeef0"));
-        assert_ne!(mac, proof(&"cd".repeat(32), "client", "00112233445566778899aabbccddeeff"));
+        assert_eq!(mac, hex(&hmac_sha256(token.as_bytes(), format!("geist-bridge-v2|client|{challenge}|{nonce}|p1").as_bytes())));
+        assert_ne!(mac, proof(&token, "server", &[&challenge, nonce, "p1"]));
+        assert_ne!(mac, proof(&token, "client", &[&challenge, "00112233445566778899aabbccddeef0", "p1"]));
+        assert_ne!(mac, proof(&token, "client", &[&"d0".repeat(32), nonce, "p1"]));
+        assert_ne!(mac, proof(&token, "client", &[&challenge, nonce, "p2"]));
+        assert_ne!(mac, proof(&"cd".repeat(32), "client", &[&challenge, nonce, "p1"]));
         assert!(ct_eq(mac.as_bytes(), mac.clone().as_bytes()));
         assert!(!ct_eq(mac.as_bytes(), &mac.as_bytes()[..63]));
         assert!(!ct_eq(b"abc", b"abd"));

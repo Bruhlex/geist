@@ -152,3 +152,25 @@ test('the answer comes back whole up to the cap, and says when it was cut', asyn
   assert.equal(exact.response.truncated, false);
   assert.deepEqual([...Buffer.from(exact.response.body_b64, 'base64')], [0, 255, 10, 13]);
 });
+
+test('with the marker on, a redirect is not followed: the marker goes to no other hop', async () => {
+  const chrome = fakeChrome(ALL);
+  const marker = '00112233445566778899aabbccddeeff';
+  // What Chrome's fetch hands back for `redirect: 'manual'`: an opaque redirect, which
+  // does not say where it points.
+  const opaque = { type: 'opaqueredirect', status: 0, statusText: '', url: 'https://shop.test/login', redirected: false, headers: new Headers(), body: null };
+  const through = recording((url, init) => (init.redirect === 'manual' ? opaque : new Response('followed', { status: 200 })));
+  const reply = await runFetch(chrome, { request: { method: 'POST', url: 'https://shop.test/login', body_b64: 'aGk=' }, marker }, { fetch: through.fetch, proxied: (url) => new URL(url).hostname === 'shop.test' });
+  assert.equal(through.asked.length, 1, 'one request, and no hop after it');
+  assert.equal(through.asked[0].init.redirect, 'manual');
+  assert.deepEqual(through.asked[0].headers, [[MARKER_HEADER, marker]]);
+  assert.equal(reply.ok, true, JSON.stringify(reply));
+  assert.equal(reply.marker_sent, true);
+  assert.equal(reply.response.redirect_not_followed, true, JSON.stringify(reply));
+
+  // Without the marker nothing can go astray: redirects are followed as Chrome does.
+  const direct = recording();
+  const plain = await runFetch(chrome, { request: { method: 'GET', url: 'https://other.test/' }, marker }, { fetch: direct.fetch, proxied: (url) => new URL(url).hostname === 'shop.test' });
+  assert.equal(direct.asked[0].init.redirect, 'follow');
+  assert.equal(plain.response.redirect_not_followed, undefined);
+});

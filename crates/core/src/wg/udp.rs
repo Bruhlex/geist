@@ -11,8 +11,14 @@
 //!
 //! (`t` is when the flow began; the bytes are those of the datagrams' payloads. A flow
 //! that is open when the proxy stops says so then.) A peer has at most
-//! [`MAX_FLOWS_PER_PEER`] flows, all peers together [`MAX_FLOWS`]; a datagram that would
-//! open one more is dropped.
+//! [`MAX_FLOWS_PER_PEER`] flows, all peers together [`MAX_FLOWS`], fewer when the limit on
+//! open files is low ([`crate::fdlimit::budget`]); a datagram that would open one more is
+//! dropped.
+//!
+//! A flow is one socket (one descriptor) and one task: the task reads the socket and sends
+//! the device's datagrams on it, awaiting the socket's readiness as the runtime knows it —
+//! a socket that was just made is not known to be writable until the runtime has looked,
+//! and a `try_send` before that would lose the flow's first datagram.
 
 use std::collections::HashMap;
 use std::io;
@@ -33,10 +39,13 @@ use crate::session::Session;
 
 /// How long a flow may be silent, both ways, before it is closed.
 pub const IDLE: Duration = Duration::from_secs(30);
-/// How many flows one peer may have open.
+/// How many flows one peer may have open, at most.
 pub const MAX_FLOWS_PER_PEER: usize = 128;
-/// How many flows there may be in all: each is a socket of this machine, held twice.
+/// How many flows there may be in all, at most: each is a socket of this machine.
 pub const MAX_FLOWS: usize = 256;
+/// How many of a device's datagrams may wait for its flow's socket. One that finds no room
+/// is lost, as UDP is.
+const OUTGOING: usize = 64;
 /// How many answers may wait to go into the tunnel. A flow whose answers find no room
 /// waits; what the site sends meanwhile stays in its socket, and beyond that is lost, as
 /// UDP is.
@@ -59,25 +68,24 @@ pub(crate) struct Answer {
     pub payload: Vec<u8>,
 }
 
-/// What the task that reads a flow's socket tells the flow.
+/// What the task of a flow's socket tells the flow.
 #[derive(Default)]
 struct Seen {
     packets: AtomicU64,
     bytes: AtomicU64,
     /// When the last answer came, in milliseconds since [`Flows::start`].
     at_ms: AtomicU64,
+    /// What left for the site: counted when the socket took it.
+    packets_out: AtomicU64,
+    bytes_out: AtomicU64,
 }
 
 struct Flow {
-    /// The flow's socket, for sending: the same socket the reader's task reads, under a
-    /// second descriptor, so that a datagram is handed to the system without waiting and
-    /// without asking the runtime whether the socket is ready (a new one never is, there).
-    socket: std::net::UdpSocket,
-    reader: tokio::task::JoinHandle<()>,
+    /// The device's datagrams, to the flow's task, which sends them on its socket.
+    outgoing: mpsc::Sender<Vec<u8>>,
+    task: tokio::task::JoinHandle<()>,
     seen: Arc<Seen>,
     last_out: Instant,
-    packets_out: u64,
-    bytes_out: u64,
     /// For the index: `None` for a flow that began while recording was off.
     session: Option<Arc<Session>>,
     began: OffsetDateTime,
@@ -88,16 +96,16 @@ struct Flow {
 impl Drop for Flow {
     /// The flow is over, however it ends: its socket is closed and its line written.
     fn drop(&mut self) {
-        self.reader.abort();
+        self.task.abort();
         let Some(session) = &self.session else { return };
         let line = json!({
             "kind": "udp",
             "t": crate::render::index_time(self.began),
             "peer": &*self.name,
             "dst": self.dst.to_string(),
-            "packets_out": self.packets_out,
+            "packets_out": self.seen.packets_out.load(Ordering::Relaxed),
             "packets_in": self.seen.packets.load(Ordering::Relaxed),
-            "bytes_out": self.bytes_out,
+            "bytes_out": self.seen.bytes_out.load(Ordering::Relaxed),
             "bytes_in": self.seen.bytes.load(Ordering::Relaxed),
         });
         // A failure is the session's to complain about.
@@ -118,16 +126,20 @@ pub(crate) enum Refused {
 pub(crate) struct Flows {
     flows: HashMap<Key, Flow>,
     per_peer: HashMap<PeerId, usize>,
+    /// How many flows there may be, in all and of one peer.
+    max: usize,
+    max_per_peer: usize,
     answers: mpsc::Sender<Answer>,
     session: Arc<Session>,
     start: Instant,
 }
 
 impl Flows {
-    /// The flows, and where their answers arrive.
-    pub fn new(session: Arc<Session>) -> (Flows, mpsc::Receiver<Answer>) {
+    /// The flows, at most `max` of them and `max_per_peer` of one peer, and where their
+    /// answers arrive.
+    pub fn new(session: Arc<Session>, max: usize, max_per_peer: usize) -> (Flows, mpsc::Receiver<Answer>) {
         let (answers, arriving) = mpsc::channel(ANSWERS);
-        (Flows { flows: HashMap::new(), per_peer: HashMap::new(), answers, session, start: Instant::now() }, arriving)
+        (Flows { flows: HashMap::new(), per_peer: HashMap::new(), max, max_per_peer, answers, session, start: Instant::now() }, arriving)
     }
 
     /// Where an answer is put to go into the tunnel, for what answers without a flow
@@ -141,29 +153,27 @@ impl Flows {
         self.flows.len()
     }
 
-    /// Sends one datagram of a peer on its way, on the flow's socket; the first of a flow
-    /// opens it. `Ok(true)` when it opened one. Nothing here waits: a socket that cannot
-    /// take the datagram this instant loses it.
+    /// Sends one datagram of a peer on its way: to its flow's task, which sends it on the
+    /// flow's socket; the first of a flow opens it. `Ok(true)` when it opened one. Nothing
+    /// here waits: a datagram that finds the flow's queue full is lost.
     pub fn send(&mut self, key: Key, name: &Arc<str>, payload: &[u8]) -> Result<bool, Refused> {
         let opened = !self.flows.contains_key(&key);
         if opened {
-            if self.flows.len() >= MAX_FLOWS || self.per_peer.get(&key.peer).copied().unwrap_or(0) >= MAX_FLOWS_PER_PEER {
+            if self.flows.len() >= self.max || self.per_peer.get(&key.peer).copied().unwrap_or(0) >= self.max_per_peer {
                 return Err(Refused::TooMany);
             }
-            let (socket, reading) = open(key.dst).map_err(|_| Refused::NoSocket)?;
+            let socket = open(key.dst).map_err(|_| Refused::NoSocket)?;
             let seen = Arc::new(Seen::default());
-            let reader = tokio::spawn(read(reading, key, seen.clone(), self.answers.clone(), self.start));
+            let (outgoing, to_send) = mpsc::channel(OUTGOING);
+            let task = tokio::spawn(run(socket, to_send, key, seen.clone(), self.answers.clone(), self.start));
             let session = self.session.recording().then(|| self.session.clone());
-            self.flows.insert(key, Flow { socket, reader, seen, last_out: Instant::now(), packets_out: 0, bytes_out: 0, began: self.session.now(), session, name: name.clone(), dst: key.dst });
+            self.flows.insert(key, Flow { outgoing, task, seen, last_out: Instant::now(), began: self.session.now(), session, name: name.clone(), dst: key.dst });
             *self.per_peer.entry(key.peer).or_default() += 1;
         }
         if let Some(flow) = self.flows.get_mut(&key) {
             flow.last_out = Instant::now();
-            // Counted when it left for the site; one the socket would not take did not.
-            if flow.socket.send(payload).is_ok() {
-                flow.packets_out += 1;
-                flow.bytes_out += payload.len() as u64;
-            }
+            // Counted when the socket takes it (by the task), not here.
+            let _ = flow.outgoing.try_send(payload.to_vec());
         }
         Ok(opened)
     }
@@ -206,32 +216,43 @@ impl Flows {
 }
 
 /// A UDP socket of this machine for one flow, connected to where the flow goes: only that
-/// address is heard on it. Made without waiting, and never waited on: it does not block.
-/// Twice the same socket: to send on, and for the runtime to read.
-fn open(dst: SocketAddrV4) -> io::Result<(std::net::UdpSocket, UdpSocket)> {
+/// address is heard on it. Made without waiting. One descriptor.
+fn open(dst: SocketAddrV4) -> io::Result<UdpSocket> {
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     socket.connect(dst)?;
     socket.set_nonblocking(true)?;
-    let reading = UdpSocket::from_std(socket.try_clone()?)?;
-    Ok((socket, reading))
+    UdpSocket::from_std(socket)
 }
 
-/// Reads a flow's socket until the flow is closed.
-async fn read(socket: UdpSocket, key: Key, seen: Arc<Seen>, answers: mpsc::Sender<Answer>, start: Instant) {
+/// A flow's task, until the flow is closed: sends the device's datagrams on the flow's
+/// socket, in the order they came, and reads what comes back on it. A send waits for the
+/// socket to be writable, as the runtime learns it (a new socket: on its next look).
+async fn run(socket: UdpSocket, mut to_send: mpsc::Receiver<Vec<u8>>, key: Key, seen: Arc<Seen>, answers: mpsc::Sender<Answer>, start: Instant) {
     let mut buf = vec![0u8; 65535];
     loop {
-        match socket.recv(&mut buf).await {
-            Ok(len) => {
-                seen.packets.fetch_add(1, Ordering::Relaxed);
-                seen.bytes.fetch_add(len as u64, Ordering::Relaxed);
-                seen.at_ms.store(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
-                if answers.send(Answer { key, payload: buf[..len].to_vec() }).await.is_err() {
-                    return;
+        tokio::select! {
+            datagram = to_send.recv() => {
+                let Some(datagram) = datagram else { return };
+                // One the socket refuses (the site's machine said nobody listens there, an
+                // ICMP error reported on a connected socket) did not leave.
+                if socket.send(&datagram).await.is_ok() {
+                    seen.packets_out.fetch_add(1, Ordering::Relaxed);
+                    seen.bytes_out.fetch_add(datagram.len() as u64, Ordering::Relaxed);
                 }
             }
-            // The site's machine said nobody listens there (an ICMP error, reported on a
-            // connected socket): the flow stays, the device may try again.
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            received = socket.recv(&mut buf) => match received {
+                Ok(len) => {
+                    seen.packets.fetch_add(1, Ordering::Relaxed);
+                    seen.bytes.fetch_add(len as u64, Ordering::Relaxed);
+                    seen.at_ms.store(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+                    if answers.send(Answer { key, payload: buf[..len].to_vec() }).await.is_err() {
+                        return;
+                    }
+                }
+                // The site's machine said nobody listens there: the flow stays, the device
+                // may try again.
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            },
         }
     }
 }
@@ -307,15 +328,18 @@ mod tests {
         let session = Session::create(&tmp.path().join("s")).unwrap();
         let site = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let std::net::SocketAddr::V4(dst) = site.local_addr().unwrap() else { unreachable!() };
-        let (mut flows, mut answers) = Flows::new(session.clone());
+        let (mut flows, mut answers) = Flows::new(session.clone(), MAX_FLOWS, MAX_FLOWS_PER_PEER);
         let name: Arc<str> = Arc::from("iPhone");
 
+        // The first datagram of a flow, sent the instant its socket is made, is not lost.
         assert_eq!(flows.send(key(4000, dst), &name, b"one"), Ok(true));
         assert_eq!(flows.send(key(4000, dst), &name, b"three"), Ok(false));
         // The site answers the flow's socket, and the answer names the flow.
         let mut buf = [0u8; 64];
-        let (len, from) = site.recv_from(&mut buf).await.unwrap();
+        let (len, from) = tokio::time::timeout(Duration::from_secs(5), site.recv_from(&mut buf)).await.expect("the flow's first datagram was lost").unwrap();
         assert_eq!(&buf[..len], b"one");
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), site.recv_from(&mut buf)).await.expect("the second datagram was lost").unwrap();
+        assert_eq!(&buf[..len], b"three", "in the order they came");
         site.send_to(b"answer", from).await.unwrap();
         let answer = tokio::time::timeout(Duration::from_secs(5), answers.recv()).await.unwrap().unwrap();
         assert_eq!((answer.key, &answer.payload[..]), (key(4000, dst), &b"answer"[..]));
@@ -344,7 +368,7 @@ mod tests {
         session.set_recording(false);
         let site = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let std::net::SocketAddr::V4(dst) = site.local_addr().unwrap() else { unreachable!() };
-        let (mut flows, _answers) = Flows::new(session.clone());
+        let (mut flows, _answers) = Flows::new(session.clone(), MAX_FLOWS, MAX_FLOWS_PER_PEER);
         let name: Arc<str> = Arc::from("iPhone");
         for port in 0..MAX_FLOWS_PER_PEER as u16 {
             assert_eq!(flows.send(key(1000 + port, dst), &name, b"x"), Ok(true));

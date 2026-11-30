@@ -1,12 +1,16 @@
 // The extension's one connection to the outside: a WebSocket to Geist's bridge on
 // this machine.
 //
-// It is opened to 127.0.0.1 and nowhere else. The token it was paired with never travels:
-// the hello carries a nonce and an HMAC of it, and the first message back must be the
-// proxy's own HMAC of the same nonce. Until that has come and is right, nothing that
-// arrives is looked at, and a wrong one ends the connection. After it, a message is obeyed
-// only when it is one of three commands, each checked field by field; nothing that arrives
-// is ever run as code.
+// It is opened to 127.0.0.1 and nowhere else. The token it was paired with never travels.
+// The bridge speaks first: `{"challenge":"<64 hex>"}`, fresh for this connection. The hello
+// answers it with a nonce of the extension's own and
+// `HMAC(token, "geist-bridge-v2|client|<challenge>|<nonce>|<profile>")`, so a hello that
+// was captured (by a program holding the port while the proxy is down, say) is good for no
+// other connection. The message after it must be the proxy's own
+// `HMAC(token, "geist-bridge-v2|server|<challenge>|<nonce>")`. Until that has come and is
+// right, nothing that arrives is looked at, and anything else ends the connection. After
+// it, a message is obeyed only when it is one of three commands, each checked field by
+// field; nothing that arrives is ever run as code.
 //
 // A service worker is stopped after 30 s without anything happening. A message every 20 s
 // keeps this one, and so the connection, alive; when the connection is lost it is tried
@@ -21,12 +25,19 @@ export const BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 20000];
 
 const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 
-/** HMAC-SHA256 over the role and the nonce, keyed with the token's text, as hex. */
-export async function proof(token, role, nonce) {
+/**
+ * HMAC-SHA256, keyed with the token's text, over `geist-bridge-v2|<role>|` and the fields
+ * joined with `|`, as hex. The client's fields: the challenge, its nonce, its profile id; the
+ * server's: the challenge and the nonce.
+ */
+export async function proof(token, role, fields) {
   const encode = (text) => new TextEncoder().encode(text);
   const key = await crypto.subtle.importKey('raw', encode(token), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  return hex(new Uint8Array(await crypto.subtle.sign('HMAC', key, encode(`geist-bridge-v1|${role}|${nonce}`))));
+  return hex(new Uint8Array(await crypto.subtle.sign('HMAC', key, encode(['geist-bridge-v2', role, ...fields].join('|')))));
 }
+
+/** The bridge's first message: a challenge of 32 random bytes as hex. */
+const isChallenge = (message) => isObject(message) && only(message, ['challenge']) && typeof message.challenge === 'string' && /^[0-9a-f]{64}$/.test(message.challenge);
 
 /** Equal or not, in a time that does not say where they differ. */
 function sameText(a, b) {
@@ -126,14 +137,18 @@ export function createBridge({ chrome, WebSocket, timers = globalThis, handlers,
     ws = socket;
     verified = false;
     let helloSent = false;
+    // The challenge of this connection, once the bridge has sent it.
+    let challenge = null;
     set({ state: 'connecting', port, why: null });
 
-    socket.onopen = async () => {
-      if (socket !== ws) return;
-      const mac = await proof(token, 'client', nonce);
-      if (socket !== ws || socket.readyState !== 1) return;
-      socket.send(JSON.stringify({ hello: 1, nonce, mac, profile, browser, version: chrome.runtime.getManifest().version }));
-      helloSent = true;
+    // Nothing is said on open: the bridge speaks first.
+    socket.onopen = () => {};
+
+    const refuse = () => {
+      set({ state: 'refused', why: 'What answers on this port is not the proxy this extension was paired with.' });
+      ws = null;
+      socket.close();
+      again();
     };
 
     socket.onmessage = async (event) => {
@@ -144,17 +159,21 @@ export function createBridge({ chrome, WebSocket, timers = globalThis, handlers,
       } catch {
         message = null;
       }
+      if (challenge === null) {
+        // The first message is the bridge's challenge, or the end.
+        if (!isChallenge(message)) return refuse();
+        challenge = message.challenge;
+        const mac = await proof(token, 'client', [challenge, nonce, profile]);
+        if (socket !== ws || socket.readyState !== 1) return;
+        socket.send(JSON.stringify({ hello: 2, nonce, mac, profile, browser, version: chrome.runtime.getManifest().version }));
+        helloSent = true;
+        return;
+      }
       if (!verified) {
-        // The first message is the proxy's proof of the token, or the end.
-        const expected = await proof(token, 'server', nonce);
+        // The next is the proxy's proof of the token, of this challenge and this nonce, or the end.
+        const expected = await proof(token, 'server', [challenge, nonce]);
         if (socket !== ws) return;
-        if (!isObject(message) || message.ok !== true || !sameText(message.mac, expected)) {
-          set({ state: 'refused', why: 'What answers on this port is not the proxy this extension was paired with.' });
-          ws = null;
-          socket.close();
-          again();
-          return;
-        }
+        if (!isObject(message) || message.ok !== true || !sameText(message.mac, expected)) return refuse();
         verified = true;
         attempt = 0;
         const proxy = parseServer(message.proxy) ? message.proxy : null;

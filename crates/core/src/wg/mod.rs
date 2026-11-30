@@ -19,7 +19,7 @@ pub mod endpoint;
 pub mod keys;
 pub mod stack;
 pub mod tcp;
-mod udp;
+pub(crate) mod udp;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -118,14 +118,18 @@ pub fn network_warning(addr: SocketAddr, allow_local_targets: bool) -> Option<St
         return None;
     }
     let local = if allow_local_targets {
-        "With --allow-local-targets a device that joined is also taken to this machine's own services (loopback and link-local addresses)."
+        "With --allow-local-targets it also reaches this machine's own services: what listens on loopback, on link-local addresses \
+         and on any address of this machine, its LAN address included (ssh, screen sharing, file sharing, dev servers on all interfaces)."
     } else {
-        "A device that joined is not taken to this machine's own services (loopback and link-local addresses) unless --allow-local-targets is given."
+        "It does not reach this machine's own services: loopback, link-local addresses and every address of this machine itself, \
+         its LAN address included, are refused to it (--allow-local-targets lifts that)."
     };
     Some(format!(
         "warning: WireGuard listens on {addr} (UDP), open to the network. Only devices whose keys this proxy made (`wireguard peer add`) \
          are answered; anything else is dropped without a reply. A device that joined sends all its traffic through this proxy, \
-         which reads and records it like a local client's. {local}"
+         which reads and records it like a local client's. It reaches everything this machine can reach, as if it were this machine: \
+         the internet, the other machines on this machine's networks (the LAN, also when the device itself is on mobile data) and \
+         whatever is routed beyond this machine (a VPN this machine is connected to). That is what a VPN to this machine gives. {local}"
     ))
 }
 
@@ -137,9 +141,13 @@ mod tests {
     fn the_network_warning_is_for_addresses_others_can_reach() {
         assert_eq!(network_warning("127.0.0.1:51820".parse().unwrap(), false), None);
         let open = network_warning("0.0.0.0:51820".parse().unwrap(), false).unwrap();
-        assert!(open.contains("0.0.0.0:51820") && open.contains("unless --allow-local-targets"), "{open}");
+        assert!(open.contains("0.0.0.0:51820") && open.contains("--allow-local-targets lifts that"), "{open}");
+        // What it can reach, plainly: the LAN and what is routed beyond this machine; and
+        // what not: this machine itself, by any of its addresses.
+        assert!(open.contains("the LAN") && open.contains("routed beyond this machine"), "{open}");
+        assert!(open.contains("every address of this machine itself, its LAN address included, are refused"), "{open}");
         let lifted = network_warning("192.168.1.5:51820".parse().unwrap(), true).unwrap();
-        assert!(lifted.contains("is also taken to this machine's own services"), "{lifted}");
+        assert!(lifted.contains("it also reaches this machine's own services") && lifted.contains("its LAN address included"), "{lifted}");
     }
 
     #[test]

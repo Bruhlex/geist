@@ -42,6 +42,16 @@ const HTTP11: &str = "http/1.1";
 /// finish its TLS handshake.
 const CLIENT_PATIENCE: Duration = Duration::from_secs(30);
 
+/// How long the client of a redirected connection (a WireGuard peer's, or one asked of the
+/// SOCKS port by address) may be silent before its site is dialled, to hear whether the
+/// server speaks first (SMTP, IMAP, POP3, FTP, VNC, MySQL greet the client). Not at once:
+/// the connection a client that speaks first is served on is the proxy's own (the upstream
+/// client's), so a dial made at once would be a second TCP connection to the site, closed
+/// without a byte, for nearly every connection. A client that speaks first does so within
+/// milliseconds of connecting; after this wait the early dial costs that only to the rare
+/// client that is slower.
+const SERVER_FIRST_WAIT: Duration = Duration::from_secs(1);
+
 /// The most that is read of a client's first flight while its ClientHello is not whole. A
 /// handshake message cannot be longer than this; real ones are 0.5 to 2 KB, with
 /// post-quantum key shares and a session ticket up to some 20 KB.
@@ -143,15 +153,90 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for Recording<IO> {
 }
 
 /// Whether an address is one a client from the network must not be taken to: this machine
-/// itself (loopback, also as an IPv4-mapped IPv6 address), link-local, or unspecified.
+/// itself (loopback, also as an IPv4-mapped IPv6 address, and every address of its own
+/// interfaces: its LAN address reaches what listens on all interfaces here), link-local,
+/// or unspecified. Every caller asks for a client that is not on this machine.
 pub(crate) fn is_local_target(ip: IpAddr) -> bool {
+    is_local_kind(ip) || is_local_target_among(ip, &own_addresses())
+}
+
+/// [`is_local_target`] with this machine's addresses given.
+pub(crate) fn is_local_target_among(ip: IpAddr, own: &[IpAddr]) -> bool {
+    is_local_kind(ip) || own.contains(&unmapped(ip))
+}
+
+/// An IPv4-mapped IPv6 address as the IPv4 address it is.
+fn unmapped(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// Loopback, link-local or unspecified, by the address alone.
+fn is_local_kind(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_local_target(IpAddr::V4(v4)),
+            Some(v4) => is_local_kind(IpAddr::V4(v4)),
             None => v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80,
         },
     }
+}
+
+/// How long the list of this machine's addresses is used before it is read again: an
+/// address that came (a new network) or went is known within that long.
+const OWN_ADDRESSES_FRESH: Duration = Duration::from_secs(2);
+
+/// The addresses of this machine's interfaces. The list is read again when it is older
+/// than [`OWN_ADDRESSES_FRESH`], so at most that often however many connections ask.
+fn own_addresses() -> Vec<IpAddr> {
+    static OWN: Mutex<Option<(Instant, Vec<IpAddr>)>> = Mutex::new(None);
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    match &*own {
+        Some((read, addrs)) if read.elapsed() < OWN_ADDRESSES_FRESH => addrs.clone(),
+        _ => {
+            let addrs = interface_addresses();
+            *own = Some((Instant::now(), addrs.clone()));
+            addrs
+        }
+    }
+}
+
+/// The addresses of this machine's interfaces (`getifaddrs`), whether they are up or not.
+/// Empty where they are not asked (systems other than macOS).
+pub(crate) fn interface_addresses() -> Vec<IpAddr> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut list) } != 0 {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        let mut at = list;
+        while !at.is_null() {
+            // Read while the list is not freed; nothing of it is kept but the addresses.
+            let entry = unsafe { &*at };
+            if !entry.ifa_addr.is_null() {
+                match i32::from(unsafe { (*entry.ifa_addr).sa_family }) {
+                    libc::AF_INET => {
+                        let v4 = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in>() };
+                        found.push(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr))));
+                    }
+                    libc::AF_INET6 => {
+                        let v6 = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in6>() };
+                        found.push(IpAddr::V6(std::net::Ipv6Addr::from(v6.sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+            at = entry.ifa_next;
+        }
+        unsafe { libc::freeifaddrs(list) };
+        found
+    }
+    #[cfg(not(target_os = "macos"))]
+    Vec::new()
 }
 
 /// Whether a client at `peer` may be taken to local targets under `policy`.
@@ -172,8 +257,8 @@ pub(crate) const LOCAL_TARGET_REFUSED: &str = "local target refused";
 
 pub(crate) fn local_target_refusal(target: &str) -> String {
     format!(
-        "{LOCAL_TARGET_REFUSED}: {target} is on loopback, link-local or unspecified, and a client that comes over the \
-         network is not taken to this machine's own services (--allow-local-targets lifts this)"
+        "{LOCAL_TARGET_REFUSED}: {target} is this machine (loopback, or an address of its own), link-local or unspecified, \
+         and a client that comes over the network is not taken to this machine's own services (--allow-local-targets lifts this)"
     )
 }
 
@@ -605,12 +690,14 @@ struct Carried<'a> {
 const TLS: Carried<'static> = Carried { site: None, scheme: Some("https") };
 
 /// Passes a connection through to the site unread, and records it as one tunnel line.
+/// `dialed` is the site's connection when it was made already (while the client was
+/// silent, [`first_bytes`]): then it is the one used.
 ///
 /// The rules have one say here ([`crate::rules::Active::on_tunnel`]): a block rule that
 /// names the host and asks for nothing a tunnel hides refuses it. Then no connection is
 /// made to the site and the client's is closed; the tunnel line says which rule. Any other
 /// rule that names the host is named on the line as not applied.
-async fn tunnel<IO: Io>(io: IO, host: &str, port: u16, reason: &str, carried: Carried<'_>, ctx: &ConnCtx) {
+async fn tunnel<IO: Io>(io: IO, host: &str, port: u16, reason: &str, carried: Carried<'_>, ctx: &ConnCtx, dialed: Option<TcpStream>) {
     let mut guard = TunnelGuard::new(ctx, host, port, reason);
     let shared = &ctx.shared;
     let rules = shared.rules();
@@ -631,6 +718,9 @@ async fn tunnel<IO: Io>(io: IO, host: &str, port: u16, reason: &str, carried: Ca
         }
     }
     let reason = reason.as_str();
+    if let Some(site) = dialed {
+        return copy_both(io, site, &guard.up, &guard.down, None).await;
+    }
     match tokio::time::timeout(shared.connect_timeout, dial(host, port, shared.upstream_proxy.as_deref(), ctx.local_ok)).await {
         Ok(Ok(site)) => copy_both(io, site, &guard.up, &guard.down, None).await,
         Ok(Err(e)) => guard.reason = format!("{reason}; connect failed: {e}"),
@@ -643,6 +733,65 @@ enum First {
     Tls,
     Http,
     Other,
+}
+
+/// How a connection began ([`first_bytes`]).
+enum Begun {
+    /// The client spoke first: what its first bytes are, and the site's connection when it
+    /// was dialled while the client was silent (the site has said nothing on it).
+    Client(First, Option<TcpStream>),
+    /// The client closed before it said anything.
+    Closed,
+    /// The site spoke first (or closed), on the connection dialled while the client was
+    /// silent: a protocol in which the server greets the client.
+    Site(TcpStream),
+}
+
+/// Reads a client's first bytes into `first` until what they are can be told, for at most
+/// [`CLIENT_PATIENCE`]. With `early` (a redirected connection: the site it was on its way
+/// to), the site is dialled once the client has been silent for [`SERVER_FIRST_WAIT`], and
+/// whichever speaks first decides: the site, when its bytes (or its close) come before the
+/// client's.
+async fn first_bytes<IO: Io>(io: &mut IO, first: &mut BytesMut, early: Option<(&str, u16, &ConnCtx)>) -> Begun {
+    let deadline = tokio::time::Instant::now() + CLIENT_PATIENCE;
+    let wait = tokio::time::sleep(SERVER_FIRST_WAIT);
+    tokio::pin!(wait);
+    let mut waiting = early.is_some();
+    let mut dialing: Option<Pin<Box<dyn std::future::Future<Output = Option<TcpStream>> + Send + '_>>> = None;
+    let mut site: Option<TcpStream> = None;
+    loop {
+        if let Some(kind) = classify(first) {
+            return Begun::Client(kind, site);
+        }
+        tokio::select! {
+            read = io.read_buf(first) => match read {
+                Ok(0) if first.is_empty() => return Begun::Closed,
+                Ok(n) if n > 0 => {}
+                // Cut off: not ours to read.
+                _ => return Begun::Client(First::Other, site),
+            },
+            // Silent: not ours to read either. With a site that was dialled and said nothing.
+            () = tokio::time::sleep_until(deadline) => return Begun::Client(First::Other, site),
+            () = &mut wait, if waiting => {
+                waiting = false;
+                if let Some((host, port, ctx)) = early {
+                    let shared = &ctx.shared;
+                    // A site that cannot be reached now is no site that speaks first: the
+                    // client is waited for as before, and what serves it says why.
+                    dialing = Some(Box::pin(async move {
+                        tokio::time::timeout(shared.connect_timeout, dial(host, port, shared.upstream_proxy.as_deref(), ctx.local_ok)).await.ok()?.ok()
+                    }));
+                }
+            }
+            dialed = async { dialing.as_mut().expect("guarded").await }, if dialing.is_some() => {
+                dialing = None;
+                site = dialed;
+            }
+            _ = async { site.as_ref().expect("guarded").peek(&mut [0u8; 1]).await }, if site.is_some() => {
+                return Begun::Site(site.take().expect("guarded"));
+            }
+        }
+    }
 }
 
 /// What the first bytes of a connection are, or `None` while that cannot be told yet.
@@ -736,28 +885,45 @@ fn handshake_failed(ctx: &ConnCtx, host: &str, port: u16, why: &str) {
 
 /// Decides what a tunnel to `host:port` carries by its first bytes, without consuming
 /// them, and serves it: TLS to an intercepted host is terminated, plain HTTP/1 is read,
-/// everything else is passed through unread. Used after `CONNECT` (`via` is `connect`) and
-/// after SOCKS5 (`socks5`).
+/// everything else is passed through unread. Used after `CONNECT` (`via` is `connect`),
+/// after SOCKS5 (`socks5`) and for a WireGuard peer's connection (`wireguard`).
+///
+/// A redirected connection (a WireGuard peer's, or one asked of the SOCKS port by address:
+/// the client may not know there is a proxy) whose client is silent for
+/// [`SERVER_FIRST_WAIT`] has its site dialled; when the site then speaks before the client,
+/// the connection is passed through unread and its tunnel line says `server spoke first`.
+/// [`CLIENT_PATIENCE`] stays the bound on the client's silence.
 ///
 /// The connection's record begins here. A ClientHello is read to its end and recorded
 /// before anything is decided, also for a tunnel that is then not read.
 pub(crate) async fn after_connect<IO: Io>(mut io: IO, host: &str, port: u16, via: &str, ctx: &ConnCtx) {
     let shared = &ctx.shared;
+    // The name a WireGuard peer asked the proxy's DNS for and was told this address for:
+    // the site, when nothing on the connection itself names one.
+    let asked = ctx.asked.as_deref().filter(|_| host.parse::<IpAddr>().is_ok());
+    let redirected = via == "wireguard" || (via == "socks5" && host.parse::<IpAddr>().is_ok());
+    // Not dialled early: a site that a block rule would refuse the tunnel to.
+    let blocked = || {
+        let rules = shared.rules();
+        let names: Vec<&str> = [Some(host), asked].into_iter().flatten().collect();
+        !rules.is_empty() && rules.on_tunnel(&names, port, None).blocked.is_some()
+    };
+    let early = (redirected && !blocked()).then_some((host, port, ctx));
     let mut first = BytesMut::with_capacity(64);
-    let kind = loop {
-        if let Some(kind) = classify(&first) {
-            break kind;
-        }
-        match tokio::time::timeout(CLIENT_PATIENCE, io.read_buf(&mut first)).await {
-            // Closed before it said anything: there is nothing to serve or to record.
-            Ok(Ok(0)) if first.is_empty() => return,
-            Ok(Ok(n)) if n > 0 => {}
-            // Silent or cut off: not ours to read. A protocol in which the server speaks
-            // first lands here.
-            _ => break First::Other,
+    let begun = first_bytes(&mut io, &mut first, early).await;
+    let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    let (kind, mut dialed) = match begun {
+        // Closed before it said anything: there is nothing to serve or to record.
+        Begun::Closed => return,
+        Begun::Client(kind, dialed) => (kind, dialed),
+        Begun::Site(site) => {
+            let conn = ctx.begin_record(&target, via);
+            let _closing = conn.closing();
+            let ctx = &ConnCtx { conn: Some(conn.clone()), ..ctx.clone() };
+            let io = Rewind::new(io, first.freeze());
+            return tunnel(io, host, port, "server spoke first", Carried { site: asked, scheme: None }, ctx, Some(site)).await;
         }
     };
-    let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
     let conn = ctx.begin_record(&target, via);
     let _closing = conn.closing();
     let ctx = &ConnCtx { conn: Some(conn.clone()), ..ctx.clone() };
@@ -774,9 +940,9 @@ pub(crate) async fn after_connect<IO: Io>(mut io: IO, host: &str, port: u16, via
     // names the site only in its ClientHello: whether such a tunnel is read is decided by
     // that name as well, unless the address itself is on the passthrough list.
     let named_later = host.parse::<IpAddr>().is_ok() && intercepts(host, &shared.passthrough, &[]);
-    // The name a WireGuard peer asked the proxy's DNS for and was told this address for:
-    // the site, when nothing on the connection itself names one.
-    let asked = ctx.asked.as_deref().filter(|_| host.parse::<IpAddr>().is_ok());
+    // A site that was dialled early and is not passed through is let go of before the
+    // connection is served otherwise: closed without a byte having been sent on it.
+    let mut unneeded = || drop(dialed.take());
     match (kind, hello) {
         (_, Some(HelloRead::Whole(hello))) => {
             conn.client_hello(&hello);
@@ -786,33 +952,44 @@ pub(crate) async fn after_connect<IO: Io>(mut io: IO, host: &str, port: u16, via
             // TLS library would refuse (an app with a TLS stack of its own) is still
             // passed through when its site is on the list.
             if intercepts_any(&[host, site], &shared.passthrough, &shared.focus) {
+                unneeded();
                 terminate(io, host, port, ctx).await
             } else {
-                tunnel(io, host, port, "passthrough", Carried { site: Some(site), ..TLS }, ctx).await
+                tunnel(io, host, port, "passthrough", Carried { site: Some(site), ..TLS }, ctx, dialed.take()).await
             }
         }
         // A hello that never became whole. Nothing was written to the client yet: a tunnel
         // that would not be read by its address is passed on with what the client did say.
-        (_, Some(HelloRead::Stalled | HelloRead::TooLong)) if !read => tunnel(io, host, port, "passthrough", Carried { site: asked, ..TLS }, ctx).await,
-        (_, Some(HelloRead::Stalled)) => handshake_failed(ctx, host, port, "the client did not finish its ClientHello"),
-        (_, Some(HelloRead::TooLong)) => handshake_failed(
-            ctx,
-            host,
-            port,
-            &format!("the ClientHello was not whole after {} KiB, or came in more than {MAX_HELLO_TRIES} records", MAX_HELLO / 1024),
-        ),
+        (_, Some(HelloRead::Stalled | HelloRead::TooLong)) if !read => tunnel(io, host, port, "passthrough", Carried { site: asked, ..TLS }, ctx, dialed.take()).await,
+        (_, Some(HelloRead::Stalled)) => {
+            unneeded();
+            handshake_failed(ctx, host, port, "the client did not finish its ClientHello")
+        }
+        (_, Some(HelloRead::TooLong)) => {
+            unneeded();
+            handshake_failed(
+                ctx,
+                host,
+                port,
+                &format!("the ClientHello was not whole after {} KiB, or came in more than {MAX_HELLO_TRIES} records", MAX_HELLO / 1024),
+            )
+        }
         // Something this proxy cannot take apart, or cut off: the TLS library says what is
         // wrong with it, when the tunnel is one to read.
-        (_, Some(HelloRead::Invalid | HelloRead::Closed)) if read || named_later => terminate(io, host, port, ctx).await,
+        (_, Some(HelloRead::Invalid | HelloRead::Closed)) if read || named_later => {
+            unneeded();
+            terminate(io, host, port, ctx).await
+        }
         _ if !read => {
             let scheme = match kind {
                 First::Tls => Some("https"),
                 First::Http => Some("http"),
                 First::Other => None,
             };
-            tunnel(io, host, port, "passthrough", Carried { site: asked, scheme }, ctx).await
+            tunnel(io, host, port, "passthrough", Carried { site: asked, scheme }, ctx, dialed.take()).await
         }
         (First::Http, _) => {
+            unneeded();
             conn.intercepted(true);
             // Requests are for the name the device asked for, at the address it chose.
             let site = asked.unwrap_or(host);
@@ -820,7 +997,7 @@ pub(crate) async fn after_connect<IO: Io>(mut io: IO, host: &str, port: u16, via
             let ctx = &ConnCtx { chosen: chosen_address(host, site, port), ..ctx.clone() };
             serve_http1(io, "http", Some(&authority), ctx).await;
         }
-        _ => tunnel(io, host, port, "not tls", Carried { site: asked, scheme: None }, ctx).await,
+        _ => tunnel(io, host, port, "not tls", Carried { site: asked, scheme: None }, ctx, dialed.take()).await,
     }
 }
 
@@ -883,7 +1060,7 @@ async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
             // address is still passed on, with what the client did say.
             return match acceptor.take_io() {
                 Some(Recording { io, seen, .. }) if !host_is_read => {
-                    tunnel(Rewind::new(io, seen.unwrap_or_default().freeze()), host, port, "passthrough", TLS, ctx).await
+                    tunnel(Rewind::new(io, seen.unwrap_or_default().freeze()), host, port, "passthrough", TLS, ctx, None).await
                 }
                 _ => failed(None, "the client did not finish its ClientHello".to_string()),
             };
@@ -905,7 +1082,7 @@ async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
     // goes to the site with the ClientHello exactly as the client sent it.
     let hello_bytes = start.io.seen.take().unwrap_or_default().freeze();
     if !intercepts_any(&[host, site], &shared.passthrough, &shared.focus) {
-        return tunnel(Rewind::new(start.io.io, hello_bytes), host, port, "passthrough", Carried { site: Some(site), ..TLS }, ctx).await;
+        return tunnel(Rewind::new(start.io.io, hello_bytes), host, port, "passthrough", Carried { site: Some(site), ..TLS }, ctx, None).await;
     }
 
     let mut probe_failed = None;
@@ -1312,14 +1489,40 @@ mod tests {
         assert_eq!(cache.chosen(&site, "h2,http/1.1"), Some(HttpVersion::H2));
     }
 
+    /// Every address of this machine is one of its own services' addresses: a device
+    /// that reaches the LAN address of this Mac through the proxy reaches what listens on
+    /// all interfaces here (ssh, screen sharing, a dev server).
+    #[test]
+    fn this_machines_own_addresses_are_local_targets() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let own = [ip("192.0.2.44"), ip("2001:db8::44")];
+        for mine in ["192.0.2.44", "2001:db8::44", "::ffff:192.0.2.44"] {
+            assert!(is_local_target_among(ip(mine), &own), "{mine}");
+        }
+        for other in ["192.0.2.45", "2001:db8::45", "8.8.8.8"] {
+            assert!(!is_local_target_among(ip(other), &own), "{other}");
+        }
+        // The real list: loopback is among them, and so is the address this Mac would send
+        // from to the internet, when it has one.
+        let real = interface_addresses();
+        assert!(real.contains(&ip("127.0.0.1")), "{real:?}");
+        match crate::wg::default_host() {
+            Some(lan) => {
+                assert!(real.contains(&lan), "{lan} is not among {real:?}");
+                assert!(is_local_target(lan), "{lan}");
+            }
+            None => eprintln!("this machine has no address with a default route: only the injected list was tested"),
+        }
+    }
+
     #[test]
     fn local_targets_are_told_from_the_network() {
         let ip = |text: &str| text.parse::<IpAddr>().unwrap();
         for local in ["127.0.0.1", "127.8.9.1", "::1", "169.254.169.254", "fe80::1", "febf::1", "0.0.0.0", "::", "::ffff:127.0.0.1", "::ffff:169.254.1.1"] {
-            assert!(is_local_target(ip(local)), "{local}");
+            assert!(is_local_target_among(ip(local), &[]), "{local}");
         }
         for other in ["10.0.0.5", "192.168.1.1", "172.16.0.1", "8.8.8.8", "2001:db8::1", "fec0::1", "::ffff:10.0.0.5", "128.0.0.1"] {
-            assert!(!is_local_target(ip(other)), "{other}");
+            assert!(!is_local_target_among(ip(other), &[]), "{other}");
         }
         assert!(is_localhost_name("localhost") && is_localhost_name("LocalHost.") && is_localhost_name("a.localhost"));
         assert!(!is_localhost_name("localhost.example.com") && !is_localhost_name("notlocalhost"));

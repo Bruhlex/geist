@@ -245,7 +245,11 @@ async fn the_blocking_client_speaks_the_same_protocol() {
 
 #[test]
 fn default_socket_path_is_short_and_per_port() {
-    assert_eq!(geist_core::control::default_control_path(9999), PathBuf::from("/tmp/geist-9999.sock"));
+    let path = geist_core::control::default_control_path(9999);
+    assert!(path.ends_with("geist-9999.sock"), "{}", path.display());
+    assert!(path.as_os_str().len() <= 103, "{}", path.display());
+    assert!(!path.starts_with("/tmp/") && !path.starts_with("/private/tmp/"), "not in a directory every user can write to: {}", path.display());
+    assert_ne!(path, geist_core::control::default_control_path(9998));
 }
 
 #[tokio::test(flavor = "multi_thread")]

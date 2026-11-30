@@ -307,7 +307,8 @@ fn read(control: &Path) -> Result<Value, String> {
 /// the window keeps one copy, the page's.
 fn fetch_profile(control: &Path, name: &str) -> Result<String, String> {
     let fail = |e: std::io::Error| e.to_string();
-    let mut stream = std::os::unix::net::UnixStream::connect(control).map_err(|e| format!("no proxy answers on the control socket {}: {e}", control.display()))?;
+    // Through the core's client: the socket and the process on it must be this user's.
+    let mut stream = control::connect(control).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(control::REQUEST_TIMEOUT)).map_err(fail)?;
     stream.set_read_timeout(Some(control::REQUEST_TIMEOUT)).map_err(fail)?;
     stream.write_all(format!("{}\n", json!({"cmd": "wireguard", "op": "profile", "name": name})).as_bytes()).map_err(fail)?;

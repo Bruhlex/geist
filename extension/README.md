@@ -36,9 +36,12 @@ real browser: see "Not verified" below.
   host access as an *optional* permission you grant from the popup or the options. No
   content scripts, no remote code, no `eval`, nothing injected into any page, no analytics.
 - It talks to one place: `ws://127.0.0.1:<port>/bridge`. The token never travels. The
-  extension sends a nonce and an HMAC-SHA256 of it keyed with the token; the proxy must
-  answer with its own HMAC of the same nonce before the extension obeys anything. A program
-  that merely listens on the port learns nothing and can command nothing.
+  proxy speaks first with a fresh random challenge; the extension answers with a nonce of
+  its own and an HMAC-SHA256, keyed with the token, of the challenge, the nonce and its
+  profile id; the proxy must answer with its own HMAC of the challenge and that nonce
+  before the extension obeys anything. A program that merely listens on the port learns
+  nothing it can use and can command nothing: a hello it captured is good for no other
+  connection.
 - It obeys three commands (`cookies`, `fetch`, `proxy`), each checked field by field; an
   unknown or malformed one is refused. Only `http://` and `https://` URLs are fetched, only
   for sites you granted. Nothing it receives is ever run as code. (A host list becomes a PAC

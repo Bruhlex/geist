@@ -69,7 +69,7 @@ geist 0.1.0
 http proxy   127.0.0.1:9999
 socks5       127.0.0.1:8889
 session      /Users/you/Library/Caches/geist/sessions/2026-11-29T15-04-05-4211
-control      /tmp/geist-9999.sock
+control      /var/folders/xy/…/T/geist-9999.sock
 upstream     mirror (nearest profile when a client cannot be mirrored)
 ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your-mac))
      1  200  GET  https://example.com/  182 ms
@@ -80,8 +80,8 @@ ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your
 | `--listen ADDR` | HTTP proxy port. Default `127.0.0.1:9999`. |
 | `--socks ADDR`, `--no-socks` | SOCKS5 port. Default `127.0.0.1:8889`. |
 | `--lan` | Open the proxy to the network, for a phone on the same Wi-Fi. A port whose address was **not** given listens on `0.0.0.0`; an address that **was** given is bound exactly as given (`--lan --listen 192.168.1.5:9999` opens that one interface, not all). Without `--lan` an address that is not this machine's own is refused. See "Opening it to the network". |
-| `--allow-local-targets` | Also take clients that come over the network to services on this machine itself (`127.0.0.1`, `::1`, link-local addresses). Without it only clients on this machine are. |
-| `--max-connections N` | Client connections served at once, both ports together. Default 512; further clients wait in the listen queue. |
+| `--allow-local-targets` | Also take clients that come over the network (`--lan`, WireGuard devices) to services on this machine itself (`127.0.0.1`, `::1`, link-local addresses, and every address of this machine's own interfaces, its LAN address included). Without it only clients on this machine are. |
+| `--max-connections N` | Client connections served at once, both ports together. Default 512; further clients wait in the listen queue. At start the proxy raises its soft limit on open files to `min(hard limit, 10240)` (macOS starts processes at 256); when it cannot raise it that far, it serves fewer at once — four descriptors a connection, a quarter of what is left for WireGuard UDP flows — and says so on stderr (`warning: this process may have N open files: …`), rather than run out and fail to record. |
 | `--identity mirror\|profile\|plain` | How the proxy looks to sites; see "Which client the site sees". Default `mirror`: each client's own ClientHello and HTTP/2 opening. `profile`: one built-in browser profile for every client. `plain`: no emulation. The banner's `upstream` line says which: `mirror (nearest profile when a client cannot be mirrored)`, `profile:NAME` or `plain`. |
 | `--profile NAME` | The profile for `--identity profile`, which it implies when given alone. Default `chrome_149`. A wrong name lists valid ones. Beside `--identity mirror` or `plain` it names nothing. |
 | `--upstream-proxy URL` | Send everything to sites through this proxy: `http://[user:pass@]host:port` or `socks5://[user:pass@]host:port`. Anything else (`https://`, `socks4://`, no scheme) is refused at start. Environment and system proxy settings are always ignored. Records name it as `… via http://host:port`, never with its user name or password. |
@@ -96,7 +96,7 @@ ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your
 | `--breakpoint-timeout SECONDS` | How long a breakpoint holds an exchange nobody answers before it goes on as it is. Default: 300. See "Breakpoints". |
 | `--bridge [PORT]` | Listen for the Chrome extension on `127.0.0.1`, port 7778 unless one is given. Off unless asked for (the window's own proxy has it on). See "The Chrome extension". |
 | `--session DIR` | Where to record. Default: a new directory under the cache directory (`GEIST_SESSIONS` changes where). A directory that exists must be empty (it is used as it is; its permissions are not changed); one that holds anything is refused. |
-| `--ca-dir DIR`, `--control PATH` | The CA directory; the control socket. At the control path only a stale socket is ever replaced: any other file there is an error and is left alone. |
+| `--ca-dir DIR`, `--control PATH` | The CA directory; the control socket. Default socket: `geist-<port>.sock` in `$TMPDIR` (on macOS the user's own temporary directory, mode 0700) when it is a directory only this user can enter and the path fits a Unix socket's 103 bytes, else in the default configuration directory; never in `/tmp`. At the control path only a stale socket of this user's is ever replaced: any other file there, or a socket of another user, is an error and is left alone. |
 
 Stop it with Ctrl-C, or from another terminal:
 
@@ -111,8 +111,10 @@ geist rules block add '*.ads.example'   # answer 403 to everything for those hos
 geist stop            # returns when the proxy has stopped: ports closed, exchanges in flight written
 ```
 
-These find the proxy by `--port N` (default 9999) or `--control PATH`. The control socket
-speaks one JSON object per line: `{"cmd":"status"}`, `{"cmd":"stop"}`, `{"cmd":"attach"}`,
+These find the proxy by `--port N` (default 9999) or `--control PATH`. They, and the window,
+talk only to a control socket of this user's: a socket file another user owns, or one on
+which a process of another user answers (`getpeereid`), is refused before anything is sent
+to it. The control socket speaks one JSON object per line: `{"cmd":"status"}`, `{"cmd":"stop"}`, `{"cmd":"attach"}`,
 `{"cmd":"record","on":false}` (answered `{"ok":true,"recording":false}`), `repeat` and
 `compose` (see "Repeat and compose"), `rules` (see "Changing traffic: the rules"), and
 `wireguard` (see "Capturing a phone").
@@ -471,8 +473,10 @@ before left; every rule that matches is applied, in the order of the list.
 - **A step that makes no sense is refused when the rules are set**, by its rule's id and
   its number (`rewrite#0: step 1: a response has no URL: …`): a `url` or `query` step for
   a response, a `status` step for a request, `add` or `remove` of a URL or a status, a
-  `set` without a `value`, a header step without the `name` it needs, a status that is
-  not 200 to 599, an empty `find`. What only shows with the traffic — a `replace` that
+  `set` without a `value`, a header step without the `name` it needs, a header step on
+  `content-length` or `transfer-encoding` (they frame the message, and the proxy writes
+  them for the body it has: change the body instead; a `replace` that names no header
+  leaves those two lines alone), a status that is not 200 to 599, an empty `find`. What only shows with the traffic — a `replace` that
   would leave no URL, or a status of four digits — is not applied to that exchange, and
   a note on it says so.
 - **The query** is taken as the URL carries it: pairs joined by `&`, names compared after
@@ -535,7 +539,11 @@ or at both — until somebody says what becomes of it.
   what it is (the answer to a `HEAD`, a 204, a 304).
 - **The message stays well-formed**, by the rules of Rewrite: after an edit of the lines
   or the body, `content-length` says the body's length and `transfer-encoding` is gone
-  (over HTTP/2 a `content-length` is corrected where there is one). A URL that is edited
+  (over HTTP/2 a `content-length` is corrected where there is one). A message whose body
+  is not there to frame anew (a `GET` without one, the answer to a `HEAD`, a body too large
+  to hold) keeps the framing lines it had, whatever the edit says of them, and a note says
+  so. And the HTTP/1 side never writes more of a body than its head declared: a body that
+  runs past it is cut there, the connection is closed, and the exchange says why. A URL that is edited
   without the lines being given takes the `Host` line with it when it names another host;
   an HTTP/2 request's pseudo-headers always say what method and URL say. Trailers stay.
 - **A compressed body is shown decoded** (`gzip`, `deflate`, `br`, `zstd`;
@@ -651,14 +659,16 @@ the file cannot be written) it changes nothing. In the proxy's own process the s
 
 The proxy has no authentication. With `--lan` (or an address on a network interface)
 anyone who can reach the port can send traffic through it: they reach every host this
-machine can reach, on the internet and on its networks (other machines on the LAN, and
-this machine by its LAN address), as if they were this machine, and what they send is
+machine can reach, on the internet and on its networks (other machines on the LAN), as
+if they were this machine, and what they send is
 recorded here in clear text. `run` says so on stderr when a port is open that way. Use it
 on networks you trust, for as long as you need it.
 
 One thing is refused for clients that come over the network: targets on loopback
 (`127.0.0.1`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`) and unspecified
-addresses, judged after name resolution (a name with a public and a local address is
+addresses, and every address of this machine's own interfaces (its LAN address: what
+listens on all interfaces here, ssh or a dev server, is this machine's own service; the
+list is read from the system at most every two seconds), judged after name resolution (a name with a public and a local address is
 refused, not tried). They get a `403`, recorded as a failed exchange (`local target
 refused: …`), or for a tunnel a `tunnel` line saying the same. Clients on this machine are
 not restricted. `--allow-local-targets` lifts it for everyone. With `--upstream-proxy`
@@ -674,7 +684,7 @@ refused.
 | A request head that was begun and not finished | 30 s, then `408`, recorded as a failed exchange with the bytes that came |
 | An HTTP/2 header block that was begun and not finished (`HEADERS` without `END_HEADERS` and no `CONTINUATION`, or a `HEADERS` frame that stops part-way) | 30 s, then `GOAWAY` with `PROTOCOL_ERROR` and closed. No exchange is recorded (there was no request yet); the frames are in the connection's event log |
 | SOCKS5 handshake; HTTP/2 preface after TLS | 30 s, then closed |
-| First bytes after `CONNECT`/SOCKS5, the client's ClientHello, and the rest of its TLS handshake | 30 s each (silent: tunnelled as `not tls`; a handshake cut short is a `tunnel` line `tls handshake failed`) |
+| First bytes after `CONNECT`/SOCKS5, the client's ClientHello, and the rest of its TLS handshake | 30 s each (silent: tunnelled as `not tls`; a handshake cut short is a `tunnel` line `tls handshake failed`). A redirected connection (a WireGuard device's, or SOCKS5 by address) whose client is silent for 1 s has its site dialled; when the site speaks first (SMTP, IMAP, POP3, FTP, VNC, MySQL greet the client), the connection is passed through unread at once, a `tunnel` line `server spoke first`. When the client speaks after all, that early connection is the tunnel if the connection is not read, and is closed without a byte if it is (the proxy's own connection serves it). Not at once: a dial for every connection would be a second TCP connection to nearly every site |
 | A ClientHello | read to its end before anything is decided, up to 64 KiB (real ones are 0.5 to 20 KB). One that is not whole by then, comes in more than 64 records, or is not whole after the 30 s, fails the handshake on a host that is read: a `tunnel` line `tls handshake failed: …`, and the same reason in the connection's record (`handshake_failed`) and its text. For a host that is not read anyway it is passed through with what came. Bytes that begin like a TLS record and are no ClientHello are not waited on: they are known as that from their first bytes |
 | Connecting to a site | 30 s |
 | WebSocket upgrade: the site's TLS handshake and response head | 30 s together, then `502` |
@@ -1063,10 +1073,16 @@ session, so it is guarded like the Data API and then some:
   `403`.
 - The first message, within 5 s, must prove the pairing token: `<config dir>/bridge-token`,
   32 random bytes as hex, mode 0600, never logged, never in `status`, never in a session.
-  The token itself does not travel: the extension sends a nonce and an HMAC-SHA256 of it,
-  the proxy compares in constant time and answers with its own HMAC, so neither side
-  learns the token from a stranger on the port. A wrong proof, anything else, or silence
-  ends the connection without a word.
+  The token itself does not travel, and a proof is good for one connection: right after
+  the upgrade the bridge sends `{"challenge":"<64 hex>"}` (32 fresh random bytes); the
+  extension's hello is `{"hello":2,"nonce":"<32 hex>","mac","profile","browser"}` with
+  `mac` = HMAC-SHA256(token, `geist-bridge-v2|client|<challenge>|<nonce>|<profile>`);
+  the proxy compares in constant time and answers `{"ok":true,"mac",…}` with
+  HMAC-SHA256(token, `geist-bridge-v2|server|<challenge>|<nonce>`). Neither side learns
+  the token from a stranger on the port, and a hello captured by a program that held the
+  port while the proxy was down is refused by every later connection: it covers a
+  challenge no other connection is sent, and the profile it names. A wrong proof,
+  anything else, or silence ends the connection without a word.
 - Commands go one way: from the control socket (mode 0600) to the extension. Nothing that
   arrives on the WebSocket is a command, so there is no way to make Chrome fetch from the
   network side. `bridge fetch` exists on the control socket only (the window uses it).
@@ -1077,7 +1093,13 @@ session, so it is guarded like the Data API and then some:
 extension marks it with a one-time header (`x-geist-bridge-fetch`), which the proxy takes
 off before the request is recorded or forwarded and mentions in a note; the answer pane
 then follows that exchange. No marker is handed out for a passthrough host, and the
-extension sends none when its switch does not cover the host: a site never sees it. When
+extension sends none when its switch does not cover the host (nor for a host Chrome never
+sends through a proxy: `localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`, link-local and
+unspecified addresses): a site never sees it. A request that carries the marker does not
+follow redirects (`redirect: 'manual'`): the next hop may be a host Chrome reaches directly
+or one passed through unread, and `fetch` does not say where an unfollowed redirect
+points, so the extension cannot follow it hop by hop either. The answer is then the
+redirect itself, and its recorded exchange has the `Location`. When
 Chrome is not going through the proxy, the answer pane shows what the extension saw of the
 answer (status, headers without `Set-Cookie`, at most 4 MiB of body), marked "not recorded:
 Chrome is not going through the proxy".
@@ -1248,9 +1270,15 @@ accept incoming connections; it must.)
 and `run` says so on stderr. What that means here: only devices whose keys this proxy
 made are answered; a packet from anybody else is dropped without a reply, and under a
 flood of handshakes the only thing a stranger can get is WireGuard's cookie. A device
-that has joined is a client from the network: it reaches every host this machine can
-reach, but not this machine's own services on loopback and link-local addresses, unless
-`--allow-local-targets` is given. `--wireguard ADDR:PORT` listens elsewhere.
+that has joined is a client from the network. It reaches every host this machine can
+reach, as if it were this machine: the internet, the other machines on this machine's
+networks (the LAN — also when the phone itself is on mobile data) and whatever is routed
+beyond this machine (a VPN this machine is connected to). That is what a VPN to this
+machine gives; keep it in mind before handing a profile out. It does not reach this
+machine's own services: loopback, link-local addresses and every address of this
+machine's own interfaces (its LAN address included, read from the system and looked at
+again every two seconds at most) are refused, unless `--allow-local-targets` is given.
+`--wireguard ADDR:PORT` listens elsewhere.
 
 The profile names where the device reaches the proxy (`Endpoint = HOST:51820`). `HOST` is
 `--wireguard-host HOST` when given, else the address `--wireguard` was given, else this
@@ -1312,8 +1340,10 @@ address is called by case 2 or 3; its `Host` header is in the recorded request a
 
 UDP other than DNS is **forwarded untouched and counted**: one `{"kind":"udp","peer":…,
 "dst":…,"packets_out":…,"packets_in":…,"bytes_out":…,"bytes_in":…}` line when a flow has
-been silent for 30 seconds. With `--upstream-proxy`, UDP is dropped instead (it would
-leave from this machine's own address, around that proxy); DNS still works.
+been silent for 30 seconds. A flow is one UDP socket of this machine; there are at most
+256 of them, 128 for one device (fewer under a low limit on open files), and a datagram
+that would open one more is dropped and counted. With `--upstream-proxy`, UDP is dropped
+instead (it would leave from this machine's own address, around that proxy); DNS still works.
 
 ### What will not work
 
@@ -1380,7 +1410,8 @@ own answer (a block's 403) is the exchange's status. A tunnel is
 `{"seq":…,"kind":"tunnel","host":"host:port","reason":"passthrough","up_bytes":…,"down_bytes":…,"ms":…}`
 (plus `"conn":N`, its connection's record, and `"via":"http://host:port"` through an
 upstream proxy); its reason is `passthrough`,
-`not tls`, or `tls handshake failed: …` (for example a client that does not trust the CA),
+`not tls`, `server spoke first` (a redirected connection whose site greeted first), or
+`tls handshake failed: …` (for example a client that does not trust the CA),
 followed by `; connect failed: …` when the site could not be reached or was refused.
 
 **An exchange is on disk from the moment it begins.** The line above is written when it

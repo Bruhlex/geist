@@ -49,6 +49,8 @@ async fn ask(path: &Path, command: Value) -> Value {
 struct Ext {
     r: BufReader<OwnedReadHalf>,
     w: OwnedWriteHalf,
+    /// The challenge the bridge sent this connection first.
+    challenge: String,
 }
 
 /// What came of asking for the upgrade: the connection, or every byte the bridge answered.
@@ -71,7 +73,7 @@ async fn upgrade(addr: SocketAddr, host: &str, origin: Option<&str>) -> Result<E
     }
     if answer.starts_with("HTTP/1.1 101 ") {
         assert!(answer.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"), "{answer}");
-        return Ok(Ext { r, w });
+        return Ok(Ext { r, w, challenge: String::new() });
     }
     let mut rest = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), r.read_to_end(&mut rest)).await;
@@ -103,8 +105,15 @@ fn frame(opcode: u8, payload: &[u8], masked: bool) -> Vec<u8> {
 }
 
 impl Ext {
+    /// Upgraded, and the bridge's challenge read: the first thing it says.
     async fn connect(addr: SocketAddr) -> Ext {
-        upgrade(addr, &addr.to_string(), Some(ORIGIN)).await.expect("the upgrade was refused")
+        let mut ext = upgrade(addr, &addr.to_string(), Some(ORIGIN)).await.expect("the upgrade was refused");
+        let first = ext.recv().await.expect("the bridge sent no challenge");
+        let challenge = first["challenge"].as_str().unwrap_or_else(|| panic!("the first message is no challenge: {first}"));
+        assert!(challenge.len() == 64 && challenge.bytes().all(|b| b.is_ascii_hexdigit()), "{first}");
+        assert_eq!(first.as_object().unwrap().len(), 1, "the challenge and nothing else: {first}");
+        ext.challenge = challenge.to_string();
+        ext
     }
 
     /// Connected and paired, as the profile `profile`.
@@ -121,14 +130,23 @@ impl Ext {
 
     /// The hello, proving `token`, and what the bridge said to it (`None`: it hung up).
     async fn hello(&mut self, token: &str, profile: &str) -> Option<Value> {
+        self.hello_kept(token, profile).await.1
+    }
+
+    /// The hello as [`Ext::hello`], and the hello itself: what a program listening on the
+    /// way would have captured.
+    async fn hello_kept(&mut self, token: &str, profile: &str) -> (Value, Option<Value>) {
         // A nonce is good once.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let nonce = &format!("{:032x}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        self.send(&json!({"hello": 1, "nonce": nonce, "mac": bridge::proof(token, "client", nonce), "profile": profile, "browser": "Chrome 149"})).await;
-        let welcome = self.recv().await?;
-        // The bridge proves in turn that it has the token: the extension obeys nobody else.
-        assert_eq!(welcome["mac"], bridge::proof(token, "server", nonce).as_str(), "{welcome}");
-        Some(welcome)
+        let mac = bridge::proof(token, "client", &[&self.challenge, nonce, profile]);
+        let hello = json!({"hello": 2, "nonce": nonce, "mac": mac, "profile": profile, "browser": "Chrome 149"});
+        self.send(&hello).await;
+        let Some(welcome) = self.recv().await else { return (hello, None) };
+        // The bridge proves in turn that it has the token, for this challenge and this nonce:
+        // the extension obeys nobody else.
+        assert_eq!(welcome["mac"], bridge::proof(token, "server", &[&self.challenge, nonce]).as_str(), "{welcome}");
+        (hello, Some(welcome))
     }
 
     /// The next frame: its opcode and payload. `None` when the connection ended.
@@ -186,7 +204,7 @@ async fn a_connection_without_the_token_is_refused() {
 
     // The token itself, sent in place of a proof of it.
     let mut plain = Ext::connect(addr).await;
-    plain.send(&json!({"hello": 1, "nonce": "00", "mac": token, "token": token, "profile": "p1", "browser": "Chrome 149"})).await;
+    plain.send(&json!({"hello": 2, "nonce": "00", "mac": token, "token": token, "profile": "p1", "browser": "Chrome 149"})).await;
     assert_eq!(plain.rest().await, b"");
 
     // Anything else before the hello.
@@ -205,6 +223,52 @@ async fn a_connection_without_the_token_is_refused() {
     assert_eq!(status["bridge"]["connected"], false, "{status}");
     let reply = ask(&control, json!({"cmd": "bridge", "op": "cookies", "url": "https://shop.test/"})).await;
     assert_eq!(reply, json!({"ok": false, "error": "no Chrome extension is connected"}));
+}
+
+/// A hello captured on its way (by a program that held the port while the proxy was down,
+/// say) proves nothing to a later connection: not in the same run, not in the next run of
+/// the proxy with the same token, not under another profile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_captured_hello_is_refused_when_replayed_into_the_next_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let start = async |run: usize| {
+        let mut cfg = test_config(tmp.path());
+        cfg.session_dir = tmp.path().join(format!("session-{run}"));
+        cfg.control = Control::At(tmp.path().join(format!("c{run}.sock")));
+        cfg.bridge = Some(bridge::Options::at("127.0.0.1:0".parse().unwrap()));
+        Proxy::start(cfg).await.unwrap()
+    };
+    let token = |dir: &Path| std::fs::read_to_string(bridge::token_path(&dir.join("ca"))).unwrap().trim().to_string();
+
+    // Run 1: the extension pairs, and its hello is captured.
+    let first = start(1).await;
+    let addr = first.bridge_addr().unwrap();
+    let mut ext = Ext::connect(addr).await;
+    let (captured, welcome) = ext.hello_kept(&token(tmp.path()), "realprofile1").await;
+    assert_eq!(welcome.expect("the extension itself pairs")["ok"], true);
+    let mut again = Ext::connect(addr).await;
+    again.send(&captured).await;
+    assert!(again.recv().await.is_none(), "the same hello again in the same run was admitted");
+    drop((ext, again));
+    first.stop().await;
+
+    // Run 2, the same configuration directory and so the same token.
+    let second = start(2).await;
+    let addr = second.bridge_addr().unwrap();
+    let control = tmp.path().join("c2.sock");
+    for replayed in [captured.clone(), {
+        let mut other = captured.clone();
+        other["profile"] = json!("attacker01");
+        other
+    }] {
+        let mut replay = Ext::connect(addr).await;
+        replay.send(&replayed).await;
+        assert!(replay.recv().await.is_none(), "a hello captured in run 1 was admitted in run 2: {replayed}");
+        assert_eq!(replay.rest().await, b"", "a refusal says nothing");
+    }
+    let status = tokio::task::spawn_blocking(move || control::request_json(&control, &json!({"cmd": "status"})).unwrap()).await.unwrap();
+    assert_eq!(status["bridge"]["connected"], false, "{status}");
+    second.stop().await;
 }
 
 /// The hello's time is five seconds unless a test says otherwise.

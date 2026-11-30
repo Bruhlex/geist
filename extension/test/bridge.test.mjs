@@ -5,7 +5,9 @@ import { fakeChrome, fakeSockets, fakeTimers, settle } from '../testing/fake-chr
 import { createBridge, proof, KEEPALIVE_MS, BACKOFF_MS } from '../lib/bridge.js';
 
 const TOKEN = 'ab'.repeat(32);
-const mac = (role, nonce, token = TOKEN) => createHmac('sha256', token).update(`geist-bridge-v1|${role}|${nonce}`).digest('hex');
+const CHALLENGE = 'c0'.repeat(32);
+/** The proxy's side of a proof: HMAC-SHA256 over the role and the fields, keyed with the token. */
+const mac = (role, fields, token = TOKEN) => createHmac('sha256', token).update(['geist-bridge-v2', role, ...fields].join('|')).digest('hex');
 
 function setup({ storage = { bridge_token: TOKEN }, handlers = {} } = {}) {
   const chrome = fakeChrome({ storage });
@@ -27,20 +29,78 @@ function setup({ storage = { bridge_token: TOKEN }, handlers = {} } = {}) {
   return { chrome, sockets, timers, bridge, done };
 }
 
-/** Connects and has the fake bridge prove the token. */
-async function paired(s) {
+/** Opens the connection and has the fake bridge send its challenge; returns the socket. */
+async function challenged(s, challenge = CHALLENGE) {
   await s.bridge.connect();
   const ws = s.sockets.made.at(-1);
   ws.open();
   await settle();
+  await ws.say({ challenge });
+  await settle();
+  return ws;
+}
+
+/** Connects and has the fake bridge prove the token. */
+async function paired(s) {
+  const ws = await challenged(s);
   const hello = ws.sent[0];
-  await ws.say({ ok: true, mac: mac('server', hello.nonce), proxy: '127.0.0.1:9999', version: '0.1.0' });
+  await ws.say({ ok: true, mac: mac('server', [CHALLENGE, hello.nonce]), proxy: '127.0.0.1:9999', version: '0.1.0' });
   await settle();
   return ws;
 }
 
 test('the proof is the one the proxy checks', async () => {
-  assert.equal(await proof(TOKEN, 'client', '00112233445566778899aabbccddeeff'), mac('client', '00112233445566778899aabbccddeeff'));
+  const fields = [CHALLENGE, '00112233445566778899aabbccddeeff', 'profile-1'];
+  assert.equal(await proof(TOKEN, 'client', fields), mac('client', fields));
+});
+
+test('the hello answers this connection\'s challenge, and only a proof of both nonces is believed', async () => {
+  const s = setup();
+  await s.bridge.connect();
+  const ws = s.sockets.made[0];
+  ws.open();
+  await settle();
+  assert.equal(ws.sent.length, 0, 'nothing is said before the bridge has sent its challenge');
+  await ws.say({ challenge: CHALLENGE });
+  await settle();
+  const hello = ws.sent[0];
+  assert.equal(hello.hello, 2);
+  assert.equal(hello.mac, mac('client', [CHALLENGE, hello.nonce, hello.profile]), 'the MAC covers the challenge, the nonce and the profile');
+  assert.notEqual(hello.mac, mac('client', ['d0'.repeat(32), hello.nonce, hello.profile]));
+  assert.notEqual(hello.mac, mac('client', [CHALLENGE, hello.nonce, 'attacker01']));
+
+  // A proof of this connection's challenge but of another nonce (one an earlier hello
+  // carried, say), or of the nonce alone as before, or of the challenge alone: refused.
+  for (const wrong of [
+    (nonce) => mac('server', [CHALLENGE, 'ff'.repeat(16)]),
+    (nonce) => createHmac('sha256', TOKEN).update(`geist-bridge-v1|server|${nonce}`).digest('hex'),
+    () => mac('server', [CHALLENGE]),
+    (nonce) => mac('server', ['d0'.repeat(32), nonce]),
+    (nonce) => mac('client', [CHALLENGE, nonce]),
+  ]) {
+    const t = setup();
+    const sock = await challenged(t);
+    await sock.say({ ok: true, mac: wrong(sock.sent[0].nonce), proxy: '127.0.0.1:9999' });
+    await settle();
+    assert.equal(sock.closedByUs, true);
+    assert.equal(t.bridge.status().state, 'refused');
+    await sock.say({ id: 2, cmd: 'cookies', url: 'https://shop.test/' });
+    await settle();
+    assert.equal(t.done.length, 0);
+  }
+
+  // A first message that is no challenge, or a challenge that is none: no hello is sent.
+  for (const first of [{ ok: true, mac: 'x' }, { challenge: 'zz'.repeat(32) }, { challenge: 'c0'.repeat(16) }, 'not json']) {
+    const t = setup();
+    await t.bridge.connect();
+    const sock = t.sockets.made[0];
+    sock.open();
+    await settle();
+    await sock.say(first);
+    await settle();
+    assert.equal(sock.sent.length, 0, JSON.stringify(first));
+    assert.equal(sock.closedByUs, true);
+  }
 });
 
 test('it connects to this machine only, and proves the token without sending it', async () => {
@@ -50,10 +110,12 @@ test('it connects to this machine only, and proves the token without sending it'
   assert.equal(ws.url, 'ws://127.0.0.1:7790/bridge');
   ws.open();
   await settle();
+  await ws.say({ challenge: CHALLENGE });
+  await settle();
   const hello = ws.sent[0];
   assert.match(hello.nonce, /^[0-9a-f]{32}$/);
-  assert.equal(hello.mac, mac('client', hello.nonce));
-  assert.equal(hello.hello, 1);
+  assert.equal(hello.mac, mac('client', [CHALLENGE, hello.nonce, hello.profile]));
+  assert.equal(hello.hello, 2);
   assert.equal(hello.browser, 'Chrome 149');
   assert.match(hello.profile, /^[A-Za-z0-9_-]{8,64}$/);
   assert.ok(!JSON.stringify(ws.sent).includes(TOKEN), 'the token itself never travels');
@@ -72,23 +134,17 @@ test('it connects to this machine only, and proves the token without sending it'
 
 test('nothing is obeyed before the other end has proved the token', async () => {
   const s = setup();
-  await s.bridge.connect();
-  const ws = s.sockets.made[0];
-  ws.open();
-  await settle();
+  const ws = await challenged(s);
   await ws.say({ id: 1, cmd: 'fetch', request: { method: 'GET', url: 'https://shop.test/' }, marker: null });
   await settle();
   assert.equal(s.done.length, 0);
-  assert.equal(ws.closedByUs, true, 'a first message that is no proof ends the connection');
+  assert.equal(ws.closedByUs, true, 'a message after the hello that is no proof ends the connection');
   assert.equal(ws.sent.length, 1, 'and nothing but the hello was ever said');
 
   // A proof made with another token, or of another nonce.
-  for (const wrong of [(nonce) => mac('server', nonce, 'cd'.repeat(32)), (nonce) => mac('client', nonce), () => 'x', () => undefined]) {
+  for (const wrong of [(nonce) => mac('server', [CHALLENGE, nonce], 'cd'.repeat(32)), (nonce) => mac('client', [CHALLENGE, nonce]), () => 'x', () => undefined]) {
     const t = setup();
-    await t.bridge.connect();
-    const sock = t.sockets.made[0];
-    sock.open();
-    await settle();
+    const sock = await challenged(t);
     await sock.say({ ok: true, mac: wrong(sock.sent[0].nonce), proxy: '127.0.0.1:9999' });
     await settle();
     assert.equal(sock.closedByUs, true);

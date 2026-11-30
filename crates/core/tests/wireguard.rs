@@ -555,6 +555,27 @@ async fn a_passthrough_host_is_tunnelled() {
     assert!(line["up_bytes"].as_u64().unwrap() > 0 && line["down_bytes"].as_u64().unwrap() > 0, "{line}");
 }
 
+/// A device's mail app: the server speaks first (SMTP's `220`). The greeting reaches the
+/// phone within two seconds, not after the proxy's patience with a silent client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_speaks_first_is_heard_at_once_through_the_tunnel() {
+    let site = common::speaking_site(b"220 ready ESMTP\r\n").await;
+    let tunnel = Tunnel::start(|_| {}).await;
+    let phone = tunnel.phone().await;
+    let mut stream = phone.connect(site.addr).await;
+    let began = std::time::Instant::now();
+    let mut greeting = [0u8; 17];
+    tokio::time::timeout(LONG * 2, stream.read_exact(&mut greeting)).await.expect("no greeting within 10 s").unwrap();
+    assert!(began.elapsed() < Duration::from_secs(2), "the greeting came after {:?}", began.elapsed());
+    assert_eq!(&greeting, b"220 ready ESMTP\r\n");
+    stream.write_all(b"QUIT\r\n").await.unwrap();
+    site.until(1, |got| got[0] == b"QUIT\r\n").await;
+    drop(stream);
+    let line = &tunnel.proxy.entries(1).await[0].json;
+    assert_eq!(line["kind"], "tunnel", "{line}");
+    assert!(line["reason"].as_str().unwrap().contains("server spoke first"), "{line}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn streams_survive_loss_reordering_and_duplication() {
     const MIB: usize = 1024 * 1024;
@@ -759,6 +780,36 @@ async fn local_targets_are_refused_to_a_peer_by_default() {
     assert!(got.try_recv().is_err(), "the proxy connected to the local service for a peer");
     let mut buf = [0u8; 16];
     assert!(tokio::time::timeout(SHORT, echo.recv_from(&mut buf)).await.is_err(), "a peer's datagram reached a local service");
+}
+
+/// This Mac's own address on the network is a local target for a device like loopback is:
+/// what listens on every interface here is not the device's to reach. Refused before any
+/// connection is made (nothing listens on port 9 of it, and nothing is opened there).
+#[tokio::test(flavor = "multi_thread")]
+async fn this_macs_own_address_is_a_local_target_for_a_peer() {
+    let Some(std::net::IpAddr::V4(own)) = geist_core::wg::default_host() else {
+        eprintln!("skipped: this machine has no IPv4 address with a default route to try");
+        return;
+    };
+    let target = SocketAddrV4::new(own, 9);
+    let tunnel = Tunnel::start(|cfg| cfg.local_targets = LocalTargets::default()).await;
+    let phone = tunnel.phone().await;
+
+    // Not HTTP: the tunnel is not opened.
+    let mut stream = phone.connect(SocketAddr::V4(target)).await;
+    stream.write_all(b"\0hey").await.unwrap();
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(LONG, stream.read_to_end(&mut rest)).await.expect("the refused tunnel stayed open");
+    assert!(rest.is_empty(), "{rest:?}");
+    // HTTP: answered by the proxy.
+    let res = http_get(phone.connect(SocketAddr::V4(target)).await, &own.to_string(), "/").await;
+    assert_eq!(res.status, 403, "{}", res.head);
+    // UDP: dropped.
+    phone.udp_send(4100, target, b"hello");
+    tunnel.stats(|s| s.udp_dropped == 1 && s.udp_flows == 0).await;
+
+    let entries = tunnel.proxy.entries(2).await;
+    assert!(entries.iter().all(|e| e.line.contains("local target refused")), "{entries:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

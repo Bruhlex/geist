@@ -97,11 +97,19 @@ fn replacement(step: &CompiledStep) -> &[u8] {
     }
 }
 
-/// A header step on the lines of a head. Pseudo-headers are not among the lines it sees.
+/// The lines that frame a message: what a header step cannot touch. The proxy writes them
+/// for the body a message has; a step that set them would declare a length the body does
+/// not have (the client then reads the site's bytes past it as its next response).
+pub(crate) fn frames(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("transfer-encoding")
+}
+
+/// A header step on the lines of a head. Pseudo-headers, and the lines that frame the
+/// message ([`frames`]), are not among the lines it sees.
 fn header_step(step: &CompiledStep, headers: &mut Vec<Header>) {
     let name = step.step.name.as_deref();
     let value = step.step.value.as_deref().unwrap_or_default().as_bytes();
-    let named = |h: &Header| !h.name.starts_with(':') && name.is_none_or(|name| h.name.eq_ignore_ascii_case(name));
+    let named = |h: &Header| !h.name.starts_with(':') && !frames(&h.name) && name.is_none_or(|name| h.name.eq_ignore_ascii_case(name));
     match (step.step.op, name) {
         (Op::Set, Some(name)) => set_header(headers, name, value),
         (Op::Add, Some(name)) => headers.push(Header::new(name, value)),
@@ -331,6 +339,15 @@ pub(crate) fn check_step(step: &super::Step) -> Result<(), String> {
         _ => {}
     }
     let need = |field: &str, there: bool, what: &str| if there { Ok(()) } else { Err(format!("{} needs a \"{field}\"", named(what))) };
+    if let (What::Header, Some(name)) = (what, step.name.as_deref())
+        && frames(name)
+    {
+        return Err(format!(
+            "the header {} frames the message, and the proxy sets it for the body the message has: a header step cannot set, add, \
+             remove or change it (a body step changes the body, and the framing follows)",
+            name.to_ascii_lowercase()
+        ));
+    }
     match (what, op) {
         (What::Header, Op::Set | Op::Add) => {
             need("name", step.name.is_some(), "header")?;

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fakeChrome } from '../testing/fake-chrome.mjs';
-import { createProxySwitch, pacFor, isHostPattern, parseServer, CHECKS_BEFORE_OFF } from '../lib/proxy.js';
+import { createProxySwitch, pacFor, isHostPattern, parseServer, CHECKS_BEFORE_OFF, covers } from '../lib/proxy.js';
 
 const SERVER = '127.0.0.1:9999';
 
@@ -149,4 +149,22 @@ test('what a restart finds is put straight', async () => {
   await sw2.sync();
   assert.equal(stale.fake.setting.levelOfControl, 'controllable_by_this_extension');
   assert.deepEqual(stale.fake.setting.value, { mode: 'direct' });
+});
+
+test('covers() leaves out what Chrome never sends through a proxy (its implicit bypass rules)', () => {
+  const every = { on: true, hosts: [] };
+  // net/docs/proxy.md: localhost, *.localhost, [::1], 127.0.0.1/8, 169.254/16, [FE80::]/10,
+  // 0.0.0.0, [::] and [::ffff:0.0.0.0].
+  for (const url of ['http://localhost/', 'http://LocalHost./x', 'http://app.localhost:3000/', 'http://127.0.0.1/', 'http://127.8.9.10/', 'http://[::1]/', 'http://169.254.169.254/', 'http://[fe80::1]/', 'http://[febf::1]/', 'http://0.0.0.0/', 'http://[::]/', 'http://[::ffff:0.0.0.0]/']) {
+    assert.equal(covers(every, url), false, url);
+  }
+  for (const url of ['https://shop.test/', 'http://10.0.0.1/', 'http://128.0.0.1/', 'http://169.255.0.1/', 'http://[2001:db8::1]/', 'http://[fec0::1]/', 'http://localhost.example.com/', 'http://[::ffff:127.0.0.1]/', 'http://geist.proxy/']) {
+    assert.equal(covers(every, url), true, url);
+  }
+  // With a host list: only those, and never a bypassed one.
+  const some = { on: true, hosts: ['*.localhost', 'shop.test'] };
+  assert.equal(covers(some, 'http://app.localhost/'), false);
+  assert.equal(covers(some, 'https://shop.test/'), true);
+  assert.equal(covers(some, 'https://other.test/'), false);
+  assert.equal(covers({ on: false, hosts: [] }, 'https://shop.test/'), false);
 });

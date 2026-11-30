@@ -422,10 +422,20 @@ fn sync_pseudo(out: &mut Outgoing) {
     }
 }
 
+/// What an edit did to a message: whether its lines and its body were changed, and
+/// whether framing lines the edit gave were not used ([`edit_message`]).
+struct Edited {
+    lines: bool,
+    body: bool,
+    framing_kept: bool,
+}
+
 /// Makes an edit's lines and body those of a message, and frames the message for the body
 /// it then has. `whole` is the body when it is all here (`None`: there is none, or it goes
-/// on as it came). Returns whether the lines and the body were changed.
-fn edit_message(headers: &mut Vec<Header>, whole: &mut Option<Vec<u8>>, lines: Option<Vec<Header>>, new_body: Option<Vec<u8>>, decoded: Option<&'static str>, keep_no_length: bool) -> (bool, bool) {
+/// on as it came). A message whose body is not here keeps the lines that frame it
+/// (`Content-Length`, `Transfer-Encoding`) as they were, whatever the edit's lines say of
+/// them: there is no body to frame anew, and a length the body does not have would go out.
+fn edit_message(headers: &mut Vec<Header>, whole: &mut Option<Vec<u8>>, lines: Option<Vec<Header>>, new_body: Option<Vec<u8>>, decoded: Option<&'static str>, keep_no_length: bool) -> Edited {
     // What was shown of the body: what the edit's is compared with.
     let was_shown = match (&new_body, whole.as_deref()) {
         (Some(_), Some(raw)) if decoded.is_some() => body::decode(headers, raw),
@@ -433,8 +443,19 @@ fn edit_message(headers: &mut Vec<Header>, whole: &mut Option<Vec<u8>>, lines: O
         _ => None,
     };
     let lines_changed = lines.as_ref().is_some_and(|lines| lines != headers);
+    let framing = |headers: &[Header]| headers.iter().enumerate().filter(|(_, h)| rewrite::frames(&h.name)).map(|(at, h)| (at, h.clone())).collect::<Vec<_>>();
+    let framed_before = framing(headers);
     if let Some(lines) = lines.filter(|_| lines_changed) {
         *headers = lines;
+    }
+    let mut framing_kept = false;
+    let no_body_here = whole.is_none() && new_body.as_ref().is_none_or(|new| new.is_empty());
+    if lines_changed && no_body_here && framing(headers).iter().map(|(_, h)| h).ne(framed_before.iter().map(|(_, h)| h)) {
+        headers.retain(|h| !rewrite::frames(&h.name));
+        for (at, line) in framed_before {
+            headers.insert(at.min(headers.len()), line);
+        }
+        framing_kept = true;
     }
     let body_changed = match new_body {
         // An empty body for a message that had none is no change.
@@ -455,7 +476,15 @@ fn edit_message(headers: &mut Vec<Header>, whole: &mut Option<Vec<u8>>, lines: O
             }
         }
     }
-    (lines_changed, body_changed)
+    Edited { lines: lines_changed, body: body_changed, framing_kept }
+}
+
+fn framing_kept_note(rule: &str, phase: Phase) -> String {
+    format!(
+        "{rule}: the edit's Content-Length and Transfer-Encoding lines were not used: the {} body is not here to be framed anew (there is none, \
+         or it goes on as it came), so the message went on framed as it was",
+        phase.as_str()
+    )
 }
 
 fn changes(parts: &[(&'static str, bool)]) -> String {
@@ -546,7 +575,10 @@ pub(crate) fn request_released(shared: &Shared, ruled: &mut Ruled, record: &mut 
     }
     let url_changed = edit.url.as_ref().is_some_and(|url| *url != out.url);
     let lines_given = edit.headers.is_some();
-    let (lines_changed, body_changed) = edit_message(&mut out.headers, whole, edit.headers, edit.body, held.decoded, h2);
+    let Edited { lines: lines_changed, body: body_changed, framing_kept } = edit_message(&mut out.headers, whole, edit.headers, edit.body, held.decoded, h2);
+    if framing_kept {
+        record.note(&framing_kept_note(&held.rule, Phase::Request));
+    }
     if let Some(url) = edit.url.filter(|_| url_changed) {
         match lines_given {
             // The lines are as they were given: only what repeats the URL follows it.
@@ -607,7 +639,10 @@ pub(crate) fn response_released(shared: &Shared, record: &mut ExchangeWriter, an
     // A response without a body has none to frame, whatever its lines say of a length.
     let mut none = None;
     let body = if answer.bodiless { &mut none } else { &mut *whole };
-    let (lines_changed, body_changed) = edit_message(&mut answer.headers, body, edit.headers, edit.body, held.decoded, h2);
+    let Edited { lines: lines_changed, body: body_changed, framing_kept } = edit_message(&mut answer.headers, body, edit.headers, edit.body, held.decoded, h2);
+    if framing_kept {
+        record.note(&framing_kept_note(&held.rule, Phase::Response));
+    }
     let what = changes(&[("the status", status_changed), ("the headers", lines_changed), ("the body", body_changed)]);
     record.note(&match what.is_empty() {
         true => format!("{}: held at the response for {ms} ms, resumed unchanged (the edit changed nothing)", held.rule),
