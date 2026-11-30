@@ -405,6 +405,11 @@ impl Endpoint {
         self.inbound.recv().await
     }
 
+    /// One more packet, when one is there already.
+    pub fn try_recv(&mut self) -> Option<(PeerId, Vec<u8>)> {
+        self.inbound.try_recv().ok()
+    }
+
     /// Sends one IP packet to a peer, to where it was last heard from. A peer that has no
     /// session at the moment is asked for one, and the packet waits in its tunnel for it
     /// (a bounded wait: the tunnel keeps a few hundred packets). An error when the peer is

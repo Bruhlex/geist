@@ -81,6 +81,9 @@ pub(crate) struct Shared {
     pub holds: crate::rules::Holds,
     /// The bridge to the Chrome extension, when this run has one.
     pub bridge: Option<Arc<crate::bridge::Bridge>>,
+    /// The WireGuard endpoint and the network stack behind it, when this run has them,
+    /// until the proxy stops.
+    pub wireguard: Mutex<Option<Arc<crate::wg::Stack>>>,
 }
 
 impl Shared {
@@ -123,6 +126,42 @@ pub(crate) struct ConnCtx {
     /// TLS client that speaks HTTP/1, when its handshake is done. (An HTTP/2 client's is
     /// decided at its first request and kept by what serves it.)
     pub identity: Option<Arc<ClientIdentity>>,
+    /// The WireGuard peer whose connection this is, by its name; `None` for a client that
+    /// came to one of the proxy's own ports.
+    pub peer: Option<Arc<str>>,
+}
+
+/// Who opened a connection that did not come to one of the proxy's ports: a WireGuard
+/// peer, whose TCP connection to some address the proxy took.
+pub(crate) struct Redirected {
+    /// The peer's name.
+    pub peer: Arc<str>,
+    /// Its address in the tunnel, and the connection's port there.
+    pub src: SocketAddr,
+}
+
+/// Serves a connection that was on its way to `dst` and was taken by the proxy: exactly
+/// as if its client had asked the SOCKS port for `dst` by address. What the tunnel carries
+/// is decided by its first bytes ([`crate::tls::after_connect`]): TLS to a site that is
+/// intercepted is terminated, plain HTTP is read, the rest is passed through — under the
+/// same rules, limits and recording as every other client's.
+///
+/// The client is one from the network: this machine's own services are refused to it
+/// unless local targets are allowed for everybody. Its process cannot be known.
+pub(crate) async fn serve_redirected<IO: Io>(io: IO, dst: SocketAddr, origin: Redirected, shared: Arc<Shared>) {
+    let ctx = ConnCtx {
+        client: origin.src.to_string(),
+        // No address of the proxy's own on this connection: nobody is looked for.
+        owner: Arc::new(Owner::new(origin.src, None)),
+        local_ok: crate::tls::local_targets_allowed(shared.local_targets, origin.src.ip()),
+        shared,
+        chosen: None,
+        notes: Arc::default(),
+        conn: None,
+        identity: None,
+        peer: Some(origin.peer),
+    };
+    crate::tls::after_connect(io, &dst.ip().to_string(), dst.port(), "wireguard", &ctx).await;
 }
 
 /// The two addresses of an accepted connection, and the process that has its other end
@@ -174,7 +213,7 @@ impl ConnCtx {
     /// also when the connection has ended by then. A connection is looked up once: a second
     /// record of it (requests on the proxy port, then a `CONNECT`) gets the same answer.
     pub fn begin_record(&self, target: &str, via: &str) -> Arc<ConnRecord> {
-        let conn = self.shared.session.connection(&self.client, target, via);
+        let conn = self.shared.session.connection_from(&self.client, target, via, self.peer.as_deref());
         let owner = self.owner.clone();
         // A connection that is not recorded has nowhere to put the answer.
         if let Some(local) = owner.local.filter(|_| conn.number().is_some() && crate::process::can_know(owner.peer)) {
@@ -350,6 +389,7 @@ pub(crate) fn spawn_listeners(http: TcpListener, socks: Option<TcpListener>, sha
                 notes: Arc::default(),
                 conn: None,
                 identity: None,
+                peer: None,
             };
             accept.tasks.spawn(async move {
                 let _place = place;

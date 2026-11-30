@@ -1,0 +1,484 @@
+//! TCP inside the tunnel: `smoltcp` sockets, one per connection a peer opens, and the
+//! stream the rest of the proxy reads and writes ([`WgStream`]).
+//!
+//! **Any destination.** The interface takes packets for every address (`set_any_ip`), and
+//! a socket is made when a SYN arrives, listening on exactly the address and port that SYN
+//! is for; `smoltcp` then answers it. That is also where the bounds are: a SYN that would
+//! take a peer over its share of the proxy's connection limit, or the proxy over the limit
+//! itself, gets no socket and no answer — the device's TCP sends it again, and it is taken
+//! when a place is free, as a client beyond the limit waits in a listener's queue.
+//!
+//! **Bounded, with back-pressure.** Each socket has a receive and a transmit buffer of
+//! fixed size and nothing else. A [`WgStream`] reads straight out of the one and writes
+//! straight into the other: what the proxy does not read stays in the receive buffer, the
+//! window the device is told shrinks to nothing, and the device stops sending; what the
+//! device does not take stays in the transmit buffer, and the proxy's write waits.
+//!
+//! **MSS.** The interface's MTU is [`TUNNEL_MTU`]; `smoltcp` announces that less the IP and
+//! TCP headers as its MSS and never sends a longer segment, whatever MTU the device has.
+
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::net::{SocketAddr, SocketAddrV4};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp::{self, State};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+
+use super::SERVER_ADDR;
+use super::endpoint::PeerId;
+
+/// The MTU inside the tunnel, as far as the proxy's own packets go: 1280, the smallest a
+/// WireGuard app uses (it is the default on iOS and Android) and the smallest any IPv6
+/// path carries. With WireGuard's 32 bytes and the outer IP and UDP headers a full packet
+/// is 1340 bytes on the wire: it fits a path whose MTU is well below Ethernet's 1500.
+pub const TUNNEL_MTU: usize = 1280;
+/// A socket's receive buffer: the largest window TCP has without scaling.
+const RX_BUFFER: usize = 65535;
+const TX_BUFFER: usize = 65535;
+/// How long a connection the proxy has let go of may take to deliver what is still in its
+/// transmit buffer and to close; then it is reset.
+const LINGER: Duration = Duration::from_secs(5);
+/// A connection that is silent is probed this often, and one whose device has not been
+/// heard for [`DEAD_AFTER`] is ended: a phone that left without closing does not keep
+/// its places for ever.
+const KEEP_ALIVE: Duration = Duration::from_secs(60);
+const DEAD_AFTER: Duration = Duration::from_secs(600);
+/// How many packets may wait to be encrypted and sent. `smoltcp` is not given room for
+/// more until these are gone.
+const TX_QUEUE: usize = 1024;
+
+/// What the stack did with what peers sent, in numbers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StackStats {
+    /// TCP connections handed to the proxy.
+    pub tcp_accepted: u64,
+    /// SYNs left unanswered because the peer's share of the connection limit, or the
+    /// limit itself, was reached.
+    pub tcp_waiting: u64,
+    /// SYNs answered with a reset: to an address in the tunnel's own network.
+    pub tcp_refused: u64,
+    /// Connections that were begun and not finished in time (a SYN and nothing after it).
+    pub tcp_half_open_ended: u64,
+    /// UDP flows that were opened.
+    pub udp_flows: u64,
+    /// UDP datagrams that were not forwarded: a local target, the tunnel's own network,
+    /// too many flows, a fragment, an upstream proxy that UDP would go around.
+    pub udp_dropped: u64,
+    /// Echo requests to the server's address that were answered.
+    pub icmp_answered: u64,
+    /// Everything else that was dropped: not IPv4 as it should be, other protocols, ICMP
+    /// that is not an echo request to the server.
+    pub dropped: u64,
+}
+
+/// The "network card" `smoltcp` drives: two queues of IP packets.
+pub(crate) struct Queue {
+    pub rx: VecDeque<Vec<u8>>,
+    pub tx: VecDeque<Vec<u8>>,
+}
+
+pub(crate) struct Rx(Vec<u8>);
+pub(crate) struct Tx<'a>(&'a mut VecDeque<Vec<u8>>);
+
+impl RxToken for Rx {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
+
+impl TxToken for Tx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut packet = vec![0u8; len];
+        let result = f(&mut packet);
+        self.0.push_back(packet);
+        result
+    }
+}
+
+impl Device for Queue {
+    type RxToken<'a> = Rx;
+    type TxToken<'a> = Tx<'a>;
+
+    fn receive(&mut self, _: smoltcp::time::Instant) -> Option<(Rx, Tx<'_>)> {
+        if self.tx.len() >= TX_QUEUE {
+            return None;
+        }
+        let packet = self.rx.pop_front()?;
+        Some((Rx(packet), Tx(&mut self.tx)))
+    }
+
+    fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<Tx<'_>> {
+        (self.tx.len() < TX_QUEUE).then(|| Tx(&mut self.tx))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = TUNNEL_MTU;
+        caps
+    }
+}
+
+/// One connection of a peer, beside its socket.
+struct Conn {
+    peer: PeerId,
+    name: Arc<str>,
+    src: SocketAddrV4,
+    dst: SocketAddrV4,
+    born: Instant,
+    /// Its place among the connections the proxy serves, from the SYN to the socket's end.
+    _place: OwnedSemaphorePermit,
+    /// The proxy has the stream.
+    handed: bool,
+    /// The proxy has let go of the stream; the socket closes and is then removed, at the
+    /// latest at this moment.
+    released: Option<Instant>,
+    /// The device closed its side (a FIN came): the end of what can be read is an end,
+    /// not a reset.
+    remote_fin: bool,
+}
+
+/// What became of a SYN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Syn {
+    /// It has a socket (or is for a connection that has one): give it to the stack.
+    Take,
+    /// No socket, and the stack is to see it: it answers with a reset.
+    Refuse,
+    /// No socket and no answer.
+    Wait,
+}
+
+/// The TCP/IP stack and what is known of each connection, behind one lock. It is held for
+/// a poll, a read or a write: microseconds, never across an await.
+pub(crate) struct Inner {
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    pub device: Queue,
+    conns: HashMap<SocketHandle, Conn>,
+    by_tuple: HashMap<(SocketAddrV4, SocketAddrV4), SocketHandle>,
+    per_peer: HashMap<PeerId, usize>,
+    /// The socket that was made for the SYN that is about to be fed.
+    fresh: Option<SocketHandle>,
+    start: Instant,
+    pub stats: StackStats,
+}
+
+/// The stack, shared by the task that drives it and the streams.
+pub(crate) struct Net {
+    inner: Mutex<Inner>,
+    /// A stream read, wrote or closed: the stack has something to send.
+    pub wake: Notify,
+}
+
+impl Net {
+    /// `seed` makes the initial sequence numbers: it must not be guessable.
+    pub fn new(seed: u64) -> Arc<Net> {
+        let mut device = Queue { rx: VecDeque::new(), tx: VecDeque::new() };
+        let mut config = Config::new(HardwareAddress::Ip);
+        config.random_seed = seed;
+        let mut iface = Interface::new(config, &mut device, smoltcp::time::Instant::from_micros(0));
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(SERVER_ADDR), 24));
+        });
+        // Every address is this interface's: a peer's packet for any site is taken, and
+        // answered as that site.
+        iface.set_any_ip(true);
+        let _ = iface.routes_mut().add_default_ipv4_route(SERVER_ADDR);
+        Arc::new(Net {
+            inner: Mutex::new(Inner { iface, sockets: SocketSet::new(Vec::new()), device, conns: HashMap::new(), by_tuple: HashMap::new(), per_peer: HashMap::new(), fresh: None, start: Instant::now(), stats: StackStats::default() }),
+            wake: Notify::new(),
+        })
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Inner {
+    fn now(&self) -> smoltcp::time::Instant {
+        smoltcp::time::Instant::from_micros(i64::try_from(self.start.elapsed().as_micros()).unwrap_or(i64::MAX))
+    }
+
+    /// Lets the stack take in what is in the device's queue and put out what its sockets
+    /// have to send.
+    pub fn poll(&mut self) {
+        let now = self.now();
+        self.iface.poll(now, &mut self.device, &mut self.sockets);
+    }
+
+    /// How long the stack can be left alone when nothing arrives: until a retransmission,
+    /// a delayed ACK, a keep-alive. `None`: until something arrives.
+    pub fn poll_delay(&mut self) -> Option<Duration> {
+        let now = self.now();
+        self.iface.poll_delay(now, &self.sockets).map(|delay| Duration::from_micros(delay.total_micros()))
+    }
+
+    /// How many connections there are, of every peer.
+    pub fn connections(&self) -> usize {
+        self.conns.len()
+    }
+
+    /// A SYN from `src` to `dst`: makes the socket that answers it, when the peer may have
+    /// one more. `places` is the proxy's connection limit, `per_peer` one peer's share.
+    pub fn syn(&mut self, peer: PeerId, name: &Arc<str>, src: SocketAddrV4, dst: SocketAddrV4, places: &Arc<Semaphore>, per_peer: usize) -> Syn {
+        // Sent again while the first is being answered, or after the connection is up.
+        if self.by_tuple.contains_key(&(src, dst)) {
+            return Syn::Take;
+        }
+        let to = *dst.ip();
+        if to.is_unspecified() || to.is_broadcast() || to.is_multicast() || dst.port() == 0 || src.port() == 0 {
+            return Syn::Wait;
+        }
+        // The tunnel's network is nobody's way to this machine's real one: what the
+        // proxy itself serves there is taken before this is asked.
+        if super::in_subnet(to) {
+            self.stats.tcp_refused += 1;
+            return Syn::Refuse;
+        }
+        if self.per_peer.get(&peer).copied().unwrap_or(0) >= per_peer {
+            self.stats.tcp_waiting += 1;
+            return Syn::Wait;
+        }
+        let Ok(place) = places.clone().try_acquire_owned() else {
+            self.stats.tcp_waiting += 1;
+            return Syn::Wait;
+        };
+        let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; RX_BUFFER]), tcp::SocketBuffer::new(vec![0u8; TX_BUFFER]));
+        // As the proxy's other sockets: what is written goes out, it is not held for more.
+        socket.set_nagle_enabled(false);
+        socket.set_keep_alive(Some(smoltcp::time::Duration::from_micros(KEEP_ALIVE.as_micros() as u64)));
+        socket.set_timeout(Some(smoltcp::time::Duration::from_micros(DEAD_AFTER.as_micros() as u64)));
+        if socket.listen(IpListenEndpoint { addr: Some(IpAddress::Ipv4(to)), port: dst.port() }).is_err() {
+            return Syn::Wait;
+        }
+        let handle = self.sockets.add(socket);
+        self.conns.insert(handle, Conn { peer, name: name.clone(), src, dst, born: Instant::now(), _place: place, handed: false, released: None, remote_fin: false });
+        self.by_tuple.insert((src, dst), handle);
+        *self.per_peer.entry(peer).or_default() += 1;
+        self.fresh = Some(handle);
+        Syn::Take
+    }
+
+    /// Gives the stack one packet of a peer and lets it look at it now. Packet by packet:
+    /// the socket that was made for a SYN is there for that SYN and no other. If the
+    /// stack did not take the SYN (its checksum is wrong, say) the socket is removed again
+    /// at once: left listening, it would answer the next SYN for that address — somebody
+    /// else's, perhaps — under this one's name. The same after a reset (`rst`): one that
+    /// ends a connection before it is up puts its socket back to listening.
+    pub fn feed(&mut self, packet: Vec<u8>, rst: bool) {
+        self.device.rx.push_back(packet);
+        self.poll();
+        if let Some(handle) = self.fresh.take() {
+            let socket = self.sockets.get::<tcp::Socket>(handle);
+            let from = self.conns.get(&handle).map(|conn| IpEndpoint::new(IpAddress::Ipv4(*conn.src.ip()), conn.src.port()));
+            if socket.state() == State::Listen || socket.remote_endpoint() != from {
+                self.remove(handle);
+            }
+        }
+        if rst {
+            let listening: Vec<SocketHandle> = self.conns.iter().filter(|(handle, conn)| !conn.handed && self.sockets.get::<tcp::Socket>(**handle).state() == State::Listen).map(|(handle, _)| *handle).collect();
+            for handle in listening {
+                self.remove(handle);
+            }
+        }
+    }
+
+    fn remove(&mut self, handle: SocketHandle) {
+        self.sockets.remove(handle);
+        if let Some(conn) = self.conns.remove(&handle) {
+            self.by_tuple.remove(&(conn.src, conn.dst));
+            if let Some(count) = self.per_peer.get_mut(&conn.peer) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.per_peer.remove(&conn.peer);
+                }
+            }
+        }
+    }
+
+    /// After a poll: the connections that are up now come back as streams, the ones that
+    /// are over are removed, and the ones that take too long are reset (the reset goes out
+    /// with the next poll). `handshake` is how long a connection may stay half open.
+    pub fn housekeep(&mut self, net: &Arc<Net>, handshake: Duration) -> Vec<WgStream> {
+        let now = Instant::now();
+        let (mut ready, mut gone) = (Vec::new(), Vec::new());
+        for (handle, conn) in &mut self.conns {
+            let socket = self.sockets.get_mut::<tcp::Socket>(*handle);
+            let state = socket.state();
+            if matches!(state, State::CloseWait | State::LastAck | State::Closing | State::TimeWait) {
+                conn.remote_fin = true;
+            }
+            if !conn.handed {
+                match state {
+                    // Its SYN was not taken (not TCP as it should be), or the device took
+                    // the connection back before it was up.
+                    State::Listen => gone.push(*handle),
+                    // Ended before it was up — by the device, or just below for taking
+                    // too long: then it goes when the reset has gone out.
+                    State::Closed if socket.remote_endpoint().is_none() || now.duration_since(conn.born) > handshake + LINGER => gone.push(*handle),
+                    State::Closed => {}
+                    State::SynReceived => {
+                        if now.duration_since(conn.born) > handshake {
+                            socket.abort();
+                            self.stats.tcp_half_open_ended += 1;
+                        }
+                    }
+                    _ => {
+                        conn.handed = true;
+                        self.stats.tcp_accepted += 1;
+                        ready.push(WgStream { net: net.clone(), handle: *handle, peer: conn.peer, name: conn.name.clone(), src: SocketAddr::V4(conn.src), dst: SocketAddr::V4(conn.dst) });
+                    }
+                }
+            } else if let Some(until) = conn.released {
+                match state {
+                    // Over. (After a reset of the proxy's own the socket still names the
+                    // other end until that reset has gone out.)
+                    State::Closed if socket.remote_endpoint().is_none() || now > until + LINGER => gone.push(*handle),
+                    // Closed both ways; nothing is gained by keeping it for late packets.
+                    State::TimeWait => gone.push(*handle),
+                    State::Closed => {}
+                    _ if now > until => socket.abort(),
+                    _ => {}
+                }
+            }
+        }
+        for handle in gone {
+            self.remove(handle);
+        }
+        ready
+    }
+
+    /// Resets every connection whose peer `gone` says is one no more. The proxy's side of
+    /// each ends with an error; the sockets go when the proxy lets go of the streams.
+    pub fn abort_peers(&mut self, gone: impl Fn(&PeerId) -> bool) {
+        let mut over = Vec::new();
+        for (handle, conn) in &mut self.conns {
+            if gone(&conn.peer) {
+                self.sockets.get_mut::<tcp::Socket>(*handle).abort();
+                if !conn.handed {
+                    over.push(*handle);
+                }
+            }
+        }
+        for handle in over {
+            self.remove(handle);
+        }
+    }
+
+    /// Resets every connection: the proxy is stopping. The resets go out with the next poll.
+    pub fn abort_all(&mut self) {
+        for handle in self.conns.keys() {
+            self.sockets.get_mut::<tcp::Socket>(*handle).abort();
+        }
+    }
+}
+
+/// A TCP connection a peer opened to `dst`, as a byte stream. Dropping it closes the
+/// connection: what was written is still delivered, then the device gets a FIN.
+pub struct WgStream {
+    net: Arc<Net>,
+    handle: SocketHandle,
+    /// Whose connection this is.
+    pub peer: PeerId,
+    /// That peer's name, as it was when the connection began.
+    pub(crate) name: Arc<str>,
+    /// The device's address in the tunnel, and its port.
+    pub src: SocketAddr,
+    /// Where the device meant to connect.
+    pub dst: SocketAddr,
+}
+
+fn aborted() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "wireguard: the connection is gone")
+}
+
+impl AsyncRead for WgStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let mut inner = self.net.lock();
+        let inner = &mut *inner;
+        let Some(conn) = inner.conns.get(&self.handle) else { return Poll::Ready(Err(aborted())) };
+        let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
+        if socket.can_recv() {
+            let taken = socket.recv_slice(buf.initialize_unfilled()).map_err(|_| aborted())?;
+            buf.advance(taken);
+            // There is room again: the device is told with the stack's next poll.
+            self.net.wake.notify_one();
+            return Poll::Ready(Ok(()));
+        }
+        if !socket.may_recv() {
+            // The end: the device's FIN, or a reset.
+            return Poll::Ready(if conn.remote_fin || socket.state() != State::Closed { Ok(()) } else { Err(io::ErrorKind::ConnectionReset.into()) });
+        }
+        socket.register_recv_waker(cx.waker());
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for WgStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let mut inner = self.net.lock();
+        let inner = &mut *inner;
+        if !inner.conns.contains_key(&self.handle) {
+            return Poll::Ready(Err(aborted()));
+        }
+        let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
+        if !socket.may_send() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if socket.can_send() {
+            let put = socket.send_slice(buf).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+            if put > 0 {
+                self.net.wake.notify_one();
+                return Poll::Ready(Ok(put));
+            }
+        }
+        // The transmit buffer is full: the device has not taken what is in it yet.
+        socket.register_send_waker(cx.waker());
+        Poll::Pending
+    }
+
+    /// What was written is the stack's to deliver, as with a socket of the system's.
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut inner = self.net.lock();
+        if inner.conns.contains_key(&self.handle) {
+            inner.sockets.get_mut::<tcp::Socket>(self.handle).close();
+            self.net.wake.notify_one();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for WgStream {
+    fn drop(&mut self) {
+        let mut inner = self.net.lock();
+        let inner = &mut *inner;
+        if let Some(conn) = inner.conns.get_mut(&self.handle) {
+            conn.released = Some(Instant::now() + LINGER);
+            inner.sockets.get_mut::<tcp::Socket>(self.handle).close();
+            self.net.wake.notify_one();
+        }
+    }
+}
+
+impl std::fmt::Debug for WgStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgStream").field("peer", &self.name).field("src", &self.src).field("dst", &self.dst).finish()
+    }
+}

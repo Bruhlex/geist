@@ -5,7 +5,10 @@
 //!   plus `"bridge":{"addr":"127.0.0.1:7778","connected":true|false,"browser":"Chrome 149"|null}|null`
 //!   (`system_proxy`: the system's proxy settings were pointed at this proxy's HTTP port and
 //!   not put back yet, as far as the saved state in the proxy's config directory says; see
-//!   [`crate::sysproxy`]. The system itself is not asked)
+//!   [`crate::sysproxy`]. The system itself is not asked), and
+//!   `"wireguard":{"addr":"0.0.0.0:51820","peers":[{"name":"iPhone","address":"10.77.0.2","last_handshake":"…"|null,"rx":N,"tx":N}]}|null`
+//!   (the WireGuard endpoint of this run, [`crate::wg`]: `rx` and `tx` are bytes of IP
+//!   packets from and to the device; no key is ever part of it)
 //! - `{"cmd":"record","on":true|false}` → recording is switched on or off
 //!   ([`crate::session::Session::set_recording`]), then `{"ok":true,"recording":true|false}`;
 //!   without an `on` that is `true` or `false`, `{"ok":false,"error":"…"}` and nothing changes
@@ -143,6 +146,8 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
                 "system_proxy": crate::sysproxy::points_at(&shared.config_dir, shared.http_addr),
                 // Where the Chrome extension connects and whether one has; never its token.
                 "bridge": crate::bridge::status(&shared),
+                // Where devices join and who they are; never a key.
+                "wireguard": crate::wg::stack::status(&shared),
             }),
             // Answered once the proxy has stopped: listeners closed, connections ended,
             // exchanges in flight written, the socket file gone.

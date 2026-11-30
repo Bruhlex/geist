@@ -585,7 +585,11 @@ pub fn connection_text(record: &serde_json::Value) -> String {
         "conn {conn}  client {}  target {}  via {}  {}",
         text(&record["client"]).unwrap_or_default(),
         text(&record["target"]).unwrap_or_else(|| "-".to_string()),
-        text(&record["via"]).unwrap_or_default(),
+        // A word, or for a WireGuard peer the word and the peer's name.
+        match text(&record["via"]["peer"]) {
+            Some(peer) => format!("{} ({peer})", text(&record["via"]["kind"]).unwrap_or_default()),
+            None => text(&record["via"]).unwrap_or_default(),
+        },
         if record["intercepted"] == true { "intercepted" } else { "not read (tunnelled)" },
     );
     if let Some(alpn) = text(&record["alpn"]) {

@@ -130,6 +130,8 @@ pub(crate) struct ConnRecord {
     /// request names its own.
     target: String,
     via: String,
+    /// The WireGuard peer the client is, by name; `via` is then `wireguard`.
+    peer: Option<String>,
     state: Mutex<State>,
     /// Taken after `state` where both are, never before it.
     log: Mutex<Log>,
@@ -151,7 +153,16 @@ impl Session {
     ///
     /// While recording is off the record that comes back is kept in memory only
     /// ([`ConnRecord::number`] is `None`): it has no number and writes nothing.
+    #[cfg(test)]
     pub(crate) fn connection(self: &Arc<Self>, client: &str, target: &str, via: &str) -> Arc<ConnRecord> {
+        self.connection_from(client, target, via, None)
+    }
+
+    /// [`Session::connection`] for a client that is a WireGuard peer: `peer` is its name.
+    /// Its record and its `conn` line then say who it is,
+    /// `"via": {"kind":"wireguard","peer":"iPhone"}`, where other connections' records say
+    /// how the client came as a word (and their `conn` lines say nothing of it).
+    pub(crate) fn connection_from(self: &Arc<Self>, client: &str, target: &str, via: &str, peer: Option<&str>) -> Arc<ConnRecord> {
         let recorded = self.recording();
         let record = Arc::new(ConnRecord {
             session: self.clone(),
@@ -162,6 +173,7 @@ impl Session {
             client: client.to_string(),
             target: target.to_string(),
             via: via.to_string(),
+            peer: peer.map(str::to_string),
             state: Mutex::new(State {
                 end: None,
                 // Requests on the proxy port are read by definition; a tunnel is read once
@@ -287,6 +299,15 @@ impl ConnRecord {
         render::index_time(at.to_offset(self.start.offset()))
     }
 
+    /// How the client came: a word (`connect`, `socks5`, `plain`), or for a WireGuard
+    /// peer the word and who.
+    fn via_json(&self) -> Value {
+        match &self.peer {
+            Some(peer) => json!({"kind": self.via, "peer": peer}),
+            None => self.via.as_str().into(),
+        }
+    }
+
     /// `raw/conn/NNNNNN.json` as it stands.
     fn record(&self, st: &State) -> Value {
         let server = st.server.as_ref().map(|s| {
@@ -305,7 +326,7 @@ impl ConnRecord {
             "client": self.client,
             "process": process_json(st.process.as_ref()),
             "target": (!self.target.is_empty()).then_some(&self.target),
-            "via": self.via,
+            "via": self.via_json(),
             "intercepted": st.intercepted,
             "alpn": st.alpn,
             "client_hello": st.hello,
@@ -442,7 +463,7 @@ impl ConnRecord {
             Some(profile) if i.kind != "mirrored" && i.kind != "plain" => format!("{}:{profile}", i.kind),
             _ => i.kind.clone(),
         });
-        let line = json!({
+        let mut line = json!({
             "kind": "conn",
             "conn": self.id,
             "client": self.client,
@@ -454,6 +475,10 @@ impl ConnRecord {
             "identity": identity,
             "file": self.name(TEXT_DIR, "txt"),
         });
+        // Only a peer's line says how its client came: the others are as they were.
+        if self.peer.is_some() {
+            line["via"] = self.via_json();
+        }
         // A failure is the session's to complain about.
         let _ = self.session.append(&line, false);
     }

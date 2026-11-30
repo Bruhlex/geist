@@ -1,0 +1,430 @@
+//! The network behind the WireGuard endpoint: what a peer's IP packets become.
+//!
+//! - **TCP** to any address and port is accepted by a TCP/IP stack in user space
+//!   ([`super::tcp`]) and handed to the proxy as "a client that wants to reach `ip:port`"
+//!   ([`crate::listener::serve_redirected`]) — the entry a SOCKS client comes through. A
+//!   peer is a client from the network: this machine's own services are not its to reach
+//!   unless local targets are allowed for everybody.
+//! - **UDP** is forwarded untouched and counted ([`super::udp`]) — except to this
+//!   machine's own services (the same rule), to the tunnel's own network, and when the
+//!   proxy sends through an upstream proxy: UDP would go around it, from this machine's
+//!   own address, and is dropped instead.
+//! - **ICMP**: an echo request to the server's address is answered. Nothing else is.
+//! - IPv6, and everything else, is dropped.
+//!
+//! One task runs all of it and never waits on a site or on the proxy: it takes a packet,
+//! lets the stack look at it, sends what the stack has to send, and sleeps until the
+//! stack's next deadline or the next packet. Stopping the proxy resets every connection
+//! of every peer, so that a device learns of it at once.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use smoltcp::wire::{Icmpv4Message, Icmpv4Packet, IpProtocol, Ipv4Packet, TcpPacket};
+use tokio::sync::watch;
+
+use super::endpoint::{Endpoint, Monitor, PeerId};
+use super::keys::Peers;
+use super::tcp::{Net, StackStats, Syn, TUNNEL_MTU};
+use super::udp::{self, Flows};
+use super::{SERVER_ADDR, in_subnet};
+use crate::listener::{Redirected, Shared};
+
+/// How often what does not hang on a packet is looked after: idle UDP flows, peers that
+/// were removed.
+const SWEEP: Duration = Duration::from_secs(1);
+/// How many packets are taken from the endpoint before the stack's answers are sent.
+const BATCH: usize = 64;
+/// How long a stop waits for the resets to go out.
+const STOP_PATIENCE: Duration = Duration::from_secs(2);
+
+/// One peer's share of the proxy's connection limit: half of it, so that no single
+/// device can take every place.
+pub(crate) fn per_peer(max_connections: usize) -> usize {
+    (max_connections / 2).max(1)
+}
+
+/// The running stack of a proxy.
+pub struct Stack {
+    net: Arc<Net>,
+    monitor: Monitor,
+    stop: watch::Sender<bool>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Stack {
+    /// Begins to serve what arrives at `endpoint` as traffic of `shared`'s proxy.
+    pub(crate) fn start(endpoint: Endpoint, shared: Arc<Shared>) -> Stack {
+        // The stack's sequence numbers must not be guessable; without the system's
+        // randomness they are at least not the same on every run.
+        let mut seed = [0u8; 8];
+        if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)).is_err() {
+            seed = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64) ^ u64::from(std::process::id()).rotate_left(32)).to_le_bytes();
+        }
+        let net = Net::new(u64::from_le_bytes(seed));
+        let monitor = endpoint.monitor();
+        let (stop, stopping) = watch::channel(false);
+        let task = tokio::spawn(run(endpoint, net.clone(), shared, stopping));
+        Stack { net, monitor, stop, task: Mutex::new(Some(task)) }
+    }
+
+    /// The endpoint's numbers: peers, handshakes, what was dropped.
+    pub fn monitor(&self) -> &Monitor {
+        &self.monitor
+    }
+
+    /// What became of the peers' packets so far.
+    pub fn stats(&self) -> StackStats {
+        self.net.lock().stats
+    }
+
+    /// How many TCP connections of peers there are now, half open ones and ones that are
+    /// closing included.
+    pub fn connections(&self) -> usize {
+        self.net.lock().connections()
+    }
+
+    fn take(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.task.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Resets every connection, closes every flow and the endpoint. Called when the
+    /// proxy's own tasks have ended.
+    pub(crate) async fn stop(&self) {
+        let Some(mut task) = self.take() else { return };
+        self.stop.send_replace(true);
+        if tokio::time::timeout(STOP_PATIENCE, &mut task).await.is_err() {
+            task.abort();
+        }
+    }
+
+    /// Ends the stack without a word to the peers, for when nobody can wait.
+    pub(crate) fn abort(&self) {
+        if let Some(task) = self.take() {
+            task.abort();
+        }
+    }
+}
+
+/// `status` on the control socket: where WireGuard listens and who the peers are. Names,
+/// tunnel addresses and counters; no key, and not where a device is on the network.
+pub(crate) fn status(shared: &Shared) -> Value {
+    let stack = shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(stack) = stack else { return Value::Null };
+    let now = shared.session.now();
+    let peers: Vec<Value> = stack
+        .monitor
+        .stats()
+        .into_iter()
+        .map(|peer| {
+            json!({
+                "name": peer.name,
+                "address": peer.address.to_string(),
+                "last_handshake": peer.last_handshake.map(|ago| crate::render::index_time(now - ago)),
+                "rx": peer.rx,
+                "tx": peer.tx,
+            })
+        })
+        .collect();
+    json!({"addr": stack.monitor.addr().to_string(), "peers": peers})
+}
+
+/// What the task keeps beside the stack.
+struct Driver {
+    endpoint: Endpoint,
+    net: Arc<Net>,
+    shared: Arc<Shared>,
+    flows: Flows,
+    peers: Peers,
+    /// Which peer a tunnel address is, and its name: the peers as they were at
+    /// `generation`. Not learnt from packets: a device that is only listening — in the
+    /// middle of a download, waiting for a segment that was lost — sends nothing to learn
+    /// from, and what is sent to it must still find it.
+    routes: HashMap<Ipv4Addr, (PeerId, Arc<str>)>,
+    /// The generation of the peers the routes are of.
+    generation: u64,
+    per_peer: usize,
+    ident: u16,
+}
+
+impl Driver {
+    fn count(&self, which: impl FnOnce(&mut StackStats)) {
+        which(&mut self.net.lock().stats);
+    }
+
+    /// Brings the routes in line with the peers, when the peers have changed: a peer that
+    /// was added is known from here on, and one that was removed has its connections
+    /// reset and its flows closed. One number is compared when nothing has changed.
+    fn refresh(&mut self) {
+        let generation = self.peers.generation();
+        if generation == self.generation {
+            return;
+        }
+        self.generation = generation;
+        self.routes = self.peers.list().into_iter().map(|peer| (peer.address, (peer.id(), Arc::from(peer.name)))).collect();
+        let routes = &self.routes;
+        let gone = |peer: &PeerId| !routes.values().any(|(alive, _)| alive == peer);
+        self.net.lock().abort_peers(gone);
+        self.flows.close_peers(gone);
+    }
+
+    /// The name of the peer that has `src`, for the records; `None` when `src` is not
+    /// that peer's address (any more).
+    fn name_of(&mut self, peer: PeerId, src: Ipv4Addr) -> Option<Arc<str>> {
+        self.refresh();
+        self.routes.get(&src).filter(|(known, _)| *known == peer).map(|(_, name)| name.clone())
+    }
+
+    /// One IP packet of a peer. What must go back at once (an echo reply) is returned.
+    fn inbound(&mut self, peer: PeerId, packet: Vec<u8>) -> Option<Vec<u8>> {
+        let Ok(ip) = Ipv4Packet::new_checked(&packet[..]) else {
+            self.count(|s| s.dropped += 1);
+            return None;
+        };
+        if !ip.verify_checksum() {
+            self.count(|s| s.dropped += 1);
+            return None;
+        }
+        let (src, dst) = (ip.src_addr(), ip.dst_addr());
+        // (Its peer was removed while the packet was on its way here.)
+        let Some(name) = self.name_of(peer, src) else {
+            self.count(|s| s.dropped += 1);
+            return None;
+        };
+        let fragment = ip.more_frags() || ip.frag_offset() != 0;
+        match ip.next_header() {
+            IpProtocol::Tcp => {
+                let mut inner = self.net.lock();
+                let mut rst = false;
+                // A fragment is the stack's to put together; a SYN is never one.
+                if !fragment && let Ok(tcp) = TcpPacket::new_checked(ip.payload()) {
+                    rst = tcp.rst();
+                    if tcp.syn() && !tcp.ack() && !rst {
+                        let (from, to) = (SocketAddrV4::new(src, tcp.src_port()), SocketAddrV4::new(dst, tcp.dst_port()));
+                        if inner.syn(peer, &name, from, to, &self.shared.connections, self.per_peer) == Syn::Wait {
+                            return None;
+                        }
+                    }
+                }
+                inner.feed(packet, rst);
+                None
+            }
+            IpProtocol::Udp if !fragment => {
+                self.udp(peer, &name, &ip);
+                None
+            }
+            IpProtocol::Icmp if !fragment && dst == SERVER_ADDR => {
+                let reply = echo_reply(&packet);
+                self.count(|s| if reply.is_some() { s.icmp_answered += 1 } else { s.dropped += 1 });
+                reply
+            }
+            IpProtocol::Udp => {
+                self.count(|s| s.udp_dropped += 1);
+                None
+            }
+            _ => {
+                self.count(|s| s.dropped += 1);
+                None
+            }
+        }
+    }
+
+    fn udp(&mut self, peer: PeerId, name: &Arc<str>, ip: &Ipv4Packet<&[u8]>) {
+        let (src, dst) = (ip.src_addr(), ip.dst_addr());
+        let shared = &self.shared;
+        let forwarded = (|| {
+            let (src_port, dst_port, payload) = udp::parse(ip)?;
+            if dst_port == 0 || dst.is_unspecified() || dst.is_broadcast() || dst.is_multicast() || in_subnet(dst) {
+                return None;
+            }
+            // The rule for TCP, for the same reason: a device is not taken to what
+            // listens on this machine for this machine.
+            if crate::tls::is_local_target(IpAddr::V4(dst)) && !crate::tls::local_targets_allowed(shared.local_targets, IpAddr::V4(src)) {
+                return None;
+            }
+            // Through an upstream proxy the sites see that proxy's address. A datagram
+            // sent from here would show them this machine's.
+            if shared.upstream_proxy.is_some() {
+                return None;
+            }
+            let key = udp::Key { peer, src: SocketAddrV4::new(src, src_port), dst: SocketAddrV4::new(dst, dst_port) };
+            self.flows.send(key, name, &payload).ok()
+        })();
+        self.count(|s| match forwarded {
+            Some(true) => s.udp_flows += 1,
+            Some(false) => {}
+            None => s.udp_dropped += 1,
+        });
+    }
+
+    /// Sends what the stack put out to the peers it is for.
+    async fn flush(&mut self, packets: Vec<Vec<u8>>) {
+        if !packets.is_empty() {
+            self.refresh();
+        }
+        for packet in packets {
+            let Some(to) = packet.get(16..20).map(|to| Ipv4Addr::new(to[0], to[1], to[2], to[3])) else { continue };
+            if let Some((peer, _)) = self.routes.get(&to) {
+                // A peer that cannot be reached at the moment loses the packet, as on any
+                // link; TCP sends again.
+                let _ = self.endpoint.send(*peer, &packet).await;
+            }
+        }
+    }
+
+    /// The connections that came up, to the proxy: each is served like a SOCKS client's,
+    /// among the proxy's tasks.
+    fn hand_over(&self, streams: Vec<super::tcp::WgStream>) {
+        for stream in streams {
+            let shared = self.shared.clone();
+            let origin = Redirected { peer: stream.name.clone(), src: stream.src };
+            let dst = stream.dst;
+            self.shared.tasks.spawn(async move { crate::listener::serve_redirected(stream, dst, origin, shared).await });
+        }
+    }
+
+    /// What does not hang on a packet: flows that have gone silent, peers that were removed.
+    fn sweep(&mut self) {
+        self.flows.sweep(Instant::now());
+        self.refresh();
+    }
+}
+
+/// The answer to an ICMP echo request: the same packet back, as a reply. `None` for
+/// anything else, and for one whose checksum is wrong.
+fn echo_reply(request: &[u8]) -> Option<Vec<u8>> {
+    let ip = Ipv4Packet::new_checked(request).ok()?;
+    let icmp = Icmpv4Packet::new_checked(ip.payload()).ok()?;
+    if icmp.msg_type() != Icmpv4Message::EchoRequest || !icmp.verify_checksum() {
+        return None;
+    }
+    let (src, dst, header) = (ip.src_addr(), ip.dst_addr(), usize::from(ip.header_len()));
+    let mut reply = request[..usize::from(ip.total_len())].to_vec();
+    let mut out = Ipv4Packet::new_unchecked(&mut reply[..]);
+    out.set_src_addr(dst);
+    out.set_dst_addr(src);
+    out.set_hop_limit(64);
+    out.fill_checksum();
+    let mut icmp = Icmpv4Packet::new_unchecked(&mut reply[header..]);
+    icmp.set_msg_type(Icmpv4Message::EchoReply);
+    icmp.fill_checksum();
+    Some(reply)
+}
+
+async fn run(endpoint: Endpoint, net: Arc<Net>, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
+    let (flows, mut answers) = Flows::new(shared.session.clone());
+    let handshake = shared.limits.handshake;
+    let per_peer = per_peer(shared.limits.max_connections);
+    let peers = endpoint.monitor().peers().clone();
+    // (No generation of the peers is 0: the first look at them fills the routes.)
+    let mut driver = Driver { endpoint, net: net.clone(), shared, flows, peers, routes: HashMap::new(), generation: 0, per_peer, ident: 0 };
+    let mut sweep = tokio::time::interval(SWEEP);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut spins = 0u32;
+    loop {
+        // The stack's turn: what its sockets have to send, which connections are up or
+        // over, and when it wants to be looked at again.
+        let (out, ready, delay) = {
+            let mut inner = net.lock();
+            inner.poll();
+            let ready = inner.housekeep(&net, handshake);
+            let out: Vec<Vec<u8>> = inner.device.tx.drain(..).collect();
+            (out, ready, inner.poll_delay())
+        };
+        driver.hand_over(ready);
+        driver.flush(out).await;
+        // "At once" is taken at its word a few times; a socket that keeps saying it
+        // without having anything to send is not allowed to spin the task.
+        let wait = match delay {
+            Some(Duration::ZERO) if spins < 16 => {
+                spins += 1;
+                Duration::ZERO
+            }
+            Some(delay) => {
+                spins = 0;
+                delay.max(Duration::from_millis(1))
+            }
+            None => {
+                spins = 0;
+                SWEEP
+            }
+        };
+        tokio::select! {
+            biased;
+            // (Said once, or the proxy is gone altogether.)
+            _ = stopping.changed() => break,
+            received = driver.endpoint.recv() => {
+                let Some((peer, packet)) = received else { break };
+                let mut replies = Vec::new();
+                replies.extend(driver.inbound(peer, packet));
+                // What else is there already, up to a batch: one round of answers for all.
+                for _ in 1..BATCH {
+                    let Some((peer, packet)) = driver.endpoint.try_recv() else { break };
+                    replies.extend(driver.inbound(peer, packet));
+                }
+                driver.flush(replies).await;
+            }
+            answer = answers.recv() => {
+                if let Some(answer) = answer {
+                    driver.ident = driver.ident.wrapping_add(1);
+                    let packets = udp::packets(answer.key.dst, answer.key.src, &answer.payload, TUNNEL_MTU, driver.ident);
+                    driver.flush(packets).await;
+                }
+            }
+            _ = net.wake.notified() => {}
+            _ = sweep.tick() => driver.sweep(),
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+    // Stopping: every connection is reset, and the resets go out before the socket closes.
+    let out: Vec<Vec<u8>> = {
+        let mut inner = net.lock();
+        inner.abort_all();
+        inner.poll();
+        inner.device.tx.drain(..).collect()
+    };
+    driver.flush(out).await;
+    // The flows end with the driver: each writes its line.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{Icmpv4Repr, Ipv4Repr};
+
+    #[test]
+    fn one_peer_has_half_the_places_and_at_least_one() {
+        assert_eq!((per_peer(512), per_peer(5), per_peer(1), per_peer(0)), (256, 2, 1, 1));
+    }
+
+    #[test]
+    fn an_echo_request_is_answered_as_itself_and_nothing_else_is() {
+        let (phone, payload) = (Ipv4Addr::new(10, 77, 0, 2), b"abcdefgh");
+        let packet = |icmp: Icmpv4Repr<'_>| {
+            let ip = Ipv4Repr { src_addr: phone, dst_addr: SERVER_ADDR, next_header: IpProtocol::Icmp, payload_len: icmp.buffer_len(), hop_limit: 3 };
+            let mut bytes = vec![0u8; ip.buffer_len() + icmp.buffer_len()];
+            ip.emit(&mut Ipv4Packet::new_unchecked(&mut bytes[..]), &ChecksumCapabilities::default());
+            icmp.emit(&mut Icmpv4Packet::new_unchecked(&mut bytes[ip.buffer_len()..]), &ChecksumCapabilities::default());
+            bytes
+        };
+        let request = packet(Icmpv4Repr::EchoRequest { ident: 7, seq_no: 9, data: payload });
+        let reply = echo_reply(&request).unwrap();
+        let ip = Ipv4Packet::new_checked(&reply[..]).unwrap();
+        assert!(ip.verify_checksum());
+        assert_eq!((ip.src_addr(), ip.dst_addr(), ip.hop_limit()), (SERVER_ADDR, phone, 64));
+        let icmp = Icmpv4Packet::new_checked(ip.payload()).unwrap();
+        assert_eq!(Icmpv4Repr::parse(&icmp, &ChecksumCapabilities::default()), Ok(Icmpv4Repr::EchoReply { ident: 7, seq_no: 9, data: payload }));
+
+        // A reply is not answered, and neither is a request that was damaged on its way.
+        assert_eq!(echo_reply(&packet(Icmpv4Repr::EchoReply { ident: 7, seq_no: 9, data: payload })), None);
+        let mut damaged = request.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert_eq!(echo_reply(&damaged), None);
+        assert_eq!(echo_reply(&request[..10]), None);
+    }
+}

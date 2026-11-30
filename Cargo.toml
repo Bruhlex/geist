@@ -61,8 +61,11 @@ md-5 = "0.10"
 boringtun = { version = "=0.7.1", default-features = false }
 # smoltcp (0BSD): TCP/IP. Only what a tunnel of IPv4 packets needs: no Ethernet, no raw
 # sockets or TUN/TAP (`phy-*`), no IPv6 (not routed in this stage). `async` is the wakers on
-# sockets; `proto-ipv4-fragmentation` reassembles what a peer sends in fragments.
-smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv4-fragmentation", "socket-tcp", "async"] }
+# sockets; `proto-ipv4-fragmentation` reassembles what a peer sends in fragments;
+# `assembler-max-segment-count-32` lets a socket keep 32 runs of out-of-order data (the
+# default is 4, and what does not fit is thrown away and must be sent again: on a path that
+# loses and reorders packets that turns one loss into many).
+smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv4-fragmentation", "socket-tcp", "async", "assembler-max-segment-count-32"] }
 
 # Disk is tight on the team's machines and BoringSSL is a large build: no debug info for
 # dependencies, line tables only for our own code (enough for backtraces).

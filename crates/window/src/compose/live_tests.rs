@@ -87,6 +87,7 @@ fn config(dir: &Path) -> Config {
         bridge: None,
         rules: None,
         breakpoint_timeout: None,
+        wireguard: None,
     }
 }
 

@@ -1,5 +1,7 @@
-//! WireGuard capture: the endpoint (stage 5, task 1). The "phone" is a second WireGuard
-//! endpoint in this process ([`wgpeer`]); nothing leaves loopback.
+//! WireGuard capture (stage 5): the endpoint (task 1), and the network stack behind it with
+//! the hand-over to the proxy (task 2). The "phone" is a second WireGuard endpoint in this
+//! process, with a TCP/IP stack of its own ([`wgpeer`]); nothing leaves loopback, and the
+//! "sites" are servers on 127.0.0.1.
 
 mod common;
 #[path = "common/wgpeer.rs"]
@@ -358,4 +360,705 @@ async fn a_profile_parses_back_to_the_peer_it_was_made_for() {
     assert_eq!(round_trip(&mut server, &mut phone, 1).await, peer.id());
     let (src, _, dst, _, payload) = udp_of(&udp_packet(profile.address, 1, SITE, 2, b"x"));
     assert_eq!((src, dst, payload), (peer.address, SITE, b"x".to_vec()));
+}
+
+// ---------------------------------------------------------------------------------------
+// Task 2: the network stack and the hand-over.
+
+use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use wgpeer::{DEFAULT_MTU, Phone, PhoneStream, Shim, Weather};
+use geist_core::{Config, LocalTargets};
+
+/// A proxy with a WireGuard endpoint, and one peer, "iPhone".
+struct Tunnel {
+    proxy: common::TestProxy,
+    peers: Peers,
+    /// Where the endpoint listens.
+    addr: SocketAddr,
+}
+
+impl Tunnel {
+    /// The sites of these tests are on 127.0.0.1, which a peer is refused by default:
+    /// local targets are allowed here, and the test of the rule switches that off again.
+    async fn start(configure: impl FnOnce(&mut Config)) -> Tunnel {
+        let proxy = common::start_proxy(|cfg| {
+            cfg.wireguard = Some(WgConfig { listen: "127.0.0.1:0".parse().unwrap(), state: cfg.ca_dir.join("wireguard.json") });
+            cfg.local_targets = LocalTargets::Always;
+            configure(cfg);
+        })
+        .await;
+        let stack = proxy.running().wireguard().expect("WireGuard was asked for");
+        let (peers, addr) = (stack.monitor().peers().clone(), stack.monitor().addr());
+        peers.add("iPhone").unwrap();
+        Tunnel { proxy, peers, addr }
+    }
+
+    fn stack(&self) -> Arc<geist_core::wg::Stack> {
+        self.proxy.running().wireguard().unwrap()
+    }
+
+    /// The phone that scanned the profile of `name`, reaching the server at `via`.
+    async fn phone_via(&self, name: &str, via: SocketAddr, mtu: usize) -> Phone {
+        Phone::join(&Profile::parse(&self.peers.profile(name, &via.to_string()).unwrap()), mtu).await
+    }
+
+    async fn phone(&self) -> Phone {
+        self.phone_via("iPhone", self.addr, DEFAULT_MTU).await
+    }
+
+    /// The lines of the index that are of `kind`, as they are now.
+    fn lines(&self, kind: &str) -> Vec<serde_json::Value> {
+        let index = std::fs::read_to_string(self.proxy.session_dir().join("index.jsonl")).unwrap();
+        index.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).filter(|line| line["kind"] == kind).collect()
+    }
+
+    /// Waits until `said` is true of the stack's counters.
+    async fn stats(&self, said: impl Fn(&geist_core::wg::StackStats) -> bool) -> geist_core::wg::StackStats {
+        for _ in 0..250 {
+            let stats = self.stack().stats();
+            if said(&stats) {
+                return stats;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the stack's counters never said what was expected: {:?}", self.stack().stats());
+    }
+}
+
+/// One HTTP/1 request on a connection, and its response.
+async fn http_get<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(io: IO, host: &str, path: &str) -> common::RawResponse {
+    let mut io = BufReader::new(io);
+    io.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    tokio::time::timeout(LONG * 4, common::read_response(&mut io, "GET")).await.expect("no response through the tunnel").unwrap()
+}
+
+/// A "site" that is not HTTP: it sends `down` to whoever connects, expects as many bytes
+/// as `up` back, and reports what it got.
+async fn raw_site(down: Vec<u8>, up_len: usize) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (got, arriving) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (down, got) = (down.clone(), got.clone());
+            tokio::spawn(async move {
+                let (mut r, mut w) = tcp.into_split();
+                let sending = tokio::spawn(async move {
+                    let _ = w.write_all(&down).await;
+                    w
+                });
+                let mut up = vec![0u8; up_len];
+                let read = r.read_exact(&mut up).await;
+                let _ = got.send(if read.is_ok() { up } else { Vec::new() });
+                // Open until the other side closes.
+                let _w = sending.await;
+                let _ = r.read(&mut [0u8; 1]).await;
+            });
+        }
+    });
+    (addr, arriving)
+}
+
+/// Sends `up` and reads `down_len` bytes, both at once, as two apps' worth of traffic.
+async fn both_ways(stream: PhoneStream, up: Vec<u8>, down_len: usize) -> (Vec<u8>, PhoneStream) {
+    let (mut r, mut w) = tokio::io::split(stream);
+    let sending = tokio::spawn(async move {
+        w.write_all(&up).await.unwrap();
+        w
+    });
+    let mut down = vec![0u8; down_len];
+    r.read_exact(&mut down).await.unwrap();
+    let w = sending.await.unwrap();
+    (down, r.unsplit(w))
+}
+
+/// Bytes that are the same on every run and are not the start of TLS or of HTTP.
+fn payload(len: usize, salt: u8) -> Vec<u8> {
+    let mut bytes = common::noise(len);
+    bytes.iter_mut().for_each(|b| *b = b.wrapping_add(salt));
+    bytes[0] = 0;
+    bytes
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_http_request_through_the_tunnel_is_recorded() {
+    let origin = common::origin_raw_h1();
+    let tunnel = Tunnel::start(|_| {}).await;
+    let phone = tunnel.phone().await;
+
+    // The app knows nothing of a proxy: it connects to the site's address and asks.
+    let stream = phone.connect(origin.addr).await;
+    let res = http_get(stream, "site.test", "/hello").await;
+    assert_eq!((res.status, &res.body[..]), (200, &b"ok"[..]));
+
+    let entries = tunnel.proxy.entries(1).await;
+    let line = &entries[0].json;
+    assert_eq!((line["kind"].as_str(), line["status"].as_u64(), line["method"].as_str()), (Some("http"), Some(200), Some("GET")), "{line}");
+    assert_eq!(line["url"], origin.url("/hello").as_str());
+    // The client is the phone, by its address in the tunnel.
+    assert!(line["client"].as_str().unwrap().starts_with(&format!("{}:", phone.address)), "{line}");
+    let seen = origin.seen();
+    assert_eq!((seen.len(), seen[0].target.as_str(), seen[0].header("host")), (1, "/hello", Some(&b"site.test"[..])));
+    assert_eq!(tunnel.stack().stats().tcp_accepted, 1);
+    assert_eq!(phone.handshakes(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_https_request_through_the_tunnel_is_intercepted_and_recorded() {
+    let origin = common::origin_tls(&["http/1.1"]);
+    let tunnel = Tunnel::start(|cfg| cfg.upstream.extra_roots_pem = Some(origin.root_pem.clone())).await;
+    let phone = tunnel.phone().await;
+
+    // The device trusts the proxy's CA and nothing else: the certificate it is shown for
+    // `localhost` is the proxy's.
+    let stream = phone.connect(origin.addr).await;
+    let tls = common::tls_connect(stream, &tunnel.proxy.ca_pem(), "localhost", &["http/1.1"]).await.expect("the proxy did not terminate TLS");
+    let res = http_get(tls, "localhost", "/secure").await;
+    assert_eq!((res.status, &res.body[..]), (200, &b"ok"[..]));
+
+    let entries = tunnel.proxy.entries(1).await;
+    let line = &entries[0].json;
+    assert_eq!((line["kind"].as_str(), line["status"].as_u64()), (Some("http"), Some(200)), "{line}");
+    // Named by the ClientHello, sent to the address the device chose.
+    assert_eq!(line["url"], format!("https://localhost:{}/secure", origin.addr.port()).as_str());
+    assert_eq!(line["host"], "localhost");
+    assert_eq!(origin.seen()[0].target, "/secure");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passthrough_host_is_tunnelled() {
+    let origin = common::origin_tls(&["http/1.1"]);
+    let tunnel = Tunnel::start(|cfg| cfg.passthrough = vec!["localhost".to_string()]).await;
+    let phone = tunnel.phone().await;
+
+    // The device trusts the site's own CA and not the proxy's: only the site's own
+    // certificate gets this handshake through.
+    let stream = phone.connect(origin.addr).await;
+    let tls = common::tls_connect(stream, &origin.root_pem, "localhost", &["http/1.1"]).await.expect("the tunnel was not passed through");
+    let res = http_get(tls, "localhost", "/pinned").await;
+    assert_eq!(res.status, 200);
+    assert_eq!(origin.seen()[0].target, "/pinned");
+
+    let entries = tunnel.proxy.entries(1).await;
+    let line = &entries[0].json;
+    assert_eq!((line["kind"].as_str(), line["reason"].as_str()), (Some("tunnel"), Some("passthrough")), "{line}");
+    assert_eq!(line["host"], origin.addr.to_string().as_str());
+    assert!(line["up_bytes"].as_u64().unwrap() > 0 && line["down_bytes"].as_u64().unwrap() > 0, "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_survive_loss_reordering_and_duplication() {
+    const MIB: usize = 1024 * 1024;
+    let (up, down) = (payload(MIB, 1), payload(MIB, 2));
+    let (site, mut got) = raw_site(down.clone(), MIB).await;
+    let tunnel = Tunnel::start(|_| {}).await;
+    // 5 % lost, 5 % twice, and what is held back arrives up to three datagrams late —
+    // each way, from the first handshake message on.
+    // The same seed is the same decisions on every run; another can be tried by hand.
+    let seed = std::env::var("GEIST_WG_SEED").ok().and_then(|seed| seed.parse().ok()).unwrap_or(0x5eed_0001);
+    let shim = Shim::start(tunnel.addr, Weather { seed, loss: 50, duplication: 50, reordering: 50, largest: None }).await;
+    let phone = tunnel.phone_via("iPhone", shim.addr, DEFAULT_MTU).await;
+
+    // One megabyte down, then one up, as a large response and a large request are: one
+    // way at a time. (Both at once would be a test of something else. The TCP of the
+    // stack in use counts only ACKs without data as duplicates, so with bulk data both
+    // ways at once no loss is ever repaired before a retransmission timeout of a second
+    // or more: correct, and minutes long.)
+    let mut stream = phone.connect_within(site, Duration::from_secs(60)).await.expect("no connection through the bad network");
+    stream.write_all(&up[..16]).await.unwrap();
+    let mut arrived = vec![0u8; MIB];
+    tokio::time::timeout(Duration::from_secs(240), stream.read_exact(&mut arrived)).await.expect("the download stalled").unwrap();
+    assert!(arrived == down, "what the site sent did not arrive whole and in order");
+    tokio::time::timeout(Duration::from_secs(240), stream.write_all(&up[16..])).await.expect("the upload stalled").unwrap();
+    let at_site = tokio::time::timeout(Duration::from_secs(240), got.recv()).await.expect("the upload stalled").unwrap();
+    assert!(at_site == up, "what the phone sent did not arrive whole and in order ({} bytes)", at_site.len());
+    drop(stream);
+
+    // The network was as bad as it was meant to be.
+    let count = |n: &std::sync::atomic::AtomicU64| n.load(Ordering::Relaxed);
+    let (passed, lost, duplicated, reordered) = (count(&shim.stats.passed), count(&shim.stats.lost), count(&shim.stats.duplicated), count(&shim.stats.reordered));
+    assert!(passed > 1500 && lost > 30 && duplicated > 30 && reordered > 30, "passed {passed}, lost {lost}, duplicated {duplicated}, reordered {reordered}");
+    // What WireGuard was shown twice it dropped; nothing else was wrong with any datagram.
+    let dropped = tunnel.stack().monitor().dropped();
+    assert!(dropped.replayed > 0 && dropped.total() == dropped.replayed, "{dropped:?}");
+    // And the tunnel's record is of all of it. (It is written when the connection has
+    // ended, and on this network the closing takes its time too: a FIN that is lost is
+    // sent again after a second, then two, then four.)
+    let mut lines = Vec::new();
+    for _ in 0..1200 {
+        lines = tunnel.lines("tunnel");
+        if !lines.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(lines.len(), 1, "the tunnel did not end: {lines:?}");
+    let line = &lines[0];
+    assert_eq!((line["up_bytes"].as_u64(), line["down_bytes"].as_u64()), (Some(MIB as u64), Some(MIB as u64)), "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_transfers_work_at_a_small_path_mtu() {
+    const LEN: usize = 768 * 1024;
+    let (up, down) = (payload(LEN, 3), payload(LEN, 4));
+    let (site, mut got) = raw_site(down.clone(), LEN).await;
+    let tunnel = Tunnel::start(|_| {}).await;
+    // A path that carries IP packets of 1340 bytes and no longer (a WireGuard datagram of
+    // 1312: the proxy's tunnel MTU of 1280 and WireGuard's 32), while the phone's
+    // interface has the default MTU of 1420 and would fill it: 1452 bytes a datagram.
+    let largest = geist_core::wg::TUNNEL_MTU + 32;
+    let shim = Shim::start(tunnel.addr, Weather { largest: Some(largest), ..Weather::default() }).await;
+    let phone = tunnel.phone_via("iPhone", shim.addr, DEFAULT_MTU).await;
+
+    let stream = phone.connect(site).await;
+    let (arrived, stream) = tokio::time::timeout(Duration::from_secs(60), both_ways(stream, up.clone(), LEN)).await.expect("the transfer stalled: segments longer than the path carries");
+    assert!(arrived == down, "the download did not arrive whole");
+    let at_site = tokio::time::timeout(Duration::from_secs(60), got.recv()).await.expect("the upload stalled").unwrap();
+    assert!(at_site == up, "the upload did not arrive whole");
+    drop(stream);
+    // Not one datagram was too long for the path, either way: the phone was told the
+    // segment size in the proxy's SYN-ACK and kept to it, and so did the proxy.
+    assert_eq!(shim.stats.too_long.load(Ordering::Relaxed), 0);
+    assert!(shim.stats.passed.load(Ordering::Relaxed) > 1000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_cannot_take_all_connection_slots() {
+    let origin = common::origin_raw_h1();
+    let (site, _got) = raw_site(Vec::new(), 1).await;
+    // Six places in all: a peer's share is three. (One of the six is the listener's own,
+    // as ever: it holds the place of the client it will accept next.)
+    let tunnel = Tunnel::start(|cfg| cfg.limits.max_connections = 6).await;
+    let phone = tunnel.phone().await;
+    let local_client = || async {
+        let request = format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", origin.url("/local"), origin.authority());
+        tokio::time::timeout(LONG, common::raw_exchange(tunnel.proxy.addr, "GET", request.as_bytes())).await.expect("a client of the proxy's own port was not served").status
+    };
+
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(phone.connect(site).await);
+    }
+    // The fourth gets no answer, however often its SYN is sent: not a refusal, a wait.
+    let fourth = phone.connect_within(site, Duration::from_millis(1500)).await;
+    assert_eq!(fourth.err().map(|e| e.kind()), Some(std::io::ErrorKind::TimedOut));
+    let stats = tunnel.stats(|s| s.tcp_waiting >= 1).await;
+    assert_eq!((stats.tcp_accepted, tunnel.stack().connections()), (3, 3), "{stats:?}");
+
+    // The proxy's other clients are served meanwhile: the other places are theirs to take.
+    for _ in 0..3 {
+        assert_eq!(local_client().await, 200);
+    }
+    // A second device has its own share, as far as there are places…
+    tunnel.peers.add("iPad").unwrap();
+    let tablet = tunnel.phone_via("iPad", tunnel.addr, DEFAULT_MTU).await;
+    held.push(tablet.connect(site).await);
+    held.push(tablet.connect(site).await);
+    // …and with that the proxy is full: the limit holds for all peers together, and the
+    // listener's place is not theirs.
+    assert_eq!(tablet.connect_within(site, Duration::from_millis(1500)).await.err().map(|e| e.kind()), Some(std::io::ErrorKind::TimedOut));
+    assert_eq!(tunnel.stack().connections(), 5);
+    assert_eq!(local_client().await, 200);
+
+    // A place that is given back is taken by the next connection that asks.
+    held.remove(0);
+    let again = phone.connect_within(site, Duration::from_secs(20)).await.expect("a place that was given back was not given again");
+    assert_eq!(tunnel.stack().stats().tcp_accepted, 6);
+    drop((held, again));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_syn_flood_takes_its_peers_share_and_no_more_and_is_cleared_away() {
+    let origin = common::origin_raw_h1();
+    // Eight places: a peer's share is four. A connection may stay half open for half a second.
+    let tunnel = Tunnel::start(|cfg| {
+        cfg.limits.max_connections = 8;
+        cfg.limits.handshake = Duration::from_millis(500);
+    })
+    .await;
+    // A device that sends SYNs and never goes on with any of them: a link without a
+    // TCP/IP stack, so that nothing answers what the proxy sends back.
+    let mut flooder = Link::new(&Profile::parse(&tunnel.peers.profile("iPhone", &tunnel.addr.to_string()).unwrap())).await;
+    // First a SYN that is damaged: it is not answered, and nothing is left listening in
+    // its name for somebody else's SYN to the same address.
+    let mut damaged = wgpeer::syn_packet(flooder.address, 9_999, SITE, 443);
+    *damaged.last_mut().unwrap() ^= 0xff;
+    flooder.send_ip(&damaged).await;
+    flooder.until_handshakes(1).await;
+    assert_eq!(flooder.recv_ip(SHORT).await, None, "a SYN with a wrong checksum was answered");
+    assert_eq!(tunnel.stack().connections(), 0, "a socket was left behind for a SYN that was not taken");
+    for port in 0..200u16 {
+        flooder.send_ip(&wgpeer::syn_packet(flooder.address, 10_000 + port, SITE, 443)).await;
+    }
+    // Four of them have a socket, each answered with a SYN-ACK; the rest are not answered.
+    let stats = tunnel.stats(|s| s.tcp_waiting == 196).await;
+    assert_eq!((stats.tcp_accepted, tunnel.stack().connections()), (0, 4), "{stats:?}");
+    let mut answered = 0;
+    while let Some(packet) = flooder.recv_ip(SHORT / 3).await {
+        let ip = smoltcp::wire::Ipv4Packet::new_checked(&packet[..]).unwrap();
+        let tcp = smoltcp::wire::TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(tcp.syn() && tcp.ack() && ip.src_addr() == SITE && tcp.src_port() == 443, "not a SYN-ACK from the site's address");
+        // The segment size the device is told: the tunnel's MTU less the two headers.
+        assert_eq!(tcp.options().first().copied(), Some(2), "the SYN-ACK does not begin with its MSS option");
+        assert_eq!(usize::from(u16::from_be_bytes([tcp.options()[2], tcp.options()[3]])), geist_core::wg::TUNNEL_MTU - 40);
+        answered += 1;
+    }
+    assert_eq!(answered, 4);
+    // Everybody else is served as if nothing were happening.
+    let request = format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", origin.url("/meanwhile"), origin.authority());
+    assert_eq!(common::raw_exchange(tunnel.proxy.addr, "GET", request.as_bytes()).await.status, 200);
+    // The half-open connections are given up, and their places are free again.
+    let stats = tunnel.stats(|s| s.tcp_half_open_ended == 4).await;
+    assert_eq!(stats.tcp_accepted, 0);
+    for _ in 0..100 {
+        if tunnel.stack().connections() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(tunnel.stack().connections(), 0);
+    assert!(tunnel.proxy.entries(1).await[0].line.contains("/meanwhile"), "a connection that never came up left a record");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_targets_are_refused_to_a_peer_by_default() {
+    let origin = common::origin_raw_h1();
+    let (site, mut got) = raw_site(b"secret".to_vec(), 4).await;
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(echo_addr) = echo.local_addr().unwrap() else { unreachable!() };
+    // The default: local targets only for clients on this machine. A peer is not one,
+    // wherever its packets come from.
+    let tunnel = Tunnel::start(|cfg| cfg.local_targets = LocalTargets::default()).await;
+    let phone = tunnel.phone().await;
+
+    // HTTP to this machine's own service: answered by the proxy, not sent on.
+    let res = http_get(phone.connect(origin.addr).await, "localhost", "/admin").await;
+    assert_eq!(res.status, 403, "{}", res.head);
+    // Something that is not HTTP: the tunnel is not opened.
+    let mut stream = phone.connect(site).await;
+    stream.write_all(b"\0hey").await.unwrap();
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(LONG, stream.read_to_end(&mut rest)).await.expect("the refused tunnel stayed open");
+    assert!(rest.is_empty(), "a peer read {rest:?} from a service on this machine's loopback");
+    // UDP: dropped.
+    phone.udp_send(4000, echo_addr, b"hello");
+    tunnel.stats(|s| s.udp_dropped == 1 && s.udp_flows == 0).await;
+
+    let entries = tunnel.proxy.entries(2).await;
+    assert!(entries.iter().all(|e| e.line.contains("local target refused")), "{entries:#?}");
+    assert_eq!(origin.connections(), 0, "the proxy connected to the local service for a peer");
+    assert!(got.try_recv().is_err(), "the proxy connected to the local service for a peer");
+    let mut buf = [0u8; 16];
+    assert!(tokio::time::timeout(SHORT, echo.recv_from(&mut buf)).await.is_err(), "a peer's datagram reached a local service");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn udp_is_forwarded_and_counted() {
+    // A UDP "site" that answers every datagram with itself, reversed; a long one with
+    // three thousand bytes.
+    let site = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(site_addr) = site.local_addr().unwrap() else { unreachable!() };
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        while let Ok((len, from)) = site.recv_from(&mut buf).await {
+            let answer: Vec<u8> = if &buf[..len] == b"long" { payload(3000, 9) } else { buf[..len].iter().rev().copied().collect() };
+            let _ = site.send_to(&answer, from).await;
+        }
+    });
+    let tunnel = Tunnel::start(|_| {}).await;
+    let phone = tunnel.phone().await;
+
+    for (n, text) in [&b"one"[..], b"two", b"three"].into_iter().enumerate() {
+        phone.udp_send(5000, site_addr, text);
+        let answer = phone.recv_other(LONG).await.unwrap_or_else(|| panic!("no answer to datagram {n}"));
+        // The answer comes from the site's address to the port the app sent from, untouched.
+        let (from, from_port, to, to_port, got) = udp_of(&answer);
+        assert_eq!((from, from_port, to, to_port), (*site_addr.ip(), site_addr.port(), phone.address, 5000));
+        assert_eq!(got, text.iter().rev().copied().collect::<Vec<u8>>());
+    }
+    // Another port of the app's is another flow.
+    phone.udp_send(5001, site_addr, b"other");
+    assert_eq!(udp_of(&phone.recv_other(LONG).await.expect("no answer on the second flow")).3, 5001);
+    // An answer longer than a packet of the tunnel arrives in fragments that fit it.
+    phone.udp_send(5000, site_addr, b"long");
+    let mut whole = Vec::new();
+    loop {
+        let piece = phone.recv_other(LONG).await.expect("a fragment is missing");
+        assert!(piece.len() <= geist_core::wg::TUNNEL_MTU, "a packet of {} bytes", piece.len());
+        let ip = smoltcp::wire::Ipv4Packet::new_checked(&piece[..]).unwrap();
+        assert_eq!(usize::from(ip.frag_offset()), whole.len());
+        whole.extend_from_slice(ip.payload());
+        if !ip.more_frags() {
+            break;
+        }
+    }
+    assert!(whole[8..] == payload(3000, 9)[..], "the long answer did not arrive whole");
+
+    // To the tunnel's own network nothing is forwarded, and the server answers a ping.
+    phone.udp_send(5002, SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 9), 9), b"nobody");
+    let stats = tunnel.stats(|s| s.udp_dropped == 1).await;
+    assert_eq!(stats.udp_flows, 2, "{stats:?}");
+
+    // While the flows are open the index has nothing of them; they say what they carried
+    // when they end — after thirty silent seconds, or, as here, when the proxy stops.
+    assert!(tunnel.lines("udp").is_empty());
+    let dir = tunnel.proxy.session_dir();
+    let mut tunnel = tunnel;
+    tunnel.proxy.running.take().unwrap().stop().await;
+    let index = std::fs::read_to_string(dir.join("index.jsonl")).unwrap();
+    let mut lines: Vec<serde_json::Value> = index.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).filter(|l| l["kind"] == "udp").collect();
+    lines.sort_by_key(|l| l["packets_out"].as_u64());
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let numbers = |l: &serde_json::Value| (l["packets_out"].as_u64().unwrap(), l["packets_in"].as_u64().unwrap(), l["bytes_out"].as_u64().unwrap(), l["bytes_in"].as_u64().unwrap());
+    assert_eq!((numbers(&lines[0]), numbers(&lines[1])), ((1, 1, 5, 5), (4, 4, 15, 3011)));
+    for line in &lines {
+        assert_eq!(line.as_object().unwrap().keys().collect::<Vec<_>>(), ["kind", "t", "peer", "dst", "packets_out", "packets_in", "bytes_out", "bytes_in"]);
+        assert_eq!((line["peer"].as_str(), line["dst"].as_str()), (Some("iPhone"), Some(site_addr.to_string().as_str())));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_answers_a_ping_and_refuses_the_rest_of_its_network() {
+    let tunnel = Tunnel::start(|_| {}).await;
+    let phone = tunnel.phone().await;
+    // An echo request to the server's address comes back as its reply.
+    let echo = |to: Ipv4Addr| {
+        let icmp = smoltcp::wire::Icmpv4Repr::EchoRequest { ident: 1, seq_no: 2, data: b"ping" };
+        let ip = smoltcp::wire::Ipv4Repr { src_addr: phone.address, dst_addr: to, next_header: smoltcp::wire::IpProtocol::Icmp, payload_len: icmp.buffer_len(), hop_limit: 64 };
+        let mut bytes = vec![0u8; ip.buffer_len() + icmp.buffer_len()];
+        ip.emit(&mut smoltcp::wire::Ipv4Packet::new_unchecked(&mut bytes[..]), &Default::default());
+        icmp.emit(&mut smoltcp::wire::Icmpv4Packet::new_unchecked(&mut bytes[ip.buffer_len()..]), &Default::default());
+        bytes
+    };
+    phone.send_ip(echo(Ipv4Addr::new(10, 77, 0, 1)));
+    let reply = phone.recv_other(LONG).await.expect("the server did not answer a ping");
+    let ip = smoltcp::wire::Ipv4Packet::new_checked(&reply[..]).unwrap();
+    assert_eq!((ip.src_addr(), ip.dst_addr()), (Ipv4Addr::new(10, 77, 0, 1), phone.address));
+    let icmp = smoltcp::wire::Icmpv4Packet::new_checked(ip.payload()).unwrap();
+    assert_eq!(smoltcp::wire::Icmpv4Repr::parse(&icmp, &Default::default()), Ok(smoltcp::wire::Icmpv4Repr::EchoReply { ident: 1, seq_no: 2, data: b"ping" }));
+    // A ping to anywhere else is nobody's to answer.
+    phone.send_ip(echo(SITE));
+    assert_eq!(phone.recv_other(SHORT).await, None);
+    let stats = tunnel.stats(|s| s.dropped == 1).await;
+    assert_eq!(stats.icmp_answered, 1);
+
+    // TCP to the tunnel's own network — the server's address or another peer's — is
+    // refused at once: it is not a way to this machine's real network, where such an
+    // address may be somebody's.
+    for to in ["10.77.0.1:80", "10.77.0.3:22"] {
+        let refused = phone.connect_within(to.parse().unwrap(), LONG).await;
+        assert_eq!(refused.err().map(|e| e.kind()), Some(std::io::ErrorKind::ConnectionRefused), "{to}");
+    }
+    let stats = tunnel.stack().stats();
+    assert_eq!((stats.tcp_refused, stats.tcp_accepted, tunnel.stack().connections()), (2, 0, 0), "{stats:?}");
+    assert!(tunnel.proxy.entries(0).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_connection_record_says_which_peer() {
+    let origin = common::origin_tls(&["http/1.1"]);
+    let mut control = std::path::PathBuf::new();
+    let tunnel = Tunnel::start(|cfg| {
+        cfg.upstream.extra_roots_pem = Some(origin.root_pem.clone());
+        control = cfg.ca_dir.parent().unwrap().join("c.sock");
+        cfg.control = geist_core::Control::At(control.clone());
+    })
+    .await;
+    let phone = tunnel.phone().await;
+    let tls = common::tls_connect(phone.connect(origin.addr).await, &tunnel.proxy.ca_pem(), "localhost", &["http/1.1"]).await.unwrap();
+    assert_eq!(http_get(tls, "localhost", "/who").await.status, 200);
+    tunnel.proxy.entries(1).await;
+
+    // The record: the phone's tunnel address as the client, the peer by name, no process.
+    let dir = tunnel.proxy.session_dir();
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("raw/conn/000001.json")).unwrap()).unwrap();
+    assert_eq!(record["via"], serde_json::json!({"kind": "wireguard", "peer": "iPhone"}), "{record}");
+    assert!(record["client"].as_str().unwrap().starts_with("10.77.0.2:"), "{record}");
+    assert_eq!(record["process"], serde_json::Value::Null);
+    assert_eq!((record["target"].as_str(), record["intercepted"].as_bool()), (Some(origin.addr.to_string().as_str()), Some(true)));
+    // The `conn` line of the index says the same.
+    let mut lines = Vec::new();
+    for _ in 0..100 {
+        lines = tunnel.lines("conn");
+        if !lines.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["via"], serde_json::json!({"kind": "wireguard", "peer": "iPhone"}), "{}", lines[0]);
+    assert_eq!((lines[0]["client"].as_str(), lines[0]["process"].is_null(), lines[0]["host"].as_str()), (record["client"].as_str(), true, Some("localhost")));
+    // And the text, for people.
+    let text = std::fs::read_to_string(dir.join("tls/000001.txt")).unwrap();
+    assert!(text.lines().next().unwrap().contains("via wireguard (iPhone)"), "{text}");
+    // The exchange names its connection as every exchange does.
+    let entries = tunnel.proxy.entries(1).await;
+    assert_eq!(entries[0].json["conn"], 1);
+
+    // A client of the proxy's own port is recorded as before: how it came is a word, and
+    // its `conn` line says nothing of it.
+    let client = common::proxied_client(&format!("http://{}", tunnel.proxy.addr), &tunnel.proxy.ca_pem(), false);
+    assert_eq!(client.get(format!("https://localhost:{}/direct", origin.addr.port())).send().await.unwrap().status().as_u16(), 200);
+    tunnel.proxy.entries(2).await;
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("raw/conn/000002.json")).unwrap()).unwrap();
+    assert_eq!(record["via"], "connect");
+
+    // `status` lists the peer with what it carried, and no key of anybody's.
+    let asked = control.clone();
+    let status = tokio::task::spawn_blocking(move || geist_core::control::request(&asked, "status")).await.unwrap().unwrap();
+    let wireguard = &status["wireguard"];
+    assert_eq!(wireguard["addr"], tunnel.addr.to_string().as_str(), "{status}");
+    let peer = &wireguard["peers"][0];
+    assert_eq!(peer.as_object().unwrap().keys().collect::<Vec<_>>(), ["name", "address", "last_handshake", "rx", "tx"]);
+    assert_eq!((peer["name"].as_str(), peer["address"].as_str()), (Some("iPhone"), Some("10.77.0.2")));
+    assert!(peer["rx"].as_u64().unwrap() > 0 && peer["tx"].as_u64().unwrap() > 0, "{peer}");
+    assert!(time::OffsetDateTime::parse(peer["last_handshake"].as_str().unwrap(), &time::format_description::well_known::Rfc3339).is_ok(), "{peer}");
+    let state = std::fs::read_to_string(tunnel.peers.path()).unwrap();
+    let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+    let said = status.to_string();
+    for key in [&state["server"]["private_key"], &state["server"]["public_key"], &state["peers"][0]["private_key"], &state["peers"][0]["public_key"]] {
+        assert!(!said.contains(key.as_str().unwrap()), "a key in {said}");
+    }
+    // A peer that never joined is listed without a handshake; a proxy without WireGuard
+    // says null.
+    tunnel.peers.add("iPad").unwrap();
+    let asked = control.clone();
+    let status = tokio::task::spawn_blocking(move || geist_core::control::request(&asked, "status")).await.unwrap().unwrap();
+    assert_eq!(status["wireguard"]["peers"][1], serde_json::json!({"name": "iPad", "address": "10.77.0.3", "last_handshake": null, "rx": 0, "tx": 0}));
+    let mut plain_control = std::path::PathBuf::new();
+    let plain = common::start_proxy(|cfg| {
+        plain_control = cfg.ca_dir.parent().unwrap().join("c.sock");
+        cfg.control = geist_core::Control::At(plain_control.clone());
+    })
+    .await;
+    assert!(plain.running().wireguard().is_none());
+    let status = tokio::task::spawn_blocking(move || geist_core::control::request(&plain_control, "status")).await.unwrap().unwrap();
+    assert_eq!(status["wireguard"], serde_json::Value::Null, "{status}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_ends_tunnel_connections_like_any_other() {
+    // A response that begins and does not end, and a tunnel that is open.
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf".to_vec();
+    let gated = common::origin_gated(head, b"/later".to_vec());
+    let (site, _got) = raw_site(b"\0hello".to_vec(), 1_000_000).await;
+    let mut tunnel = Tunnel::start(|_| {}).await;
+    let phone = tunnel.phone().await;
+
+    let mut exchange = phone.connect(gated.addr).await;
+    exchange.write_all(b"GET /slow HTTP/1.1\r\nHost: slow.test\r\n\r\n").await.unwrap();
+    let mut begun = Vec::new();
+    while !begun.ends_with(b"\r\n\r\nhalf") {
+        let byte = tokio::time::timeout(LONG, exchange.read_u8()).await.expect("the response did not begin").unwrap();
+        begun.push(byte);
+    }
+    let mut open = phone.connect(site).await;
+    open.write_all(b"\0hi").await.unwrap();
+    let mut hello = [0u8; 6];
+    tokio::time::timeout(LONG, open.read_exact(&mut hello)).await.expect("the tunnel did not open").unwrap();
+
+    let dir = tunnel.proxy.session_dir();
+    let began = std::time::Instant::now();
+    tokio::time::timeout(LONG, tunnel.proxy.running.take().unwrap().stop()).await.expect("the stop waited for a peer's connections");
+    assert!(began.elapsed() < Duration::from_secs(3), "the stop took {:?}", began.elapsed());
+
+    // The device learns of it at once: both connections are reset, not left to time out.
+    for (name, stream) in [("exchange", &mut exchange), ("tunnel", &mut open)] {
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest)).await.unwrap_or_else(|_| panic!("the {name}'s connection was left open"));
+        assert_eq!(ended.err().map(|e| e.kind()), Some(std::io::ErrorKind::ConnectionReset), "{name}: read {rest:?}");
+    }
+    // What was in flight is recorded as what it was: an exchange that did not end, and a
+    // tunnel with what had passed.
+    let entries = geist_core::session::Session::open(&dir).unwrap().entries().unwrap();
+    assert_eq!(entries.len(), 2, "{entries:#?}");
+    let exchange = entries.iter().find(|e| e.kind == "http").expect("no exchange in the index");
+    assert!(exchange.json["incomplete"] == true || exchange.json["unfinished"] == true, "{}", exchange.line);
+    let passed = entries.iter().find(|e| e.kind == "tunnel").expect("no tunnel in the index");
+    assert_eq!((passed.json["up_bytes"].as_u64(), passed.json["down_bytes"].as_u64()), (Some(3), Some(6)), "{}", passed.line);
+    // Nothing answers on the port any more.
+    let late = Link::new(&Profile::parse(&tunnel.peers.profile("iPhone", &tunnel.addr.to_string()).unwrap())).await;
+    late.raw_send(&[1, 0, 0, 0]).await;
+    assert!(TcpStream::connect(tunnel.proxy.addr).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tcp_stream_survives_roaming_rekeying_and_ends_when_its_peer_is_removed() {
+    const LEN: usize = 256 * 1024;
+    let (up, down) = (payload(LEN, 5), payload(LEN, 6));
+    let (site, mut got) = raw_site(down.clone(), LEN).await;
+    let tunnel = Tunnel::start(|_| {}).await;
+    let phone = tunnel.phone().await;
+    let stream = phone.connect(site).await;
+
+    // In the middle of the transfer the phone has another address, and then new keys.
+    let (mut r, mut w) = tokio::io::split(stream);
+    let sending = tokio::spawn(async move {
+        for piece in up.chunks(LEN / 8) {
+            w.write_all(piece).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        (w, up)
+    });
+    let mut arrived = vec![0u8; LEN];
+    r.read_exact(&mut arrived[..LEN / 4]).await.unwrap();
+    phone.rebind();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    phone.rekey();
+    tokio::time::timeout(LONG * 4, r.read_exact(&mut arrived[LEN / 4..])).await.expect("the download did not go on after roaming").unwrap();
+    let (w, up) = tokio::time::timeout(LONG * 4, sending).await.expect("the upload did not go on after roaming").unwrap();
+    assert!(arrived == down);
+    assert!(tokio::time::timeout(LONG * 4, got.recv()).await.unwrap().unwrap() == up);
+    assert_eq!(tunnel.stack().stats().tcp_accepted, 1, "the connection was not the same one throughout");
+    let peer = &tunnel.stack().monitor().stats()[0];
+    assert_eq!(peer.handshakes, 2, "{peer:?}");
+
+    // The peer is removed: within a moment its connection is gone from the proxy.
+    let mut stream = r.unsplit(w);
+    assert!(tunnel.peers.remove("iPhone").unwrap());
+    for _ in 0..200 {
+        if tunnel.stack().connections() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(tunnel.stack().connections(), 0, "a removed peer's connection is still there");
+    // (The phone is told nothing: what it sends from now on is dropped unanswered.)
+    stream.write_all(b"anybody?").await.unwrap();
+    assert!(tokio::time::timeout(SHORT, stream.read(&mut [0u8; 1])).await.is_err());
+    tunnel.proxy.entries(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_only_listens_is_still_found_when_the_peers_change() {
+    // A response that begins, pauses, and goes on: while it pauses the phone has nothing
+    // to send, not even an ACK.
+    let gated = common::origin_gated(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf".to_vec(), b"/later".to_vec());
+    let tunnel = Tunnel::start(|_| {}).await;
+    let phone = tunnel.phone().await;
+    let mut stream = phone.connect(gated.addr).await;
+    stream.write_all(b"GET /slow HTTP/1.1\r\nHost: slow.test\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut begun = Vec::new();
+    while !begun.ends_with(b"\r\n\r\nhalf") {
+        let byte = tokio::time::timeout(LONG, stream.read_u8()).await.expect("the response did not begin").unwrap();
+        begun.push(byte);
+    }
+
+    // Meanwhile another device is added and one is removed, and time passes.
+    tunnel.peers.add("iPad").unwrap();
+    tunnel.peers.add("Pixel").unwrap();
+    assert!(tunnel.peers.remove("iPad").unwrap());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // What the site sends now must find the phone, which has said nothing since.
+    gated.release();
+    let mut rest = Vec::new();
+    tokio::time::timeout(LONG, stream.read_to_end(&mut rest)).await.expect("the rest of the response did not find the phone").unwrap();
+    assert_eq!(rest, b"/later");
+    assert_eq!(tunnel.proxy.entries(1).await[0].json["status"], 200);
 }

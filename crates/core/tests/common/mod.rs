@@ -522,6 +522,7 @@ pub fn test_config(dir: &std::path::Path) -> Config {
         bridge: None,
         rules: None,
         breakpoint_timeout: None,
+        wireguard: None,
     }
 }
 

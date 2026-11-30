@@ -2017,7 +2017,7 @@ fn exchange_line(index_line: &str) -> Option<String> {
             });
         }
         // An exchange is printed once, when it has ended; a connection is not an exchange.
-        "begin" | "conn" | "ws" => return None,
+        "begin" | "conn" | "ws" | "udp" => return None,
         _ => {}
     }
     let status = match number("status") {
@@ -2069,6 +2069,7 @@ fn run(args: RunArgs) -> io::Result<()> {
         bridge: args.bridge.map(|port| bridge::Options::at(api_addr(port))),
         rules: args.rules.clone(),
         breakpoint_timeout: Some(Duration::from_secs(args.breakpoint_timeout)),
+        wireguard: None,
     };
     if let Some(warning) = network_warning(&network, args.allow_local_targets) {
         eprintln!("{warning}");

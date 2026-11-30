@@ -7,17 +7,24 @@
 //! - [`keys`]: the state file (`wireguard.json`: the server's key, each peer's key pair and
 //!   tunnel address) and the profile a device is given.
 //! - [`endpoint`]: the UDP socket, one WireGuard tunnel per peer, and their timers.
+//! - [`stack`]: what the packets become — TCP connections handed to the proxy as if a
+//!   SOCKS client had asked for them ([`tcp`]), UDP forwarded and counted (`udp`).
 //!
 //! The cryptography is `boringtun`'s; nothing of it is written here.
 
 pub mod endpoint;
 pub mod keys;
+pub mod stack;
+pub mod tcp;
+mod udp;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 pub use endpoint::{Dropped, Endpoint, Monitor, PeerId, PeerStats};
 pub use keys::{Peer, Peers};
+pub use stack::Stack;
+pub use tcp::{StackStats, TUNNEL_MTU, WgStream};
 
 /// The port WireGuard is given when none is asked for.
 pub const DEFAULT_PORT: u16 = 51820;

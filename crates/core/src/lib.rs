@@ -142,6 +142,11 @@ pub struct Config {
     /// How long a breakpoint holds an exchange nobody answers before it goes on as it is.
     /// `None`: [`rules::BREAKPOINT_TIMEOUT`].
     pub breakpoint_timeout: Option<Duration>,
+    /// WireGuard capture ([`wg`]): a UDP port devices join as WireGuard peers, all their
+    /// traffic then arriving here. `None` for none. Unlike the other ports this one may
+    /// be on the network — a phone cannot reach a loopback address — and whoever opens it
+    /// there says so first ([`wg::network_warning`]).
+    pub wireguard: Option<wg::WgConfig>,
 }
 
 pub struct Proxy;
@@ -206,6 +211,23 @@ impl Proxy {
             Control::At(path) => Some(path.clone()),
         };
         let control_listener = control.as_deref().map(control::bind).transpose()?;
+        // The WireGuard state is read (or made, with the server's key, when there is none
+        // yet) and its port bound: the last thing that listens.
+        let wireguard = match &cfg.wireguard {
+            Some(wireguard) => {
+                let bound = async { wg::Endpoint::bind(wireguard, wg::Peers::load(&wireguard.state)?).await };
+                match bound.await {
+                    Ok(endpoint) => Some(endpoint),
+                    Err(e) => {
+                        if let Some(path) = &control {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            None => None,
+        };
         let undo_control = || {
             if let Some(path) = &control {
                 let _ = std::fs::remove_file(path);
@@ -267,6 +289,7 @@ impl Proxy {
             rules_setting: std::sync::Mutex::new(()),
             holds,
             bridge,
+            wireguard: std::sync::Mutex::new(None),
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {
@@ -285,6 +308,10 @@ impl Proxy {
         }
         if let Some(listener) = control_listener {
             control::spawn(listener, shared.clone());
+        }
+        if let Some(endpoint) = wireguard {
+            let stack = Arc::new(wg::Stack::start(endpoint, shared.clone()));
+            *shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()) = Some(stack);
         }
         Ok(RunningProxy { shared, api_addr })
     }
@@ -310,6 +337,12 @@ pub(crate) async fn shutdown_then(shared: &Arc<Shared>, last: impl Future<Output
     // exchange — the tasks are ended below, held or not.
     shared.holds.release_all();
     shared.tasks.shutdown().await;
+    // The peers' connections are let go of by now; what is left of them is reset, so that
+    // a device learns at once that the proxy is gone.
+    let wireguard = shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(wireguard) = wireguard {
+        wireguard.stop().await;
+    }
     let api = shared.api.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(api) = api {
         api.stop().await;
@@ -344,6 +377,12 @@ impl RunningProxy {
     /// Where the bridge to the Chrome extension listens, when it was asked for.
     pub fn bridge_addr(&self) -> Option<SocketAddr> {
         self.shared.bridge.as_ref().map(|bridge| bridge.addr())
+    }
+
+    /// The WireGuard endpoint and the stack behind it, when they were asked for: where it
+    /// listens, the peers, the counters.
+    pub fn wireguard(&self) -> Option<Arc<wg::Stack>> {
+        self.shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn session(&self) -> &Arc<Session> {
@@ -436,6 +475,9 @@ impl Drop for RunningProxy {
             return;
         }
         self.shared.tasks.abort();
+        if let Some(wireguard) = self.shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            wireguard.abort();
+        }
         // Dropping the server ends it.
         self.shared.api.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(path) = &self.shared.control {
