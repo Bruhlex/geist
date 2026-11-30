@@ -657,7 +657,7 @@ async fn answer(head: &RequestHead, state: &State, out: &mut Out<'_>) -> Result<
             // powhttp answers 404 for an entry that is no WebSocket; here that is a list
             // without messages, which is what was asked for and is true.
             out.put(b"[").await?;
-            for (i, message) in reader.ws_messages(seq)?.iter().enumerate() {
+            for (i, message) in reader.ws_messages(seq, crate::ws::Keep::VIEW)?.iter().enumerate() {
                 if i > 0 {
                     out.put(b",").await?;
                 }

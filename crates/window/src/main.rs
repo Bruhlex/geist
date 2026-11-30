@@ -13,6 +13,10 @@
 //! session without a window (`--list-scenes` names them).
 
 mod actions;
+mod breakpoint_ui;
+#[cfg(test)]
+mod breakpoint_tests;
+mod breakpoint_view;
 mod compose;
 mod demo;
 mod detail;
@@ -20,11 +24,20 @@ mod feed;
 mod find;
 #[cfg(test)]
 mod find_tests;
+mod layout;
+mod layout_ui;
+#[cfg(test)]
+mod layout_tests;
 mod list;
 mod menu;
 mod model;
+mod parts;
 #[cfg(test)]
 mod model_tests;
+mod rules_ui;
+#[cfg(test)]
+mod rules_tests;
+mod rules_view;
 mod theme;
 mod viewers;
 #[cfg(test)]
@@ -166,9 +179,14 @@ fn open(args: &Args, waker: Waker) -> WinState {
     }
     let control = control_path(args);
     // A proxy that answers there is followed; only when none does is one started.
-    if control::request(&control, "status").is_ok() {
-        let wake = waker.clone();
-        return WinState::attached(&control, move || wake()).unwrap_or_else(|e| WinState::failed(e.to_string()));
+    match control::request(&control, "status") {
+        Ok(_) => {
+            let wake = waker.clone();
+            return WinState::attached(&control, move || wake()).unwrap_or_else(|e| WinState::failed(e.to_string()));
+        }
+        // One is there and says nothing (suspended, stuck): neither followed nor replaced.
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => return WinState::failed(e.to_string()),
+        Err(_) => {}
     }
     own_proxy(args, waker).unwrap_or_else(|e| WinState::failed(format!("the proxy could not be started: {e}")))
 }
@@ -189,8 +207,25 @@ fn setup(s: &mut WinState, waker: Waker) {
     // settings. The real `networksetup` is handed out here and nowhere else: to the window
     // a person sits at, which runs it when "System proxy" is pressed in the menu.
     s.config_dir = Some(default_config_dir());
+    // Where the dividers stood and which columns were shown when the window last closed.
+    s.layout = layout::Layout::load(&default_config_dir());
+    s.layout_dir = Some(default_config_dir());
     s.runners = Some(std::sync::Arc::new(actions::system_runner));
     s.refresh_status();
+    // The proxy's rules, and what its breakpoints hold: asked on workers.
+    s.read_rules();
+    s.read_held();
+}
+
+/// How long quitting may take at most before it gives up on what does not answer.
+const QUIT_WITHIN: Duration = Duration::from_secs(4);
+
+/// The app quits (the window closed, ⌘Q, a logout): the system proxy is put back, the
+/// drafts are written and the window's own proxy is stopped in order ([`WinState::quit`]).
+fn on_quit(s: &mut WinState, _: &mut rune::Tx) {
+    for line in s.quit(QUIT_WITHIN) {
+        eprintln!("geist-window: {line}");
+    }
 }
 
 fn main() {
@@ -216,7 +251,9 @@ fn main() {
         scenes: demo::SCENES,
         ..AppSpec::new("Geist", (1360.0, 820.0), WinState::default, window::view)
     };
-    App::new(spec).run();
+    // The toolkit ends the process when the quit hooks have run and drops nothing: what
+    // must happen when the window closes happens in the hook.
+    App::new(spec).on_quit(on_quit).run();
 }
 
 #[cfg(test)]

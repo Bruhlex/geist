@@ -13,7 +13,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use geist_core::http1::Header;
@@ -76,6 +76,9 @@ pub struct Search {
     hits: Option<Receiver<Hit>>,
     cancelled: Arc<AtomicBool>,
     capped: Arc<AtomicBool>,
+    /// How many exchanges the thread has gone through: what a test sees the search by.
+    #[cfg_attr(not(test), allow(dead_code))]
+    examined: Arc<AtomicUsize>,
     done: bool,
 }
 
@@ -86,14 +89,15 @@ impl Search {
     pub fn start(dir: PathBuf, needle: String, case_sensitive: bool, waker: impl Fn() + Send + 'static) -> Search {
         let (send, hits) = channel();
         let (cancelled, capped) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let mut search = Search { hits: Some(hits), cancelled: cancelled.clone(), capped: capped.clone(), done: false };
+        let examined = Arc::new(AtomicUsize::new(0));
+        let mut search = Search { hits: Some(hits), cancelled: cancelled.clone(), capped: capped.clone(), examined: examined.clone(), done: false };
         if needle.is_empty() {
             search.hits = None;
             search.done = true;
             return search;
         }
         let worker = std::thread::Builder::new().name("geist-find".into()).spawn(move || {
-            let mut out = Out { send, cancelled, capped, sent: 0 };
+            let mut out = Out { send, cancelled, capped, examined, sent: 0 };
             let needle = Needle::new(&needle, case_sensitive);
             run(&dir, &needle, &mut out, &waker);
             // The channel closes before the window is woken: it then finds the search over.
@@ -136,6 +140,12 @@ impl Search {
         self.capped.load(Ordering::Relaxed)
     }
 
+    /// How many exchanges it has gone through so far.
+    #[cfg(test)]
+    pub fn examined(&self) -> usize {
+        self.examined.load(Ordering::Relaxed)
+    }
+
     /// Ends the search. What it had found and not handed over yet is dropped.
     pub fn cancel(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
@@ -156,6 +166,7 @@ struct Out {
     send: Sender<Hit>,
     cancelled: Arc<AtomicBool>,
     capped: Arc<AtomicBool>,
+    examined: Arc<AtomicUsize>,
     sent: usize,
 }
 
@@ -272,7 +283,8 @@ fn search_headers(headers: &[Header], needle: &Needle, seq: u64, place: Place, o
 fn read_body(path: &Path) -> Vec<u8> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
-    if let Ok(file) = std::fs::File::open(path) {
+    // Not what is no file: a FIFO there would hold the search for good.
+    if let Ok(file) = geist_core::files::open_regular(path) {
         let _ = file.take(BODY_CAP as u64).read_to_end(&mut bytes);
     }
     bytes
@@ -308,7 +320,7 @@ fn search_exchange(reader: &SessionReader, seq: u64, needle: &Needle, out: &mut 
     }
     if reader.ws_path(seq).is_file() {
         // In the order the viewer lists them: a hit says which message to open.
-        for (at, message) in reader.ws_messages(seq).unwrap_or_default().iter().enumerate() {
+        for (at, message) in reader.ws_messages(seq, geist_core::ws::Keep::VIEW).unwrap_or_default().iter().enumerate() {
             if !message.data.is_empty() && !search_text(&message.data, needle, seq, Place::WebSocket, Some(at), out) {
                 return false;
             }
@@ -326,6 +338,7 @@ fn run(dir: &Path, needle: &Needle, out: &mut Out, waker: &dyn Fn()) {
         if !out.open() {
             break;
         }
+        out.examined.fetch_add(1, Ordering::Relaxed);
         let before = out.sent;
         // Of a tunnel the index knows the host, of an exchange the URL.
         let url = entry.json["url"].as_str().or_else(|| entry.json["host"].as_str()).unwrap_or_default();

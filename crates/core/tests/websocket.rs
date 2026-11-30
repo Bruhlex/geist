@@ -507,3 +507,63 @@ async fn frames_that_cannot_be_written_do_not_stop_the_connection() {
     assert_eq!((&close["frames_in"], &close["frames_out"], &close["code"]), (&json!(4), &json!(4), &json!(1000)));
     assert!(proxy.reader().ws_frames(1).is_err() || proxy.reader().ws_frames(1).unwrap().is_empty());
 }
+
+/// Frames that inflate to gigabytes (300 messages of 16 MiB of zeros, 5 MB on the wire):
+/// the text of the exchange is written when it finishes, on the proxy's own task, and
+/// lists the beginning of each message. No more than that is inflated and kept for it,
+/// and whoever reads the messages afterwards holds a bounded amount too.
+#[test]
+fn messages_that_inflate_without_end_are_listed_and_not_held() {
+    use std::io::Write as _;
+    use geist_core::session::{ExchangeMeta, Outcome, Session};
+    use geist_core::ws::Keep;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create(&tmp.path().join("s")).unwrap();
+    let mut x = session
+        .begin(ExchangeMeta {
+            client: "127.0.0.1:5000".into(),
+            host: "ws.test".into(),
+            method: "GET".into(),
+            url: "http://ws.test/s".into(),
+            proto: "HTTP/1.1".into(),
+            upstream: "plain".into(),
+            req_headers: vec![http1::Header::new("Upgrade", b"websocket")],
+            req_headers_normalised: false,
+            req_head_raw: None,
+            conn: None,
+            stream: None,
+        })
+        .unwrap();
+    x.response_head(101, vec![http1::Header::new("Upgrade", b"websocket"), http1::Header::new("Sec-WebSocket-Extensions", b"permessage-deflate")]);
+    let mut compress = Compress::new(Compression::best(), false);
+    let one = deflated(&mut compress, &vec![0u8; 16 << 20]);
+    let line = json!({"t": "2026-11-30T10:00:00.000Z", "dir": "out", "opcode": "text", "fin": true, "rsv1": true, "masked": false,
+        "length": one.len(), "payload_b64": BASE64.encode(&one), "truncated": false});
+    std::fs::create_dir_all(session.dir().join("raw/ws")).unwrap();
+    let mut frames = std::fs::File::create(session.dir().join("raw/ws/000001.jsonl")).unwrap();
+    for _ in 0..300 {
+        writeln!(frames, "{line}").unwrap();
+    }
+    drop(frames);
+
+    let began = std::time::Instant::now();
+    x.finish(Outcome::Complete).unwrap();
+    let took = began.elapsed();
+    let text = std::fs::read_to_string(session.dir().join("http/000001.txt")).unwrap();
+    // A line per message, and under each the beginning of its payload.
+    let listed: Vec<String> = message_list(&text).into_iter().step_by(2).collect();
+    assert_eq!(listed.len(), 300, "{}", &text[text.len().saturating_sub(600)..]);
+    // The first ones are inflated and shown from their beginning; the list says they are cut.
+    assert!(listed[0].contains(&format!("#0  text  {} bytes  (cut: 4096 bytes of it are here", one.len())), "{}", listed[0]);
+    // Once 64 MiB have been inflated nothing more is: the rest is listed as it was recorded.
+    assert!(listed[3].contains("(cut: 4096 bytes") && !listed[3].contains("still compressed"), "{}", listed[3]);
+    assert!(listed[4].contains("still compressed") && listed[299].contains("still compressed"), "{}\n{}", listed[4], listed[299]);
+    assert!(took < Duration::from_secs(20), "finishing took {took:?}: everything was inflated");
+
+    let reader = Session::open(session.dir()).unwrap();
+    let messages = reader.ws_messages(1, Keep::VIEW).unwrap();
+    assert_eq!(messages.len(), 300);
+    assert!(messages.iter().map(|m| m.data.len()).sum::<usize>() <= Keep::VIEW.total);
+    assert!(messages.iter().all(|m| m.length == one.len() as u64));
+}

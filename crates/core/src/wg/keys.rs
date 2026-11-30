@@ -214,7 +214,8 @@ impl Peers {
     /// is closed to them again. A file that is not the state is an error and stays as it
     /// is; the error names the file and what is wrong, never anything the file holds.
     pub fn load(path: &Path) -> io::Result<Peers> {
-        let state = match fs::read(path) {
+        // (Only a regular file is read: a FIFO of that name would be waited on for ever.)
+        let state = match crate::files::read_regular(path) {
             Ok(bytes) => {
                 if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
                     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;

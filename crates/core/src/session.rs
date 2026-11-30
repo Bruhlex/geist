@@ -1188,7 +1188,8 @@ impl Drop for ExchangeWriter {
 /// As much of a body's file as the readable layer may show; nothing when it is not there.
 fn body_prefix(path: &Path) -> Vec<u8> {
     let mut prefix = Vec::new();
-    let _ = File::open(path).and_then(|f| f.take(BODY_PREFIX as u64).read_to_end(&mut prefix));
+    // Read from a session that may be somebody else's: only what is a regular file.
+    let _ = crate::files::open_regular(path).and_then(|f| f.take(BODY_PREFIX as u64).read_to_end(&mut prefix));
     prefix
 }
 
@@ -1200,7 +1201,7 @@ const WS_TEXT_BYTES: u64 = 8 << 20;
 /// The lines of `raw/ws/NNNNNN.jsonl`, and whether more follow than `limit` (frames, bytes
 /// of the file) let through. `None` when there is no such file.
 fn read_ws_frames(dir: &Path, seq: u64, limit: Option<(usize, u64)>) -> io::Result<Option<(Vec<serde_json::Value>, bool)>> {
-    let file = match File::open(dir.join(crate::ws::file_name(seq))) {
+    let file = match crate::files::open_regular(&dir.join(crate::ws::file_name(seq))) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -1231,7 +1232,10 @@ fn read_ws_frames(dir: &Path, seq: u64, limit: Option<(usize, u64)>) -> io::Resu
 /// on record: as many as [`WS_TEXT_FRAMES`] and [`render::TEXT_CAP`] allow.
 fn with_ws_section(mut text: String, dir: &Path, seq: u64, res_headers: &[Header]) -> String {
     if let Ok(Some((frames, more))) = read_ws_frames(dir, seq, Some((WS_TEXT_FRAMES, WS_TEXT_BYTES))) {
-        let messages = crate::ws::messages(&frames, crate::ws::deflate_negotiated(res_headers));
+        // The list shows the beginning of each message and stops at the text cap: no more
+        // is kept, however far the messages inflate (this runs on the proxy's own task).
+        let keep = crate::ws::Keep { each: render::WS_MESSAGE_SHOWN, total: WS_TEXT_BYTES as usize, inflate: 64 << 20 };
+        let messages = crate::ws::messages(&frames, crate::ws::deflate_negotiated(res_headers), keep);
         text.push('\n');
         text.push_str(&render::websocket_text(&messages, &crate::ws::file_name(seq), Some(render::TEXT_CAP), more));
     }
@@ -1410,7 +1414,8 @@ impl SessionReader {
 
     /// `raw/NNNNNN.json` as it stands in the file.
     pub fn raw_json(&self, seq: u64) -> io::Result<String> {
-        fs::read_to_string(self.path("raw", seq, "json"))
+        // Looked at first: in a directory somebody else made, the name may be a FIFO.
+        String::from_utf8(crate::files::read_regular(&self.path("raw", seq, "json"))?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
     }
 
     /// `raw/NNNNNN.json`, parsed: header values are the bytes that were sent.
@@ -1455,14 +1460,16 @@ impl SessionReader {
     }
 
     /// The WebSocket messages of an exchange: its frames joined, and inflated when the
-    /// site's answer agreed to permessage-deflate. Empty when it has no frames.
-    pub fn ws_messages(&self, seq: u64) -> io::Result<Vec<crate::ws::Message>> {
+    /// site's answer agreed to permessage-deflate. Empty when it has no frames. `keep` is
+    /// how much of them the caller holds ([`crate::ws::Keep`]): what is beyond it is cut
+    /// and marked so.
+    pub fn ws_messages(&self, seq: u64, keep: crate::ws::Keep) -> io::Result<Vec<crate::ws::Message>> {
         let frames = self.ws_frames(seq)?;
         if frames.is_empty() {
             return Ok(Vec::new());
         }
         let deflate = self.raw(seq).is_ok_and(|raw| crate::ws::deflate_negotiated(&raw.res_headers));
-        Ok(crate::ws::messages(&frames, deflate))
+        Ok(crate::ws::messages(&frames, deflate, keep))
     }
 
     /// Every WebSocket message of an exchange as text: the list that ends its
@@ -1472,7 +1479,7 @@ impl SessionReader {
         if !self.ws_path(seq).is_file() {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("exchange {seq} has no WebSocket frames (no {})", crate::ws::file_name(seq))));
         }
-        Ok(render::websocket_text(&self.ws_messages(seq)?, &crate::ws::file_name(seq), None, false))
+        Ok(render::websocket_text(&self.ws_messages(seq, crate::ws::Keep::VIEW)?, &crate::ws::file_name(seq), None, false))
     }
 
     /// The client connections on record, by number, in order. None in a session recorded

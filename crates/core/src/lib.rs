@@ -6,6 +6,7 @@ pub mod ca;
 pub mod caserve;
 mod connstore;
 pub mod control;
+pub mod files;
 mod h2_inbound;
 mod h2srv;
 pub mod http1;

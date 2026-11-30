@@ -148,28 +148,37 @@ fn a_search_can_be_cancelled_and_a_new_one_started() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("session");
     session_full_of(&dir, 60, 30, "needle");
+    // A session with much to go through and nothing to find in it: a search of it ends
+    // early only when it is told to. (One that finds something also ends when nobody takes
+    // what it found, which says nothing about cancelling.)
+    const MANY: usize = 1500;
+    let long = tmp.path().join("long");
+    session_full_of(&long, MANY, 1, "hay");
 
     let woken = Arc::new(AtomicUsize::new(0));
     let count = woken.clone();
-    let mut first = Search::start(dir.clone(), "needle".into(), false, move || {
+    let mut first = Search::start(long, "nothing-like-it".into(), false, move || {
         count.fetch_add(1, Ordering::SeqCst);
     });
-    assert!(!first.done() || !first.poll().is_empty(), "a search that has just begun has something to do");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while first.examined() == 0 {
+        assert!(Instant::now() < deadline, "the search never began");
+        std::thread::yield_now();
+    }
+    assert!(!first.done(), "a search that has just begun has something to do");
     first.cancel();
+    let at_cancel = first.examined();
     assert!(first.done(), "a cancelled search is over");
     assert_eq!(first.poll(), [], "and hands over nothing more");
-    // Its thread ends by itself, soon: it wakes nobody after that.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut seen = woken.load(Ordering::SeqCst);
-    loop {
-        std::thread::sleep(Duration::from_millis(30));
-        let now = woken.load(Ordering::SeqCst);
-        if now == seen {
-            break;
-        }
-        seen = now;
+    // Its thread ends by itself, soon, and says so by waking the window once: it had found
+    // nothing to wake it for before.
+    while woken.load(Ordering::SeqCst) == 0 {
         assert!(Instant::now() < deadline, "the cancelled search goes on");
+        std::thread::sleep(Duration::from_millis(2));
     }
+    let examined = first.examined();
+    assert!(at_cancel < MANY, "the search was through before it could be cancelled ({at_cancel} of {MANY}): the test needs a longer session");
+    assert!(examined <= at_cancel + 1, "cancelled after {at_cancel} exchanges, and it went on to {examined} of {MANY}");
 
     // The next one finds what it looks for, and nothing of the first.
     let mut second = Search::start(dir.clone(), "needle 7/29".into(), false, || {});

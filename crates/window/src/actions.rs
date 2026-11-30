@@ -69,8 +69,9 @@ pub enum Pending {
     /// Send the open draft of this number.
     Send(u64),
     /// Send these requests (`compose`'s `request`), in order: recorded exchanges of the
-    /// session that was open, sent again.
-    Compose(Vec<Value>),
+    /// session that was open, sent again. At most `concurrency` of them in flight at once,
+    /// `delay_ms` between one start and the next, as the dialog said.
+    Compose { requests: Vec<Value>, concurrency: u32, delay_ms: u64 },
 }
 
 /// What a worker hands back.
@@ -94,6 +95,17 @@ pub enum Done {
     Launched { result: io::Result<Launched>, then: Pending },
     /// The system proxy was switched: what to say of it, or why it was not.
     SystemProxy { result: Result<String, String> },
+    /// The proxy on `control` was told to record or not: whether it records now.
+    Recording { control: PathBuf, result: Result<bool, String> },
+    /// The proxy on `control` was asked what it is: its `status`.
+    Status { control: PathBuf, result: Result<Value, String> },
+    /// The proxy on `control` was asked for its rules (`set` false) or to change them
+    /// (`set` true): the rule set in force afterwards, and why a change was not made.
+    Rules { control: PathBuf, rules: Result<Value, String>, refused: Option<String>, set: bool },
+    /// The proxy on `control` was asked what its breakpoints hold.
+    Held { control: PathBuf, result: Result<Vec<crate::breakpoint_ui::HeldItem>, String> },
+    /// The proxy on `control` was asked to let hold `id` go on, or to abort it.
+    LetGo { control: PathBuf, id: u64, result: Result<(), String> },
 }
 
 /// What the proxy's bridge said of a request Chrome made.
@@ -132,7 +144,7 @@ impl Default for Jobs {
 impl Jobs {
     /// Runs `job` on a thread of its own; what it returns is taken by the window when it
     /// next wakes.
-    fn run(&self, job: impl FnOnce() -> Done + Send + 'static) {
+    pub(crate) fn run(&self, job: impl FnOnce() -> Done + Send + 'static) {
         let (send, waker) = (self.send.clone(), self.waker.clone());
         let spawned = std::thread::Builder::new().name("geist-ask".into()).spawn(move || {
             let _ = send.send(job());
@@ -145,9 +157,30 @@ impl Jobs {
     }
 }
 
-/// Asks the proxy on `control` and returns its reply, or its error in its own words.
-fn ask(control: &Path, command: &Value) -> Result<Value, String> {
-    match control::request_json(control, command) {
+impl Jobs {
+    /// Tells the proxy on `control` to record or not, on a worker.
+    pub(crate) fn record(&self, control: PathBuf, on: bool) {
+        self.run(move || {
+            let result = ask(&control, &json!({"cmd": "record", "on": on}), Some(control::REQUEST_TIMEOUT)).map(|reply| reply["recording"].as_bool().unwrap_or(on));
+            Done::Recording { control, result }
+        });
+    }
+
+    /// Asks the proxy on `control` for its `status`, on a worker.
+    pub(crate) fn status(&self, control: PathBuf) {
+        self.run(move || Done::Status { result: ask(&control, &json!({"cmd": "status"}), Some(control::REQUEST_TIMEOUT)), control });
+    }
+}
+
+/// How long the proxy is given to begin a composed request: it reads the request, which
+/// may be large, and whatever the identity asked for needs.
+const COMPOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Asks the proxy on `control` and returns its reply, or its error in its own words. The
+/// answer is waited for `within` (`None`: as long as it takes, which is right for `repeat`
+/// alone: it answers when the last repetition has begun).
+pub(crate) fn ask(control: &Path, command: &Value, within: Option<std::time::Duration>) -> Result<Value, String> {
+    match control::request_json_within(control, command, within) {
         Ok(reply) if reply["ok"] == true => Ok(reply),
         Ok(reply) => Err(reply["error"].as_str().unwrap_or("the proxy refused and gave no reason").to_string()),
         Err(e) => Err(e.to_string()),
@@ -156,14 +189,19 @@ fn ask(control: &Path, command: &Value) -> Result<Value, String> {
 
 /// Sends `request` (`compose`'s) and returns the new exchange's number.
 fn compose(control: &Path, request: Value, identity: Option<String>, from: Option<u64>) -> Result<u64, String> {
-    let reply = ask(control, &json!({"cmd": "compose", "request": request, "identity": identity, "from": from}))?;
+    let reply = ask(control, &json!({"cmd": "compose", "request": request, "identity": identity, "from": from}), Some(COMPOSE_TIMEOUT))?;
     reply["seq"].as_u64().ok_or_else(|| format!("the proxy's answer names no exchange: {reply}"))
 }
+
+/// How long the proxy is given to answer what it relays to the Chrome extension: the bridge
+/// itself gives up on an extension that says nothing, and answers that; a proxy that has
+/// not answered a while after that is stuck.
+const BRIDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(geist_core::bridge::REPLY_TIMEOUT.as_secs() + control::REQUEST_TIMEOUT.as_secs());
 
 /// Hands `request` (`compose`'s) to Chrome through the proxy's bridge and waits for what
 /// the extension says of the answer.
 fn through_chrome(control: &Path, request: Value) -> Result<ChromeAnswer, String> {
-    let reply = ask(control, &json!({"cmd": "bridge", "op": "fetch", "request": request}))?;
+    let reply = ask(control, &json!({"cmd": "bridge", "op": "fetch", "request": request}), Some(BRIDGE_TIMEOUT))?;
     let response = &reply["response"];
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
     let headers = response["headers"].as_array().into_iter().flatten().map(|pair| (text(&pair[0]), text(&pair[1]))).collect();
@@ -190,7 +228,7 @@ fn through_chrome(control: &Path, request: Value) -> Result<ChromeAnswer, String
 
 /// Asks the extension, through the proxy's bridge, which cookies Chrome would send to `url`.
 fn chrome_cookies(control: &Path, url: &str) -> Result<ChromeCookies, String> {
-    let reply = ask(control, &json!({"cmd": "bridge", "op": "cookies", "url": url}))?;
+    let reply = ask(control, &json!({"cmd": "bridge", "op": "cookies", "url": url}), Some(BRIDGE_TIMEOUT))?;
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
     Ok(ChromeCookies {
         header: text(&reply["header"]),
@@ -294,7 +332,7 @@ impl WinState {
             self.jobs.run(move || {
                 let mut began = Vec::new();
                 for seq in seqs {
-                    let reply = ask(&control, &json!({"cmd": "repeat", "seq": seq, "count": count, "concurrency": concurrency, "delay_ms": delay_ms}));
+                    let reply = ask(&control, &json!({"cmd": "repeat", "seq": seq, "count": count, "concurrency": concurrency, "delay_ms": delay_ms}), None);
                     match reply {
                         Ok(reply) => began.extend(reply["seqs"].as_array().into_iter().flatten().filter_map(Value::as_u64)),
                         Err(error) => return Done::Repeated { began, error: Some(error) },
@@ -314,18 +352,14 @@ impl WinState {
             let mut requests = Vec::new();
             for seq in &seqs {
                 let raw = reader.raw(*seq).map_err(|e| io::Error::new(e.kind(), format!("exchange {seq} has no request on record to send again ({e})")))?;
-                let body = match std::fs::read(reader.request_body_path(*seq)) {
-                    Ok(body) => body,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-                    Err(e) => return Err(e),
-                };
+                let body = recorded_body(&reader.request_body_path(*seq))?;
                 let request = Draft::from_entry(&raw, &body).to_request().map_err(io::Error::other)?.to_json();
                 requests.extend(std::iter::repeat_n(request, count.clamp(1, 1000) as usize));
             }
             Ok(requests)
         });
         match requests {
-            Ok(requests) => self.launch(Pending::Compose(requests)),
+            Ok(requests) => self.launch(Pending::Compose { requests, concurrency, delay_ms }),
             Err(e) => self.status.error = e.to_string(),
         }
     }
@@ -340,11 +374,7 @@ impl WinState {
         let dir = self.model.dir().to_path_buf();
         let made = Session::open(&dir).and_then(|reader| {
             let raw = reader.raw(seq)?;
-            let body = match std::fs::read(reader.request_body_path(seq)) {
-                Ok(body) => body,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(e),
-            };
+            let body = recorded_body(&reader.request_body_path(seq))?;
             Ok(Draft::from_entry(&raw, &body))
         });
         match made {
@@ -410,6 +440,9 @@ impl WinState {
         // Letting go of the feed stops the proxy and waits until it has; its runtime after.
         self.feed = Feed::start(Source::Closed, || {});
         self.drop_runtime();
+        // What was in flight got its end on record while the proxy stopped, when nobody
+        // was listening any more: the list is read from the disk once more.
+        let _ = self.model.heal();
         self.model.set_stopped();
         self.status.error.clear();
         self.status.notice = format!("The proxy on {} was stopped. Its session stays here to be read.", self.status.address);
@@ -507,6 +540,9 @@ impl WinState {
         let had = !self.model.dir().as_os_str().is_empty();
         self.replace_session(opened);
         self.refresh_status();
+        // Its rules, and what it holds: asked on workers.
+        self.read_rules();
+        self.read_held();
         let kept = if had { "; the one that was open is still on disk (Menu, Open session…)" } else { "" };
         self.compose.notice = format!("{how} {} to send this. The window now shows that proxy's session{kept}.", self.status.address);
         self.status.notice = format!("{how} {}. The window now shows its session{kept}.", self.status.address);
@@ -570,12 +606,29 @@ impl WinState {
                 }
                 Done::SystemProxy { result } => {
                     self.system_busy = false;
-                    self.refresh_status();
+                    // What was saved says how it stands; the proxy is asked without waiting.
+                    self.refresh_status_soon();
                     match result {
                         Ok(said) => self.status.notice = said,
                         Err(why) => self.status.error = why,
                     }
                 }
+                Done::Recording { control, result } => self.recording_switched(&control, result),
+                Done::Status { control, result } => {
+                    if self.feed.control() == Some(control.as_path()) {
+                        match result {
+                            Ok(said) => self.apply_status(Some(&said)),
+                            Err(why) => {
+                                // A proxy that does not say how it stands has no bridge to ask through.
+                                self.status.bridge = None;
+                                self.status.error = why;
+                            }
+                        }
+                    }
+                }
+                Done::Rules { control, rules, refused, set } => self.rules_arrived(&control, rules, refused, set),
+                Done::Held { control, result } => self.held_arrived(&control, result),
+                Done::LetGo { control, id, result } => self.let_go_answered(&control, id, result),
                 Done::Launched { result, then } => {
                     let adopted = result.and_then(|launched| self.adopt(launched));
                     match (adopted, then) {
@@ -585,21 +638,19 @@ impl WinState {
                             self.status.error = format!("the proxy could not be started: {e}");
                         }
                         (Ok(()), Pending::Send(id)) => self.send_now(id),
-                        (Ok(()), Pending::Compose(requests)) => {
-                            let Some((control, _)) = self.proxy() else { continue };
-                            self.jobs.run(move || {
-                                let mut began = Vec::new();
-                                for request in requests {
-                                    match compose(&control, request, None, None) {
-                                        Ok(seq) => began.push(seq),
-                                        Err(error) => return Done::Repeated { began, error: Some(error) },
-                                    }
-                                }
-                                Done::Repeated { began, error: None }
-                            });
+                        (Ok(()), Pending::Compose { requests, concurrency, delay_ms }) => {
+                            let Some((control, session)) = self.proxy() else { continue };
+                            // Said where the repeat was asked for: these are not the
+                            // recorded client's requests any more.
+                            self.status.notice.push_str(&format!(
+                                " {} sent from there as composed request{}: as the proxy sends a request of its own, not with the identity of the client that was recorded.",
+                                if requests.len() == 1 { "The request is".to_string() } else { format!("The {} requests are", requests.len()) },
+                                if requests.len() == 1 { "" } else { "s" },
+                            ));
+                            self.jobs.run(move || compose_paced(&control, &session, requests, concurrency, delay_ms));
                         }
                         (Err(e), Pending::Send(id)) => self.set_answer(id, AnswerState::Refused(format!("No proxy is running here, and none could be started to send this: {e}")), PathBuf::new(), None),
-                        (Err(e), Pending::Compose(_)) => self.status.error = format!("no proxy is running here, and none could be started: {e}"),
+                        (Err(e), Pending::Compose { .. }) => self.status.error = format!("no proxy is running here, and none could be started: {e}"),
                     }
                 }
             }
@@ -686,6 +737,53 @@ impl WinState {
                 }
             }
         })
+    }
+}
+
+/// Sends `requests` as composed ones, in order, as a repeat is paced: at most `concurrency`
+/// of them in flight at once, `delay_ms` between one start and the next. (`compose` answers
+/// when its exchange has begun; whether it has ended is in the exchange's record in
+/// `session`.)
+fn compose_paced(control: &Path, session: &Path, requests: Vec<Value>, concurrency: u32, delay_ms: u64) -> Done {
+    use std::time::{Duration, Instant};
+    let reader = Session::open(session).ok();
+    let in_flight = |seq: &u64| reader.as_ref().is_some_and(|reader| reader.raw(*seq).is_ok_and(|raw| raw.end.is_none()));
+    let (most, delay) = (concurrency.max(1) as usize, Duration::from_millis(delay_ms));
+    let (mut began, mut open, mut last): (Vec<u64>, Vec<u64>, Option<Instant>) = (Vec::new(), Vec::new(), None);
+    for request in requests {
+        loop {
+            open.retain(&in_flight);
+            if open.len() < most {
+                break;
+            }
+            // A proxy that has stopped ends nothing any more.
+            if !control.exists() {
+                return Done::Repeated { began, error: Some("the proxy stopped before all of them were sent".into()) };
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(last) = last {
+            std::thread::sleep(delay.saturating_sub(last.elapsed()));
+        }
+        last = Some(Instant::now());
+        match compose(control, request, None, None) {
+            Ok(seq) => {
+                began.push(seq);
+                open.push(seq);
+            }
+            Err(error) => return Done::Repeated { began, error: Some(error) },
+        }
+    }
+    Done::Repeated { began, error: None }
+}
+
+/// A recorded body: the bytes of its file, or nothing when there is no file (an empty
+/// body has none). What has that name and is not a file (a FIFO in a directory somebody
+/// else made, which would be waited on for good) is an error that says so.
+pub fn recorded_body(path: &Path) -> io::Result<Vec<u8>> {
+    match geist_core::files::read_regular(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read,
     }
 }
 

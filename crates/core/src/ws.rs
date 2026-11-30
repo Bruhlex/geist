@@ -35,6 +35,28 @@ pub const WS_RECORD_CAP: usize = 1 << 20;
 /// can inflate to a thousand times its size.
 pub const WS_INFLATE_CAP: usize = 16 << 20;
 
+/// How much of a connection's messages [`messages`] keeps, and how much it inflates. Every
+/// caller says it: a small file of frames can inflate to gigabytes, message by message,
+/// each of them under [`WS_INFLATE_CAP`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keep {
+    /// The most that is kept of one message's payload.
+    pub each: usize,
+    /// The most that is kept of all messages together. Past it a message has no data (or
+    /// the part that still fitted) and is `truncated`; its `length` is the real one.
+    pub total: usize,
+    /// The most that is inflated at all, kept or not. Past it nothing more is inflated:
+    /// the compressed messages that follow are returned as they were recorded, marked
+    /// `compressed` (what is kept of them counts as of any other message).
+    pub inflate: usize,
+}
+
+impl Keep {
+    /// For whoever shows or hands out whole messages (the window, the Data API, `show`):
+    /// one message up to [`WS_INFLATE_CAP`], all of them together twice that.
+    pub const VIEW: Keep = Keep { each: WS_INFLATE_CAP, total: 32 << 20, inflate: 64 << 20 };
+}
+
 /// Where the frames of exchange `seq` are, relative to the session directory.
 pub(crate) fn file_name(seq: u64) -> String {
     format!("raw/ws/{seq:06}.jsonl")
@@ -264,7 +286,7 @@ pub struct Message {
     /// The payload: inflated when the message was compressed and that could be undone.
     pub data: Vec<u8>,
     /// `data` is not all of it: a frame was longer than [`WS_RECORD_CAP`], or the message
-    /// inflated to more than [`WS_INFLATE_CAP`].
+    /// is more than whoever asked keeps of one message or had room left for ([`Keep`]).
     pub truncated: bool,
     /// `data` is still compressed: it did not inflate (or part of it is missing).
     pub compressed: bool,
@@ -280,7 +302,11 @@ struct Side {
 
 /// Inflates one message of a permessage-deflate stream. The window stays in `inflater` for
 /// the next one. `None` when the bytes are not deflate; the bool says the output was cut.
-fn inflate(inflater: &mut Decompress, data: &[u8]) -> Option<(Vec<u8>, bool)> {
+/// At most `keep` bytes of the output are returned; `work` is how much may still be
+/// inflated at all, and is counted down by what was made here. When it reaches nothing the
+/// message is left where it was: nothing may be inflated after it, since the window is
+/// then not what the next message leans on.
+fn inflate(inflater: &mut Decompress, data: &[u8], keep: usize, work: &mut usize) -> Option<(Vec<u8>, bool)> {
     // The sender took these four bytes off the end of every message.
     let input = [data, &[0, 0, 0xff, 0xff]].concat();
     let mut out = Vec::new();
@@ -288,20 +314,27 @@ fn inflate(inflater: &mut Decompress, data: &[u8]) -> Option<(Vec<u8>, bool)> {
     let (mut at, mut cut) = (0, false);
     loop {
         let (in_before, out_before) = (inflater.total_in(), inflater.total_out());
-        let status = inflater.decompress(&input[at..], &mut piece, FlushDecompress::Sync).ok()?;
+        // Never more than may still be made: the last piece is as small as what is left.
+        let room = piece.len().min(*work);
+        if room == 0 {
+            cut = true;
+            break;
+        }
+        let status = inflater.decompress(&input[at..], &mut piece[..room], FlushDecompress::Sync).ok()?;
         let used = (inflater.total_in() - in_before) as usize;
         let made = (inflater.total_out() - out_before) as usize;
         at += used;
-        // Past the cap the output is thrown away, but still made: the window must go on.
-        let keep = made.min(WS_INFLATE_CAP - out.len());
-        out.extend_from_slice(&piece[..keep]);
-        cut |= keep < made;
+        *work -= made;
+        // Past what is kept the output is thrown away, but still made: the window must go on.
+        let kept = made.min(keep - out.len());
+        out.extend_from_slice(&piece[..kept]);
+        cut |= kept < made;
         if status == Status::StreamEnd {
             // A block marked as the last: the next message begins a new stream.
             inflater.reset(false);
             break;
         }
-        if (at == input.len() && made < piece.len()) || (used == 0 && made == 0) {
+        if (at == input.len() && made < room) || (used == 0 && made == 0) {
             break;
         }
     }
@@ -313,8 +346,23 @@ fn inflate(inflater: &mut Decompress, data: &[u8]) -> Option<(Vec<u8>, bool)> {
 /// messages are inflated, each direction with a window that lasts from message to message.
 /// A message that does not inflate is returned as it was, with `compressed: true`. Lines
 /// that are not frames are passed over.
-pub fn messages(lines: &[Value], deflate: bool) -> Vec<Message> {
+///
+/// `keep` bounds what comes back and the work done for it ([`Keep`]): a message of which
+/// not everything is kept is `truncated`, with its real `length`.
+pub fn messages(lines: &[Value], deflate: bool, keep: Keep) -> Vec<Message> {
     let mut out: Vec<Message> = Vec::new();
+    // What may still be kept of all messages, and what may still be inflated.
+    let (mut room, mut work) = (keep.total, keep.inflate);
+    // Cuts the data of the message at `at`, which is complete, to what may be kept.
+    let settle = |message: &mut Message, room: &mut usize| {
+        let fits = keep.each.min(*room);
+        if message.data.len() > fits {
+            message.data.truncate(fits);
+            message.data.shrink_to_fit();
+            message.truncated = true;
+        }
+        *room -= message.data.len();
+    };
     let mut sides = [true, false].map(|_| Side { open: None, inflater: Decompress::new(false) });
     for line in lines {
         let from_client = match line["dir"].as_str() {
@@ -345,13 +393,18 @@ pub fn messages(lines: &[Value], deflate: bool) -> Vec<Message> {
         };
         // A control frame is a message of its own, also between the fragments of another.
         if opcode >= 8 {
-            start(&mut out, payload);
+            let at = start(&mut out, payload);
+            settle(&mut out[at], &mut room);
             continue;
         }
         let (at, compressed) = match (opcode, side.open) {
             (0, Some((at, compressed))) => {
                 let message = &mut out[at];
-                message.data.extend_from_slice(&payload);
+                // Of a message that is joined from fragments no more is held than a whole
+                // one may be: the frames of one message are without number.
+                let fits = WS_INFLATE_CAP.saturating_sub(message.data.len()).min(payload.len());
+                message.data.extend_from_slice(&payload[..fits]);
+                message.truncated |= fits < payload.len();
                 message.length += length;
                 message.truncated |= truncated;
                 message.end = time.to_string();
@@ -362,6 +415,7 @@ pub fn messages(lines: &[Value], deflate: bool) -> Vec<Message> {
             _ => {
                 if let Some((before, compressed)) = side.open.take() {
                     out[before].compressed = compressed;
+                    settle(&mut out[before], &mut room);
                 }
                 (start(&mut out, payload), deflate && rsv1 && opcode != 0)
             }
@@ -371,20 +425,25 @@ pub fn messages(lines: &[Value], deflate: bool) -> Vec<Message> {
             continue;
         }
         side.open = None;
+        let message = &mut out[at];
         if !compressed {
+            settle(message, &mut room);
             continue;
         }
-        let message = &mut out[at];
-        let inflated = if message.truncated { None } else { inflate(&mut side.inflater, &message.data) };
+        // Once nothing more may be inflated, nothing is: a window that missed a message
+        // is of no use to the next.
+        let inflated = if message.truncated || work == 0 { None } else { inflate(&mut side.inflater, &message.data, keep.each.min(room), &mut work) };
         match inflated {
             Some((data, cut)) => {
                 message.data = data;
                 message.truncated = cut;
+                room -= message.data.len();
             }
             // What follows cannot lean on a window this message never filled.
             None => {
                 message.compressed = true;
                 side.inflater.reset(false);
+                settle(message, &mut room);
             }
         }
     }
@@ -392,6 +451,7 @@ pub fn messages(lines: &[Value], deflate: bool) -> Vec<Message> {
     for side in &sides {
         if let Some((at, compressed)) = side.open {
             out[at].compressed = compressed;
+            settle(&mut out[at], &mut room);
         }
     }
     out
@@ -773,7 +833,7 @@ mod tests {
             (true, wire(true, false, CLOSE, key, b"\x03\xe8bye")),
         ]);
 
-        let got = messages(&recorded, true);
+        let got = messages(&recorded, true, Keep::VIEW);
         let seen: Vec<(usize, bool, u8, &[u8], bool, bool)> = got.iter().map(|m| (m.index, m.from_client, m.opcode, &m.data[..], m.truncated, m.compressed)).collect();
         let want: Vec<(usize, bool, u8, &[u8], bool, bool)> = vec![
             (0, true, TEXT, &first, false, false),
@@ -791,12 +851,12 @@ mod tests {
         assert_eq!((got[3].time.as_str(), got[3].end.as_str()), ("2026-11-30T10:00:00.005Z", "2026-11-30T10:00:00.005Z"));
 
         // The second message alone does not give its text: it needs the first's window.
-        let alone = messages(&recorded[5..6], true);
+        let alone = messages(&recorded[5..6], true, Keep::VIEW);
         assert_eq!(alone.len(), 1);
         assert!(alone[0].data != second);
 
         // Without the extension nothing is inflated: RSV1 then means nothing known.
-        let plain = messages(&recorded, false);
+        let plain = messages(&recorded, false, Keep::VIEW);
         assert!(plain[0].data == one && !plain[0].compressed);
     }
 
@@ -816,7 +876,7 @@ mod tests {
         ]);
         recorded.push(frame_line("2026-11-30T10:00:01.000Z", true, &cut));
         cut.payload.clear();
-        let got = messages(&recorded, true);
+        let got = messages(&recorded, true, Keep::VIEW);
         assert_eq!(got.len(), 4);
         assert!(got[0].data == b"before before before" && !got[0].compressed);
         assert!(got[1].data == bad && got[1].compressed && !got[1].truncated);
@@ -827,6 +887,60 @@ mod tests {
         assert_eq!(got[3].length, 5_000_000);
 
         // Lines that are not frames are passed over.
-        assert!(messages(&[serde_json::json!({"dir": "in"}), serde_json::json!(7)], true).is_empty());
+        assert!(messages(&[serde_json::json!({"dir": "in"}), serde_json::json!(7)], true, Keep::VIEW).is_empty());
+    }
+
+    /// The reviewer's bomb: each message is 16 MiB of zeros, about 16 KiB on the wire.
+    fn bomb(count: usize) -> (Vec<serde_json::Value>, u64) {
+        let mut compress = Compress::new(Compression::best(), false);
+        let one = deflated(&mut compress, &vec![0u8; 16 << 20]);
+        assert!(one.len() < 64 * 1024, "{} bytes", one.len());
+        let line = frame_line("2026-11-30T10:00:00.000Z", false, &Frame { fin: true, rsv1: true, opcode: TEXT, masked: false, length: one.len() as u64, payload: one.clone(), truncated: false });
+        (vec![line; count], one.len() as u64)
+    }
+
+    #[test]
+    fn what_is_kept_of_all_messages_together_has_a_limit() {
+        // 300 messages: 5 MB on the wire, 4.8 GB inflated.
+        let (recorded, on_the_wire) = bomb(300);
+        let began = std::time::Instant::now();
+        let got = messages(&recorded, true, Keep::VIEW);
+        let kept: usize = got.iter().map(|m| m.data.len()).sum();
+        assert_eq!(got.len(), 300);
+        assert!(got.iter().all(|m| m.length == on_the_wire), "every message says how long it was on the wire");
+        assert!(kept <= Keep::VIEW.total, "{} MiB are kept of {} messages that were {} KiB on the wire", kept >> 20, got.len(), 300 * on_the_wire / 1024);
+        // The first is whole; the second is what still fitted; the third and fourth were
+        // inflated and not kept; after that nothing is inflated any more.
+        assert!(got[0].data.len() == 16 << 20 && !got[0].truncated && !got[0].compressed);
+        assert!(got[1].data.len() == 16 << 20 && !got[1].truncated);
+        assert!(got[2].data.is_empty() && got[2].truncated && !got[2].compressed);
+        assert!(got[3].data.is_empty() && got[3].truncated && !got[3].compressed);
+        for m in &got[4..] {
+            assert!(m.data.is_empty() && m.truncated && m.compressed, "#{}: {} bytes, truncated {}, compressed {}", m.index, m.data.len(), m.truncated, m.compressed);
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(20), "{:?}: the rest was inflated all the same", began.elapsed());
+
+        // Whoever only shows the beginning of each message keeps no more than that.
+        let few = Keep { each: 4096, total: 256 * 1024, inflate: 64 << 20 };
+        let got = messages(&recorded, true, few);
+        assert_eq!(got.len(), 300);
+        assert!(got.iter().all(|m| m.data.len() <= 4096 && m.truncated && m.length == on_the_wire));
+        // Four are inflated before the work is used up; the rest are as recorded, cut.
+        assert!(got[..4].iter().all(|m| m.data == vec![0u8; 4096] && !m.compressed));
+        assert!(got[4..].iter().all(|m| m.compressed));
+        assert_eq!(got.iter().map(|m| m.data.len()).sum::<usize>(), few.total, "what is kept stops at the total");
+
+        // What is not compressed counts the same: two megabytes each, three of them fit.
+        let plain: Vec<_> = (0..5).map(|_| frame_line("2026-11-30T10:00:00.000Z", true, &Frame { fin: true, rsv1: false, opcode: BINARY, masked: true, length: 1 << 20, payload: vec![7; 1 << 20], truncated: false })).collect();
+        let got = messages(&plain, true, Keep { each: 1 << 20, total: (3 << 20) + 5, inflate: 0 });
+        assert_eq!(got.iter().map(|m| (m.data.len(), m.truncated)).collect::<Vec<_>>(), [(1 << 20, false), (1 << 20, false), (1 << 20, false), (5, true), (0, true)]);
+        assert!(got.iter().all(|m| m.length == 1 << 20 && !m.compressed));
+
+        // And a message of many fragments is not joined without end.
+        let piece = vec![1u8; 1 << 20];
+        let mut fragments = vec![frame_line("2026-11-30T10:00:00.000Z", true, &Frame { fin: false, rsv1: false, opcode: BINARY, masked: true, length: 1 << 20, payload: piece.clone(), truncated: false })];
+        fragments.extend((0..40).map(|_| frame_line("2026-11-30T10:00:00.000Z", true, &Frame { fin: false, rsv1: false, opcode: 0, masked: true, length: 1 << 20, payload: piece.clone(), truncated: false })));
+        let got = messages(&fragments, false, Keep::VIEW);
+        assert_eq!((got.len(), got[0].data.len(), got[0].truncated, got[0].length), (1, WS_INFLATE_CAP, true, 41 << 20));
     }
 }

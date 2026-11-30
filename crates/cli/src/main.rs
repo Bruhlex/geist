@@ -922,7 +922,7 @@ fn rules_get(at: &RulesAt) -> io::Result<Rules> {
             loaded => loaded,
         };
     }
-    let reply = asked(&at.control.path(), &serde_json::json!({"cmd": "rules", "op": "get"}))
+    let reply = asked_soon(&at.control.path(), &serde_json::json!({"cmd": "rules", "op": "get"}))
         .map_err(|e| io::Error::new(e.kind(), format!("{e}. To work on a rule file without a running proxy, say --file PATH")))?;
     Rules::from_json(&reply["rules"]).map_err(|e| io::Error::other(format!("the proxy's rules cannot be read ({e}): is it a newer build than this command?")))
 }
@@ -935,7 +935,7 @@ fn rules_put(at: &RulesAt, rules: &Rules) -> io::Result<()> {
             rules.validate().map_err(io::Error::other)?;
             rules.save(file)
         }
-        None => asked(&at.control.path(), &serde_json::json!({"cmd": "rules", "op": "set", "rules": rules.to_json()})).map(|_| ()),
+        None => asked_soon(&at.control.path(), &serde_json::json!({"cmd": "rules", "op": "set", "rules": rules.to_json()})).map(|_| ()),
     }
 }
 
@@ -1069,7 +1069,7 @@ fn breakpoint(command: BreakpointCommand) -> io::Result<()> {
             print(&format!("removed breakpoints#{n}  {}\n", breakpoint_line(&removed)))
         }
         BreakpointCommand::Held { json, control } => {
-            let reply = asked(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "list"}))?;
+            let reply = asked_soon(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "list"}))?;
             let held = reply["held"].as_array().cloned().unwrap_or_default();
             if json {
                 let mut text = serde_json::to_string_pretty(&held).map_err(io::Error::other)?;
@@ -1096,11 +1096,11 @@ fn breakpoint(command: BreakpointCommand) -> io::Result<()> {
                 }
             };
             let edited = !edit.is_null();
-            asked(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "resume", "id": id, "edit": edit}))?;
+            asked_soon(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "resume", "id": id, "edit": edit}))?;
             print(&format!("resumed {id}{}\n", if edited { " with the edit" } else { "" }))
         }
         BreakpointCommand::Abort { id, control } => {
-            asked(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "abort", "id": id}))?;
+            asked_soon(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "abort", "id": id}))?;
             print(&format!("aborted {id}\n"))
         }
     }
@@ -1344,7 +1344,26 @@ fn record(args: &ControlArgs, on: bool) -> io::Result<()> {
 /// What a running proxy answered a command that makes it do something: the reply when it
 /// is `ok`, else its `error` as the error.
 fn asked(path: &Path, command: &serde_json::Value) -> io::Result<serde_json::Value> {
-    let reply = control::request_json(path, command)?;
+    // `repeat` answers when the last repetition has begun, which is as long as was asked for.
+    asked_within(path, command, None)
+}
+
+/// [`asked`], for a command the proxy answers at once (`rules`, `breakpoints`, the bridge's
+/// `status`): a proxy that is bound and says nothing is an error after the control
+/// socket's timeout, not a wait without end.
+fn asked_soon(path: &Path, command: &serde_json::Value) -> io::Result<serde_json::Value> {
+    asked_within(path, command, Some(control::REQUEST_TIMEOUT))
+}
+
+/// [`asked`], for a command the proxy relays to the Chrome extension: the bridge gives up
+/// on an extension that says nothing and answers that; a proxy that has not answered a
+/// while after that is stuck.
+fn asked_of_chrome(path: &Path, command: &serde_json::Value) -> io::Result<serde_json::Value> {
+    asked_within(path, command, Some(bridge::REPLY_TIMEOUT + control::REQUEST_TIMEOUT))
+}
+
+fn asked_within(path: &Path, command: &serde_json::Value, within: Option<Duration>) -> io::Result<serde_json::Value> {
+    let reply = control::request_json_within(path, command, within)?;
     if reply["ok"] == true {
         return Ok(reply);
     }
@@ -1837,7 +1856,7 @@ fn cookie_line(cookie: &serde_json::Value) -> String {
 /// else is asked of the running proxy, which asks the extension.
 fn bridge_command(command: BridgeCommand) -> io::Result<()> {
     match command {
-        BridgeCommand::Status(args) => print(&format!("{}\n", asked(&args.path(), &serde_json::json!({"cmd": "bridge", "op": "status"}))?)),
+        BridgeCommand::Status(args) => print(&format!("{}\n", asked_soon(&args.path(), &serde_json::json!({"cmd": "bridge", "op": "status"}))?)),
         BridgeCommand::Token { new, ca, control } => {
             let dir = ca.path();
             let token = match new {
@@ -1855,7 +1874,7 @@ fn bridge_command(command: BridgeCommand) -> io::Result<()> {
             print_exact(&format!("{token}\n"))
         }
         BridgeCommand::Cookies { url, header, control } => {
-            let reply = asked(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "cookies", "url": url}))?;
+            let reply = asked_of_chrome(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "cookies", "url": url}))?;
             if header {
                 return print(&format!("{}\n", reply["header"].as_str().unwrap_or_default()));
             }
@@ -1880,7 +1899,7 @@ fn bridge_command(command: BridgeCommand) -> io::Result<()> {
             if let Some(bad) = hosts.iter().find(|host| !bridge::is_host_pattern(host)) {
                 return Err(io::Error::other(format!("--host {bad:?} is not a host name: write shop.example.com or *.example.com")));
             }
-            let reply = asked(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "proxy", "on": state == OnOff::On, "hosts": hosts}))?;
+            let reply = asked_of_chrome(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "proxy", "on": state == OnOff::On, "hosts": hosts}))?;
             let proxy = &reply["proxy"];
             let said = match (proxy["on"] == true, proxy["server"].as_str(), proxy["restored"].as_bool()) {
                 (true, server, _) => {
@@ -1898,7 +1917,8 @@ fn bridge_command(command: BridgeCommand) -> io::Result<()> {
 
 /// Asks the proxy to stop and returns when it says it has.
 fn stop(args: &ControlArgs) -> io::Result<()> {
-    let reply = control::request(&args.path(), "stop")?;
+    // Answered when the proxy has stopped: connections ended, what was in flight written.
+    let reply = control::request_json_within(&args.path(), &serde_json::json!({"cmd": "stop"}), None)?;
     if reply.get("ok").and_then(|ok| ok.as_bool()) != Some(true) {
         return Err(io::Error::other(format!("the proxy did not stop; it answered {reply}")));
     }
@@ -2037,6 +2057,21 @@ fn exchange_line(index_line: &str) -> Option<String> {
 }
 
 fn run(args: RunArgs) -> io::Result<()> {
+    run_with(args, &mut SystemRunner)
+}
+
+/// `println!` for a run that has something to put back: a standard output that is gone (a
+/// closed terminal, a reader that left) is not a reason to panic and leave the system
+/// pointing at a proxy that has died.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        let _ = print(&format!("{}\n", format_args!($($arg)*)));
+    }};
+}
+
+/// [`run`], with what changes the system's proxy settings handed in: the real
+/// `networksetup` for the command, one that runs nothing for a test.
+fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
     let (listen, socks) = listen_addrs(args.listen, (!args.no_socks).then_some(args.socks), args.lan)?;
     let network = [Some(listen), socks].into_iter().flatten().filter(|addr| !addr.ip().is_loopback()).map(|a| a.to_string()).collect::<Vec<_>>();
     let extra_roots_pem = match &args.upstream_ca {
@@ -2077,7 +2112,7 @@ fn run(args: RunArgs) -> io::Result<()> {
     // What a run that was killed left changed is put back before anything else is done:
     // the system may be pointing at a port nobody listens on.
     let config_dir = args.ca.path();
-    if args.system_proxy && config_dir.join(sysproxy::STATE_FILE).exists() && sysproxy::off(&config_dir, &mut SystemRunner)? {
+    if args.system_proxy && config_dir.join(sysproxy::STATE_FILE).exists() && sysproxy::off(&config_dir, &mut *runner)? {
         eprintln!("system proxy: put back the settings an earlier run left changed");
     }
 
@@ -2086,45 +2121,49 @@ fn run(args: RunArgs) -> io::Result<()> {
         let running = Proxy::start(cfg).await?;
         warn_about(running.ca());
         let mut lines = running.session().subscribe();
-        println!("geist {}", env!("CARGO_PKG_VERSION"));
-        println!("http proxy   {}", running.http_addr());
+        say!("geist {}", env!("CARGO_PKG_VERSION"));
+        say!("http proxy   {}", running.http_addr());
         if let Some(socks) = running.socks_addr() {
-            println!("socks5       {socks}");
+            say!("socks5       {socks}");
         }
-        println!("session      {}", running.session().dir().display());
+        say!("session      {}", running.session().dir().display());
         if let Some(control) = running.control_path() {
-            println!("control      {}", control.display());
+            say!("control      {}", control.display());
         }
         if let Some(api) = running.api_addr() {
-            println!("data api     http://{api}");
+            say!("data api     http://{api}");
         }
         if let Some(bridge) = running.bridge_addr() {
-            println!("bridge       ws://{bridge} for the Chrome extension (its token: `geist bridge token`)");
+            say!("bridge       ws://{bridge} for the Chrome extension (its token: `geist bridge token`)");
         }
         // `mirror`, `profile:NAME` or `plain`, and the upstream proxy after it.
         let upstream = running.upstream_label();
         match upstream.strip_prefix("mirror") {
-            Some(via) => println!("upstream     mirror (nearest profile when a client cannot be mirrored){via}"),
-            None => println!("upstream     {upstream}"),
+            Some(via) => say!("upstream     mirror (nearest profile when a client cannot be mirrored){via}"),
+            None => say!("upstream     {upstream}"),
         }
         // Whether clients trust it is theirs to arrange: `geist ca install`.
-        println!("ca           {} ({})", args.ca.path().join("ca.pem").display(), running.ca().common_name());
+        say!("ca           {} ({})", args.ca.path().join("ca.pem").display(), running.ca().common_name());
         // Said when there is something to say: a proxy that changes traffic says so.
         let on = running.rules().switched_on();
         if on > 0 || args.rules.is_some() {
-            println!("rules        {} ({on} switched on)", running.rules_file().display());
+            say!("rules        {} ({on} switched on)", running.rules_file().display());
         }
 
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        // A terminal that is closed or an SSH session that drops hangs up, and ctrl-\ quits:
+        // each ends the run as a termination does, with everything put back.
+        let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+        let mut quit = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())?;
         if args.system_proxy {
             let (http, socks) = (system_proxy_addr(running.http_addr()), running.socks_addr().map(system_proxy_addr));
-            if let Err(e) = sysproxy::on(&config_dir, http, socks, &mut SystemRunner) {
+            if let Err(e) = sysproxy::on(&config_dir, http, socks, &mut *runner) {
                 running.stop().await;
                 return Err(e);
             }
             let saved = sysproxy::status(&config_dir);
             let services = saved.iter().flat_map(|saved| &saved.services).map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
-            println!("system proxy {http} for {services} (put back when the proxy stops)");
+            say!("system proxy {http} for {services} (put back when the proxy stops)");
             for service in saved.iter().flat_map(|saved| saved.authenticated()) {
                 eprintln!("warning: {service} had a user name and password, which the system does not hand out: the address is put back, the password has to be entered again in System Settings");
             }
@@ -2138,22 +2177,24 @@ fn run(args: RunArgs) -> io::Result<()> {
                             let _ = print(&format!("{text}\n"));
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => println!("        ({missed} lines not shown: see the session)"),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => say!("        ({missed} lines not shown: see the session)"),
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
                 },
                 _ = running.stopped() => break true,
                 _ = tokio::signal::ctrl_c() => break false,
                 _ = terminate.recv() => break false,
+                _ = hangup.recv() => break false,
+                _ = quit.recv() => break false,
             }
         };
         // First, while the proxy still answers: the system is not left pointing at a port
         // that is closed (unless the proxy was stopped from outside, and is closed already).
-        let put_back = if args.system_proxy { sysproxy::off(&config_dir, &mut SystemRunner).map(|_| ()) } else { Ok(()) };
+        let put_back = if args.system_proxy { sysproxy::off(&config_dir, &mut *runner).map(|_| ()) } else { Ok(()) };
         if !stopped {
             running.stop().await;
         }
         if args.system_proxy && put_back.is_ok() {
-            println!("system proxy off: the network services have what they had before");
+            say!("system proxy off: the network services have what they had before");
         }
         put_back
     })?;
@@ -2415,5 +2456,175 @@ mod tests {
         // The switch is said, so that a gap in what scrolls by is no riddle.
         assert_eq!(exchange_line(r#"{"kind":"recording","on":false}"#).unwrap(), "        recording off: what begins from here on is not recorded");
         assert_eq!(exchange_line(r#"{"kind":"recording","on":true}"#).unwrap(), "        recording on");
+    }
+
+    // ── `run --system-proxy`, ended from outside ───────────────────────────────────────────
+    //
+    // The real command cannot be run by a test: it would change this machine's network
+    // settings. What is run instead is this test program itself, once more, as a child
+    // process that calls `run_with` with a runner that only writes down what it is asked
+    // (`child_process_of_the_system_proxy_tests`, which does nothing unless the variable
+    // below names its directory). The child is a process of its own, so it can be sent a
+    // signal and can have its standard output closed without disturbing any other test.
+
+    const CHILD: &str = "GEIST_TEST_SYSTEM_PROXY_RUN";
+
+    /// A `networksetup` that exists only here: one service without a proxy. It appends
+    /// what it is asked to `runner.log` and runs nothing. While `gate` is in the directory
+    /// it waits, before the first change, for `proceed` to be there.
+    struct LoggingRunner(PathBuf);
+
+    impl LoggingRunner {
+        fn note(&self, args: &[String]) {
+            let mut log = std::fs::OpenOptions::new().append(true).create(true).open(self.0.join("runner.log")).unwrap();
+            writeln!(log, "{}", args.join(" ")).unwrap();
+        }
+    }
+
+    impl trust::Runner for LoggingRunner {
+        fn run(&mut self, program: &str, args: &[String]) -> io::Result<i32> {
+            assert_eq!(program, "networksetup");
+            let waiting = std::time::Instant::now();
+            while self.0.join("gate").exists() && !self.0.join("proceed").exists() && waiting.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.note(args);
+            Ok(0)
+        }
+
+        fn output(&mut self, program: &str, args: &[String]) -> io::Result<(i32, String)> {
+            assert_eq!(program, "networksetup");
+            let said = match args[0].as_str() {
+                "-listallnetworkservices" => "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\n",
+                "-getwebproxy" | "-getsecurewebproxy" | "-getsocksfirewallproxy" => "Enabled: No\nServer: \nPort: 0\nAuthenticated Proxy Enabled: 0\n",
+                "-getproxybypassdomains" => "There aren't any bypass domains set on Wi-Fi.\n",
+                other => panic!("networksetup was asked for {other}"),
+            };
+            Ok((0, said.to_string()))
+        }
+    }
+
+    /// Not a test of its own: the child process of the tests below. Without the variable
+    /// it does nothing.
+    #[test]
+    fn child_process_of_the_system_proxy_tests() {
+        let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else { return };
+        // The parent has read the test program's own first lines by now.
+        while !dir.join("go").exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let args = ["geist", "run", "--listen", "127.0.0.1:0", "--no-socks", "--probe", "off", "--system-proxy"].map(String::from).into_iter()
+            .chain(["--ca-dir".to_string(), text("ca"), "--session".to_string(), text("session"), "--control".to_string(), text("c.sock")]);
+        let Ok(Some(Command::Run(args))) = Cli::try_parse_from(args).map(|cli| cli.command) else { panic!("not a `run`") };
+        let ended = run_with(args, &mut LoggingRunner(dir.clone()));
+        std::fs::write(dir.join("result"), match ended {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("error: {e}"),
+        })
+        .unwrap();
+        // Without a word from the test program: its standard output may be closed.
+        std::process::exit(0);
+    }
+
+    fn wait_for(what: &str, child: &mut std::process::Child, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !done() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("the run ended ({status}) before {what}");
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("waited in vain for {what}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Runs `run --system-proxy` in a child with the logging runner, ends it with `signal`
+    /// once the system proxy is on, and returns how the child ended and what its runner
+    /// was asked after the settings had been changed. With `close_stdout`, nobody reads
+    /// what the run prints from the moment it begins to change the settings.
+    fn end_a_system_proxy_run(signal: &str, close_stdout: bool) -> (tempfile::TempDir, std::process::ExitStatus, String) {
+        use std::io::BufRead as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        if close_stdout {
+            std::fs::write(dir.join("gate"), "").unwrap();
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::child_process_of_the_system_proxy_tests", "--nocapture", "--test-threads=1"])
+            .env(CHILD, &dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // What the test program says before the test begins is read, so that it begins.
+        let mut out = io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.starts_with("running 1 test") {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "the child said nothing");
+        }
+        std::fs::write(dir.join("go"), "").unwrap();
+        let log = || std::fs::read_to_string(dir.join("runner.log")).unwrap_or_default();
+        let reader = if close_stdout {
+            // The runner waits at its first change. From here on standard output is a pipe
+            // nobody reads: what the run prints next meets a closed pipe.
+            // (What the system had is saved before anything is changed.)
+            wait_for("what the system had to be saved", &mut child, || dir.join("ca/system-proxy.json").is_file());
+            assert_eq!(log(), "", "the runner did not wait");
+            drop(out);
+            std::fs::write(dir.join("proceed"), "").unwrap();
+            None
+        } else {
+            // Read to the end on a thread, so that the run never waits for a reader.
+            Some(std::thread::spawn(move || io::copy(&mut out, &mut io::sink())))
+        };
+        wait_for("the system proxy to be on", &mut child, || log().contains("-setproxybypassdomains") && dir.join("ca/system-proxy.json").is_file());
+        // A moment for the run to get from there to where it waits for its end.
+        std::thread::sleep(Duration::from_millis(300));
+        let on = log();
+        assert!(std::process::Command::new("kill").args([signal, &child.id().to_string()]).status().unwrap().success());
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("the run did not end on {signal}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        if let Some(reader) = reader {
+            let _ = reader.join();
+        }
+        let after = log()[on.len()..].to_string();
+        (tmp, status, after)
+    }
+
+    fn assert_put_back(signal: &str, (tmp, status, after): (tempfile::TempDir, std::process::ExitStatus, String)) {
+        let dir = tmp.path();
+        assert!(after.contains("-setwebproxystate Wi-Fi off") && after.contains("-setsecurewebproxystate Wi-Fi off"), "{signal}: the run ended ({status}) and the system proxy was not put back; its runner was asked {after:?} after the proxy was on");
+        assert!(!dir.join("ca/system-proxy.json").exists(), "{signal}: the saved state is still there");
+        assert_eq!(std::fs::read_to_string(dir.join("result")).unwrap_or_default(), "ok", "{signal}: {status}");
+        assert!(status.success(), "{signal}: {status}");
+        assert!(!dir.join("c.sock").exists(), "{signal}: the proxy did not stop in order, its control socket is still there");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_system_proxy_run_puts_the_settings_back_when_it_is_terminated_hung_up_on_or_quit() {
+        for signal in ["-TERM", "-INT", "-HUP", "-QUIT"] {
+            assert_put_back(signal, end_a_system_proxy_run(signal, false));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_system_proxy_run_puts_the_settings_back_when_nobody_reads_what_it_prints() {
+        assert_put_back("-HUP with standard output closed", end_a_system_proxy_run("-HUP", true));
     }
 }

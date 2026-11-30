@@ -20,13 +20,13 @@ use crate::window::{Origin, RunState, Screen, Tab, WinState};
 
 /// A site on loopback: it keeps the head and the body of every request it gets, in the
 /// order they arrive, and answers each with a small JSON body that says its path.
-struct Site {
-    addr: SocketAddr,
-    seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+pub(crate) struct Site {
+    pub(crate) addr: SocketAddr,
+    pub(crate) seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
 }
 
 impl Site {
-    fn start() -> Site {
+    pub(crate) fn start() -> Site {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -61,16 +61,16 @@ impl Site {
         Site { addr, seen }
     }
 
-    fn url(&self, path: &str) -> String {
+    pub(crate) fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.addr)
     }
 
-    fn heads(&self) -> Vec<String> {
+    pub(crate) fn heads(&self) -> Vec<String> {
         self.seen.lock().unwrap().iter().map(|(head, _)| head.clone()).collect()
     }
 }
 
-fn config(dir: &Path) -> Config {
+pub(crate) fn config(dir: &Path) -> Config {
     Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         socks: None,
@@ -111,7 +111,7 @@ fn bench() -> Bench {
 
 /// Takes what the feed and the workers have, as the window does at the start of a frame,
 /// until `done`.
-fn pump_until(s: &mut WinState, what: &str, done: impl Fn(&WinState) -> bool) {
+pub(crate) fn pump_until(s: &mut WinState, what: &str, done: impl Fn(&WinState) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done(s) {
         s.pump();
@@ -140,7 +140,7 @@ fn line(s: &WinState) -> (String, bool) {
 }
 
 /// A GET of `url` in a new draft, sent and waited for. Returns the exchange it made.
-fn get(s: &mut WinState, url: &str) -> u64 {
+pub(crate) fn get(s: &mut WinState, url: &str) -> u64 {
     let open = s.compose.new_draft();
     open.draft.set_url(url);
     open.draft.headers = vec![Field::new("X-Demo", "1"), Field::new("accept", "*/*")];
@@ -356,10 +356,11 @@ fn a_send_that_fails_shows_the_proxys_error_in_the_answer_pane() {
 
     // Recording is off: the proxy says so, and what to do.
     s.toggle_recording();
-    assert_eq!(s.run_state(), RunState::Paused);
+    pump_until(&mut s, "the pause", |s| s.run_state() == RunState::Paused);
     let said = refused(&mut s, &|_| {});
     assert!(said.contains("recording is off"), "{said}");
     s.toggle_recording();
+    pump_until(&mut s, "the end of the pause", |s| s.run_state() == RunState::Recording);
 
     // The proxy is gone and the window cannot get another: it says that.
     drop(s);
@@ -428,6 +429,96 @@ fn without_a_proxy_send_gets_one_first_and_says_so() {
     assert_eq!((entry.client.as_str(), entry.path.as_str(), entry.status), ("compose", "/again", Some(200)));
     assert_eq!(site.heads()[1].lines().next(), Some("GET /again HTTP/1.1"));
     assert!(site.heads()[1].contains("User-Agent: curl/8.7.1\r\n"), "the recorded lines, as recorded: {}", site.heads()[1]);
+}
+
+/// "Repeat…" of a session that is only read: the window gets a proxy and sends the
+/// requests itself. The numbers of the dialog count there as they do when the proxy
+/// repeats: how many at once, how long between two.
+#[test]
+fn a_repeat_without_a_proxy_is_paced_as_the_dialog_says() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // A site that takes 250 ms to answer and notes when each request came and how many
+    // were open at that moment.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let began = Instant::now();
+    let arrivals = Arc::new(Mutex::new(Vec::<u128>::new()));
+    let (open, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    {
+        let (arrivals, open, most) = (arrivals.clone(), open.clone(), most.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (arrivals, open, most) = (arrivals.clone(), open.clone(), most.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    arrivals.lock().unwrap().push(began.elapsed().as_millis());
+                    most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(250));
+                    open.fetch_sub(1, Ordering::SeqCst);
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                });
+            }
+        });
+    }
+    // The canned session, with one of its requests pointed at that site.
+    let tmp = tempfile::tempdir().unwrap();
+    let read_only = tmp.path().join("read-only");
+    crate::demo::canned(&read_only).unwrap();
+    let seq = (1..=20u64)
+        .find(|seq| std::fs::read_to_string(read_only.join(format!("raw/{seq:06}.json"))).is_ok_and(|raw| raw.contains("http://api.example.org/v1/status")))
+        .expect("the canned session has no plain request to api.example.org");
+    let record = read_only.join(format!("raw/{seq:06}.json"));
+    std::fs::write(&record, std::fs::read_to_string(&record).unwrap().replace("http://api.example.org/v1/status", &format!("http://{addr}/again"))).unwrap();
+
+    let gaps_and_most = |count: u32, concurrency: u32, delay_ms: u64| {
+        arrivals.lock().unwrap().clear();
+        most.store(0, Ordering::SeqCst);
+        let mut s = WinState::of_session(&read_only).unwrap();
+        let dir = tmp.path().join(format!("own-{concurrency}-{delay_ms}"));
+        s.launcher = Some(Arc::new(move || {
+            std::fs::create_dir_all(&dir)?;
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+            let running = runtime.block_on(Proxy::start(config(&dir)))?;
+            Ok(Launched::Own(running, runtime))
+        }));
+        s.repeat(vec![seq], count, concurrency, delay_ms);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !(s.status.origin == Origin::Own && (1..=u64::from(count)).all(|seq| ended(&s, seq))) {
+            s.pump();
+            assert!(Instant::now() < deadline, "waited in vain for the repeat: {:?} {:?}", s.status.error, s.status.notice);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.status.error, "");
+        // What goes out is not the recorded client's request any more, and that is said.
+        assert!(s.status.notice.contains("composed request") && s.status.notice.contains("not with the identity of the client that was recorded"), "{}", s.status.notice);
+        assert!(s.status.notice.contains(&format!("The {count} requests are")), "{}", s.status.notice);
+        let arrivals = arrivals.lock().unwrap().clone();
+        assert_eq!(arrivals.len(), count as usize);
+        let gaps: Vec<u128> = arrivals.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        (gaps, most.load(Ordering::SeqCst))
+    };
+
+    // Five, one at a time: each waits for the answer to the one before (250 ms).
+    let (gaps, at_once) = gaps_and_most(5, 1, 0);
+    assert_eq!(at_once, 1, "\"at once: 1\", and {at_once} were open together (gaps {gaps:?} ms)");
+    assert!(gaps.iter().all(|gap| *gap >= 240), "{gaps:?}");
+    // Five, all at once if need be, 150 ms between two starts.
+    let (gaps, at_once) = gaps_and_most(5, 5, 150);
+    assert!(gaps.iter().all(|gap| *gap >= 140), "\"delay: 150 ms\", and the requests came {gaps:?} ms apart");
+    assert!(at_once >= 2, "they overlap: {at_once}");
+    // Six, two at a time, no delay.
+    let (gaps, at_once) = gaps_and_most(6, 2, 0);
+    assert_eq!(at_once, 2, "{gaps:?}");
 }
 
 // ── Through the Chrome extension ────────────────────────────────────────────────────────────
@@ -657,5 +748,36 @@ fn an_answer_chrome_got_past_the_proxy_is_shown_and_marked_as_not_recorded() {
     // Nothing was recorded, so nothing is in the history's list of exchanges.
     assert!(s.compose.history.sent.is_empty());
     assert_eq!(s.model.len(), 0);
+    runtime.block_on(running.stop());
+}
+
+/// How the bridge stands is asked on a worker where the window must not wait (the panel,
+/// the look every two seconds): what the proxy said last stands until it has answered
+/// again, and a proxy that is bound and says nothing holds nothing up and has no bridge.
+#[test]
+fn asking_how_the_bridge_stands_does_not_wait_for_a_proxy_that_says_nothing() {
+    let Bench { tmp, runtime, running, mut s, .. } = bridged();
+    s.refresh_status();
+    let known = s.status.bridge.clone().expect("the proxy has a bridge");
+    s.refresh_status_soon();
+    assert_eq!(s.status.bridge.as_ref(), Some(&known), "the bridge was forgotten while the proxy was being asked");
+    let _ext = FakeExtension::pair(running.bridge_addr().unwrap(), &tmp.path().join("ca"), |_| serde_json::json!({"ok": false, "error": "not asked"}));
+    s.refresh_status_soon();
+    pump_until(&mut s, "the worker's answer", |s| s.status.bridge.as_ref().is_some_and(|bridge| bridge.connected));
+
+    // From now on whoever connects there is not answered. (The window's feed keeps its connection.)
+    let at = tmp.path().join("c.sock");
+    std::fs::remove_file(&at).unwrap();
+    let _deaf = std::os::unix::net::UnixListener::bind(&at).unwrap();
+    let began = Instant::now();
+    s.open_extension();
+    let press = began.elapsed();
+    assert!(press < Duration::from_millis(500), "opening the panel took {press:?}");
+    assert!(s.extension.is_some() && s.status.bridge.is_some());
+    pump_until(&mut s, "what came of asking for the status", |s| !s.status.error.is_empty());
+    assert!(s.status.error.contains("did not answer within"), "{}", s.status.error);
+    assert_eq!(s.status.bridge, None);
+    assert!(began.elapsed() >= Duration::from_secs(2));
+    drop(_deaf);
     runtime.block_on(running.stop());
 }

@@ -6,13 +6,15 @@
 
 use std::rc::Rc;
 
-use rune::{Align, Color, Cursor, El, FileDialogOptions, FileDialogResult, Icon, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Color, Cursor, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use super::draft::{Body, Draft, Field, Identity};
 use super::{AnswerState, BodyKind, Compose, DirectAnswer, List, OpenDraft, Popup, RowEdit, Section, Slot, Target, now};
 use crate::detail;
-use crate::theme::{self, Ui, font, mono, scroll, tool_button};
-use crate::window::{Tab, WinState, outcome_ink, size_label};
+use crate::layout_ui::{self, Handle};
+use crate::parts::{self, GRIP};
+use crate::theme::{self, PAD, R_M, R_S, Ui, scroll, tool_button};
+use crate::window::{Tab, WinState, outcome_ink, size_label, summary_chips, url_text};
 
 /// The methods the picker offers.
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -20,15 +22,6 @@ pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD",
 /// The key of the URL field, for whoever gives it the focus.
 pub const URL_KEY: &str = "compose-url";
 const METHOD_KEY: &str = "compose-method";
-
-/// The width of the left column.
-const SIDE_W: f32 = 264.0;
-
-static TICK: Icon = Icon {
-    name: "geist-tick",
-    view: 12.0,
-    body: r#"<path d="M2.6 6.3l2.3 2.3 4.5-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
 
 /// The tabs of the answer pane: the body first, since that is what was asked for.
 const ANSWER_TABS: [Tab; 5] = [Tab::Response, Tab::Request, Tab::Cookies, Tab::Timing, Tab::Overview];
@@ -48,75 +41,57 @@ fn typed(s: &mut WinState, _: &mut Tx) {
 
 /// The ink a method is written in: what it does to the site, at a glance.
 pub fn method_ink(ui: &Ui, method: &str) -> Color {
-    match method {
-        "GET" | "HEAD" => ui.accent_green,
-        "POST" => ui.accent_amber,
-        "PUT" | "PATCH" => ui.accent_blue,
-        "DELETE" => ui.accent_red,
-        _ => ui.accent_purple,
-    }
+    parts::method_ink(ui, method)
 }
 
-fn small(ui: &Ui, t: impl Into<String>) -> El {
-    text(t).font(font(400.0, 11.5, 16.0)).color(ui.text_muted)
+pub(crate) fn small(ui: &Ui, t: impl Into<String>) -> El {
+    text(t).font(theme::small()).color(ui.text_muted)
 }
 
-fn title(ui: &Ui, t: &str) -> El {
-    text(t.to_uppercase()).font(font(500.0, 10.0, 14.0)).color(ui.text_muted)
+pub(crate) fn title(ui: &Ui, t: &str) -> El {
+    parts::section_title(ui, t)
 }
 
 /// A text field of the draft in front. `plain` is prose (a name); everything else is data.
 fn field(ui: &Ui, edit: &TextEdit, slot: Slot, hint: &str, plain: bool) -> El {
-    text_input(edit, if plain { font(400.0, 12.5, 18.0) } else { mono(12.0) }).single_line()
+    text_input(edit, if plain { theme::body() } else { theme::data() }).single_line()
         .cursor(Cursor::Text).color(theme::ink())
-        .placeholder(hint, ui.text_muted.alpha(0.55)).label(hint)
+        .placeholder(hint, ui.text_faint).label(hint)
         .grow(1.0).min_w(0.0).h(18.0)
         .on_edit(move |s: &mut WinState| s.compose.edit(slot))
         .on_input_change(typed)
 }
 
 /// The box a field stands in.
-fn boxed(ui: &Ui, inner: El) -> El {
-    row().h(28.0).px(9.0).center_y().radius(5.0).no_window_drag()
-        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue)
-        .child(inner)
+pub(crate) fn boxed(ui: &Ui, inner: El) -> El {
+    parts::field_box(ui, inner)
 }
 
-/// A small square button that says what it does when pointed at.
-fn mini(ui: &Ui, glyph: &str, tip: &str) -> El {
-    el().size(22.0, 22.0).center().radius(4.0).hover(theme::ink().alpha(0.08))
-        .cursor(Cursor::Pointer).role("button").label(tip).help(tip)
-        .child(text(glyph).font(font(500.0, 12.0, 14.0)).color(ui.text_muted))
+/// A small square button that says what it does when pointed at. `glyph` names its icon
+/// by the sign it stands for.
+pub(crate) fn mini(ui: &Ui, glyph: &str, tip: &str) -> El {
+    let glyph = match glyph {
+        "+" => &parts::PLUS,
+        "↑" => &parts::UP,
+        "↓" => &parts::DOWN,
+        "⋯" => &parts::MORE,
+        _ => &parts::CLOSE,
+    };
+    parts::icon_button(ui, glyph, tip)
 }
 
-/// One choice of a switch.
-fn chip(ui: &Ui, label: &str, active: bool) -> El {
-    el().h(24.0).px(10.0).center().radius(5.0)
-        .fill(if active { ui.accent_blue.alpha(0.22) } else { Color::TRANSPARENT })
-        .border(1.0, if active { ui.accent_blue } else { ui.border })
-        .hover(theme::ink().alpha(0.05))
-        .cursor(Cursor::Pointer).role("tab").label(label)
-        .child(text(label).font(font(500.0, 11.5, 14.0)).color(if active { theme::ink() } else { ui.text_muted }))
+/// A chip that stands alone: something offered to be taken.
+pub(crate) fn chip(ui: &Ui, label: &str, active: bool) -> El {
+    parts::chip(ui, label, active)
 }
 
-/// The one button of the tab that is not quiet.
-fn primary(ui: &Ui, label: &str, shortcut: &str) -> El {
-    row().h(30.0).px(14.0).gap(8.0).center().radius(5.0)
-        .fill(ui.accent_blue).hover(theme::ink().alpha(0.10)).press(Color::BLACK.alpha(0.14))
-        .cursor(Cursor::Pointer).role("button").label(label).no_window_drag()
-        .child(text(label).font(font(600.0, 12.5, 16.0)).color(Color::WHITE))
-        .child(text(shortcut).font(font(500.0, 11.0, 14.0)).color(Color::WHITE.alpha(0.75)))
+/// The one button of a pane that is not quiet.
+pub(crate) fn primary(ui: &Ui, label: &str, shortcut: &str) -> El {
+    parts::primary(ui, label, shortcut)
 }
 
 fn check(ui: &Ui, on: bool) -> El {
-    let mut b = el().size(16.0, 16.0).center().radius(4.0)
-        .fill(if on { ui.accent_blue } else { Color::TRANSPARENT })
-        .border(1.5, if on { ui.accent_blue } else { ui.border_subtle })
-        .cursor(Cursor::Pointer).role("checkbox").checked(on).label("Send this line").help(if on { "Sent. Press to leave it out" } else { "Left out. Press to send it" });
-    if on {
-        b = b.child(icon(&TICK, 12.0).color(Color::WHITE));
-    }
-    b
+    parts::checkbox(ui, on).label("Send this line").help(if on { "Sent. Press to leave it out" } else { "Left out. Press to send it" })
 }
 
 // ── The left column ─────────────────────────────────────────────────────────────────────────
@@ -139,18 +114,18 @@ fn method_tag(ui: &Ui, method: &str) -> El {
         "PATCH" => "PTCH".into(),
         other => other.chars().take(4).collect(),
     };
-    el().w(34.0).child(text(short).font(font(600.0, 10.0, 14.0)).color(method_ink(ui, method)))
+    el().w(34.0).child(text(short).font(theme::caption()).color(method_ink(ui, method)))
 }
 
 /// A line of the left column.
 fn side_line(ui: &Ui, active: bool) -> El {
-    row().w_full().h(28.0).pl(14.0).pr(6.0).gap(6.0).center_y()
-        .fill(if active { ui.accent_blue.alpha(0.18) } else { Color::TRANSPARENT })
+    row().w_full().h(28.0).pl(12.0).pr(6.0).gap(6.0).center_y().hover_group()
+        .fill(if active { ui.selected() } else { Color::TRANSPARENT })
         .hover(theme::ink().alpha(0.04)).cursor(Cursor::Pointer)
 }
 
 fn rename_field(ui: &Ui, edit: &TextEdit) -> El {
-    boxed(ui, text_input(edit, font(400.0, 12.5, 18.0)).single_line().key("compose-rename")
+    boxed(ui, text_input(edit, theme::body()).single_line().key("compose-rename")
         .cursor(Cursor::Text).color(theme::ink()).label("Name").grow(1.0).min_w(0.0).h(18.0).autofocus()
         .on_edit(|s: &mut WinState| s.compose.edit(Slot::Rename))
         .on_submit(|s: &mut WinState, _: &mut Tx| s.compose.finish_rename())
@@ -169,24 +144,26 @@ fn saved_key(id: u64) -> String {
     format!("compose-saved-{id}")
 }
 
-fn sidebar(s: &WinState, ui: &Rc<Ui>) -> El {
+fn sidebar(s: &WinState, ui: &Rc<Ui>, width: f32) -> El {
     let c = &s.compose;
     let wanted = c.search.text.trim().to_ascii_lowercase();
     let matches = |d: &Draft| wanted.is_empty() || d.title().to_ascii_lowercase().contains(&wanted) || d.url.to_ascii_lowercase().contains(&wanted) || d.method.to_ascii_lowercase() == wanted;
     let open_id = c.current().map(|open| open.draft.id);
 
     let search = row().w_full().h(44.0).px(10.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
-        .child(boxed(ui, text_input(&c.search, font(400.0, 12.5, 18.0)).single_line().key("compose-search")
-            .cursor(Cursor::Text).color(theme::ink()).placeholder("Search saved and sent", ui.text_muted.alpha(0.55)).label("Search")
-            .grow(1.0).min_w(0.0).h(18.0)
-            .on_edit(|s: &mut WinState| s.compose.edit(Slot::Search))).w_full());
+        .child(row().w_full().h(theme::FIELD_H).px(9.0).gap(7.0).center_y().radius(R_M).fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue.alpha(0.7))
+            .child(icon(&parts::SEARCH, 13.0).color(ui.text_muted))
+            .child(text_input(&c.search, theme::body()).single_line().key("compose-search")
+                .cursor(Cursor::Text).color(theme::ink()).placeholder("Search saved and sent", ui.text_faint).label("Search")
+                .grow(1.0).min_w(0.0).h(18.0)
+                .on_edit(|s: &mut WinState| s.compose.edit(Slot::Search))));
 
     let mut list = col().w_full().pb(10.0);
-    list = list.child(row().w_full().h(30.0).pl(14.0).pr(8.0).center_y().mt(4.0)
+    list = list.child(row().w_full().h(30.0).pl(12.0).pr(6.0).center_y().mt(4.0)
         .child(title(ui, "Saved").grow(1.0))
         .child(mini(ui, "+", "New folder").key("compose-add-folder").on_press(|s: &mut WinState| s.compose.add_folder())));
     if c.saved.folders.is_empty() {
-        list = list.child(small(ui, "Nothing saved yet. Save a request (⌘S) to keep it here.").wrap().px(14.0).pb(6.0));
+        list = list.child(small(ui, "Nothing saved yet. Save a request (⌘S) to keep it here.").wrap().px(12.0).pb(6.0));
     }
     for (at, folder) in c.saved.folders.iter().enumerate() {
         let folded = c.folded.contains(&at);
@@ -202,11 +179,11 @@ fn sidebar(s: &WinState, ui: &Rc<Ui>) -> El {
                 }
             })
             .on_secondary_press(move |s: &mut WinState, point, _: &mut Tx| s.compose.popup = Some(Popup::Item(target, Some(point))))
-            .child(el().w(10.0).child(text(if folded { "▸" } else { "▾" }).font(font(400.0, 10.0, 14.0)).color(ui.text_muted)));
+            .child(el().w(12.0).center().child(icon(if folded { &parts::CHEVRON_RIGHT } else { &parts::CHEVRON_DOWN }, 11.0).color(ui.text_muted)));
         head = match &c.renaming {
             Some((renamed, edit)) if *renamed == target => head.child(rename_field(ui, edit)),
             _ => head
-                .child(text(folder.name.clone()).font(font(600.0, 12.0, 16.0)).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
+                .child(text(folder.name.clone()).font(theme::label_strong()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
                 .child(small(ui, folder.drafts.len().to_string()).pr(6.0)),
         };
         list = list.child(head);
@@ -223,44 +200,44 @@ fn sidebar(s: &WinState, ui: &Rc<Ui>) -> El {
                 .child(method_tag(ui, &draft.method));
             line = match &c.renaming {
                 Some((renamed, edit)) if *renamed == target => line.child(rename_field(ui, edit)),
-                _ => line.child(text(draft.title()).font(font(400.0, 12.5, 16.0)).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
-                    .child(mini(ui, "⋯", "Rename, duplicate, move, delete").on_press(move |s: &mut WinState| s.compose.popup = Some(Popup::Item(target, None)))),
+                _ => line.child(text(draft.title()).font(theme::body()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
+                    .child(mini(ui, "⋯", "Rename, duplicate, move, delete").group_opacity(0.0, 1.0).on_press(move |s: &mut WinState| s.compose.popup = Some(Popup::Item(target, None)))),
             };
             list = list.child(line);
         }
     }
 
-    list = list.child(row().w_full().h(30.0).pl(14.0).pr(8.0).center_y().mt(10.0).border_sides([1.0, 0.0, 0.0, 0.0], ui.border)
+    list = list.child(row().w_full().h(30.0).pl(12.0).pr(6.0).center_y().mt(10.0).pt(4.0).border_sides([1.0, 0.0, 0.0, 0.0], ui.border)
         .child(title(ui, "History").grow(1.0))
         .child(small(ui, if c.history.sent.is_empty() { String::new() } else { c.history.sent.len().to_string() }).pr(6.0)));
     if c.history.sent.is_empty() {
-        list = list.child(small(ui, "What you send is listed here, the newest first.").wrap().px(14.0));
+        list = list.child(small(ui, "What you send is listed here, the newest first.").wrap().px(12.0));
     }
     let moment = now();
     for (at, sent) in c.history.sent.iter().enumerate().filter(|(_, sent)| matches(&sent.draft)) {
         let (status, ink) = match sent.status {
             None => ("…".to_string(), ui.text_muted),
             Some(0) => ("ERR".to_string(), ui.accent_red),
-            Some(status) => (status.to_string(), if status >= 500 { ui.accent_red } else if status >= 400 { ui.accent_amber } else if status >= 300 { ui.accent_blue } else { ui.accent_green }),
+            Some(status) => (status.to_string(), parts::status_ink(ui, status)),
         };
         list = list.child(side_line(ui, false).key(format!("compose-sent-{at}-{}", sent.seq))
             .help(format!("{} {} · exchange {} · press to open it as a new draft", sent.draft.method, sent.draft.url, sent.seq))
             .on_press(move |s: &mut WinState| s.compose.open_sent(at))
             .child(method_tag(ui, &sent.draft.method))
-            .child(text(super::draft::short_url(&sent.draft.url)).font(mono(11.5)).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
-            .child(el().w(28.0).child(text(status).font(font(600.0, 11.0, 14.0)).color(ink)))
+            .child(text(super::draft::short_url(&sent.draft.url)).font(theme::data_small()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
+            .child(el().w(28.0).child(text(status).font(theme::small_strong().mono()).color(ink)))
             .child(row().w(40.0).justify_end().pr(6.0).child(small(ui, ago(sent.at, moment)))));
     }
 
     let foot = row().w_full().h(46.0).px(10.0).gap(8.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], ui.border)
-        .child(tool_button(ui, "New request", false).key("compose-new").help("A new, empty request (⌘T)").grow(1.0)
+        .child(parts::icon_text_button(ui, &parts::PLUS, "New request").key("compose-new").help("A new, empty request (⌘T)").grow(1.0)
             .on_press_tx(|s: &mut WinState, tx: &mut Tx| {
                 s.compose.new_draft();
                 tx.focus(URL_KEY, false);
             }))
         .child(tool_button(ui, "Paste cURL", false).key("compose-paste-curl").help("Make a request from the cURL command on the clipboard").grow(1.0)
             .on_press_tx(paste_curl));
-    col().w(SIDE_W).h_full().fill(ui.bg_secondary)
+    col().w(width).h_full().fill(ui.bg_secondary)
         .child(search)
         .child(el().w_full().grow(1.0).min_h(0.0).child(scroll(ui, col().key("compose-side-scroll").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(list))))
         .child(foot)
@@ -289,8 +266,8 @@ fn draft_tabs(s: &WinState, ui: &Ui) -> El {
             url if url.is_empty() => "New request".to_string(),
             url => url,
         };
-        tabs = tabs.child(row().key(format!("compose-tab-{}", open.draft.id)).h(30.0).max_w(200.0).min_w(64.0).shrink().pl(10.0).pr(4.0).gap(6.0).center_y()
-            .corners([6.0, 6.0, 0.0, 0.0])
+        tabs = tabs.child(row().key(format!("compose-tab-{}", open.draft.id)).h(30.0).max_w(200.0).min_w(64.0).shrink().pl(10.0).pr(4.0).gap(6.0).center_y().hover_group()
+            .corners([R_M, R_M, 0.0, 0.0])
             .fill(if active { ui.bg_primary } else { Color::TRANSPARENT })
             .border_sides(if active { [1.0, 1.0, 0.0, 1.0] } else { [0.0; 4] }, ui.border)
             .hover(theme::ink().alpha(0.04)).cursor(Cursor::Pointer).role("tab").label(name.clone()).help(name)
@@ -300,11 +277,11 @@ fn draft_tabs(s: &WinState, ui: &Ui) -> El {
                 s.compose.touch();
             })
             .on_middle_press(move |s: &mut WinState, _: &mut Tx| s.compose.close(at))
-            .child(text(open.draft.method.clone()).font(font(600.0, 10.0, 14.0)).color(method_ink(ui, &open.draft.method)))
-            .child(text(shown).font(font(if active { 500.0 } else { 400.0 }, 12.0, 16.0)).color(if active { theme::ink() } else { ui.text_muted }).truncate().grow(1.0).min_w(0.0))
+            .child(text(open.draft.method.clone()).font(theme::caption()).color(method_ink(ui, &open.draft.method)))
+            .child(text(shown).font(theme::label()).color(if active { theme::ink() } else { ui.text_muted }).truncate().grow(1.0).min_w(0.0))
             // A dot for what the saved requests do not have yet.
             .child(el().size(6.0, 6.0).radius(3.0).fill(if open.unsaved() { ui.accent_amber } else { Color::TRANSPARENT }))
-            .child(mini(ui, "×", "Close (⌘W)").size(18.0, 18.0).on_press(move |s: &mut WinState| s.compose.close(at))));
+            .child(mini(ui, "×", "Close (⌘W)").size(22.0, 22.0).on_press(move |s: &mut WinState| s.compose.close(at))));
     }
     tabs.child(mini(ui, "+", "New request (⌘T)").mb(4.0).ml(2.0).on_press_tx(|s: &mut WinState, tx: &mut Tx| {
         s.compose.new_draft();
@@ -316,21 +293,22 @@ fn draft_tabs(s: &WinState, ui: &Ui) -> El {
 fn nothing_open(ui: &Ui) -> El {
     let way = |keys: &str, what: &str| {
         row().gap(12.0).center_y()
-            .child(row().w(92.0).justify_end().child(el().h(20.0).px(7.0).center().radius(4.0).fill(ui.bg_tertiary).border(1.0, ui.border)
-                .child(text(keys).font(font(500.0, 10.5, 14.0)).color(ui.text_muted))))
-            .child(text(what).font(font(400.0, 12.5, 18.0)).color(ui.text_muted))
+            .child(row().w(92.0).justify_end().child(parts::key_cap(ui, keys)))
+            .child(text(what).font(theme::body()).color(ui.text_muted))
     };
     col().w_full().grow(1.0).min_h(0.0).center().gap(22.0)
         .child(col().items_center().gap(6.0)
-            .child(text("No request open").font(font(600.0, 16.0, 22.0)).color(ui.text_primary))
+            .child(el().size(40.0, 40.0).center().radius(theme::R_XL).fill(theme::ink().alpha(0.04)).border(1.0, ui.border_subtle.alpha(0.6)).mb(6.0)
+                .child(icon(&parts::SEND, 18.0).color(ui.text_muted)))
+            .child(text("No request open").font(theme::title()).color(ui.text_primary))
             .child(text("Build a request and the proxy sends it, as the client you choose. What comes back is recorded like everything else.")
-                .font(font(400.0, 12.5, 19.0)).color(ui.text_muted).wrap().align(Align::Center).max_w(430.0)))
+                .font(theme::body()).color(ui.text_muted).wrap().align(Align::Center).max_w(430.0)))
         .child(row().gap(10.0)
             .child(primary(ui, "New request", "⌘T").on_press_tx(|s: &mut WinState, tx: &mut Tx| {
                 s.compose.new_draft();
                 tx.focus(URL_KEY, false);
             }))
-            .child(tool_button(ui, "Paste cURL", false).h(30.0).on_press_tx(paste_curl)))
+            .child(tool_button(ui, "Paste cURL", false).h(30.0).px(14.0).on_press_tx(paste_curl)))
         .child(col().gap(8.0)
             .child(way("⌘E", "in Traffic: edit the selected exchange here"))
             .child(way("⌘R", "in Traffic: send the selected exchange again, as recorded"))
@@ -344,46 +322,44 @@ fn url_line(s: &WinState, ui: &Ui, open: &OpenDraft, layer: &mut Vec<El>) -> El 
     let sending = matches!(open.answer.as_ref().map(|a| &a.state), Some(AnswerState::Sending));
     let method = open.draft.method.clone();
     let picking = matches!(s.compose.popup, Some(Popup::Method));
-    let picker = row().key(METHOD_KEY).h(32.0).w(104.0).pl(12.0).pr(8.0).center_y().corners([5.0, 0.0, 0.0, 5.0])
+    let picker = row().key(METHOD_KEY).h(36.0).w(108.0).pl(12.0).pr(8.0).center_y().corners([R_M, 0.0, 0.0, R_M])
         .fill(ui.bg_tertiary).border(1.0, ui.border_subtle).hover(theme::ink().alpha(0.05))
         .cursor(Cursor::Pointer).role("combobox").label("Method").no_window_drag()
         .on_press(move |s: &mut WinState| s.compose.popup = if picking { None } else { Some(Popup::Method) })
-        .child(text(if method.is_empty() { "METHOD".to_string() } else { method.clone() }).font(font(600.0, 12.0, 16.0)).color(method_ink(ui, &method)).truncate().grow(1.0).min_w(0.0))
-        .child(text("▾").font(font(400.0, 10.0, 14.0)).color(ui.text_muted));
+        .child(text(if method.is_empty() { "METHOD".to_string() } else { method.clone() }).font(theme::label_strong()).color(method_ink(ui, &method)).truncate().grow(1.0).min_w(0.0))
+        .child(icon(&parts::CHEVRON_DOWN, 12.0).color(ui.text_muted));
     if picking {
         layer.push(method_list(ui, open));
     }
-    let url = row().h(32.0).grow(1.0).min_w(0.0).px(10.0).center_y().ml(-1.0).corners([0.0, 5.0, 5.0, 0.0])
-        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue)
+    let url = row().h(36.0).grow(1.0).min_w(0.0).px(12.0).center_y().ml(-1.0).corners([0.0, R_M, R_M, 0.0])
+        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue.alpha(0.7))
         .child(field(ui, &open.edits.url, Slot::Url, "https://example.com/path?name=value", false).key(URL_KEY)
             .on_submit(|s: &mut WinState, _: &mut Tx| s.send_draft())
             // A cURL command pasted into the empty field is offered as what it is.
             .on_input_paste(|s: &mut WinState, content: &rune::ClipboardContent, _: &mut Tx| s.compose.offer_curl(content.text())));
     let send = primary(ui, if sending { "Sending…" } else { "Send" }, "⌘↵").key("compose-send").opacity(if sending { 0.6 } else { 1.0 })
-        .help("Send the request through the proxy").on_press(|s: &mut WinState| s.send_draft()).h(32.0);
+        .help("Send the request through the proxy").on_press(|s: &mut WinState| s.send_draft()).h(36.0).px(18.0);
     row().w_full().gap(8.0).center_y().child(row().grow(1.0).min_w(0.0).child(picker).child(url)).child(send)
 }
 
 fn method_list(ui: &Ui, open: &OpenDraft) -> El {
-    let mut list = col().key("compose-method-list").w(150.0).padding(5.0).radius(6.0)
-        .fill(ui.bg_elevated).border(1.0, ui.border_subtle).hit()
-        .shadow(8.0, 24.0, Color::BLACK.alpha(0.35))
+    let mut list = parts::menu_surface(ui, "compose-method-list", 156.0)
         .anchored(METHOD_KEY, Side::Bottom, Align::Start, 4.0)
-        .role("listbox").label("Method").transition(rune::Transition::none())
+        .role("listbox").label("Method")
         .modal(true, |s: &mut WinState| s.compose.popup = None);
     for method in METHODS {
-        list = list.child(row().w_full().h(28.0).px(10.0).center_y().radius(4.0)
-            .fill(if open.draft.method == method { theme::ink().alpha(0.06) } else { Color::TRANSPARENT })
-            .hover(theme::ink().alpha(0.06)).cursor(Cursor::Pointer).role("option").label(method)
+        list = list.child(row().w_full().h(28.0).px(10.0).center_y().radius(R_S)
+            .fill(if open.draft.method == method { ui.selected() } else { Color::TRANSPARENT })
+            .hover(theme::ink().alpha(0.07)).cursor(Cursor::Pointer).role("option").label(method)
             .on_press(move |s: &mut WinState| {
                 with(s, |open| open.draft.method = method.to_string());
                 s.compose.popup = None;
             })
-            .child(text(method).font(font(600.0, 12.0, 16.0)).color(method_ink(ui, method))));
+            .child(text(method).font(theme::label_strong()).color(method_ink(ui, method))));
     }
     // Any other word is a method too.
-    list.child(el().w_full().h(1.0).my(4.0).fill(ui.border))
-        .child(boxed(ui, text_input(&open.edits.method, font(500.0, 12.0, 16.0)).single_line().key("compose-method-own")
+    list.child(parts::menu_rule(ui))
+        .child(boxed(ui, text_input(&open.edits.method, theme::label()).single_line().key("compose-method-own")
             .cursor(Cursor::Text).color(theme::ink()).placeholder("Another, then ↵", ui.text_muted.alpha(0.55)).label("Another method")
             .grow(1.0).min_w(0.0).h(18.0)
             .on_edit(|s: &mut WinState| s.compose.edit(Slot::Method))
@@ -402,10 +378,10 @@ fn method_list(ui: &Ui, open: &OpenDraft) -> El {
 /// The offer made when a cURL command was pasted into the empty URL field.
 fn paste_offer(ui: &Ui, command: &str) -> El {
     let first: String = command.split_whitespace().take(4).collect::<Vec<_>>().join(" ");
-    row().w_full().px(10.0).py(7.0).gap(10.0).center_y().radius(5.0).fill(ui.accent_blue.alpha(0.12)).border(1.0, ui.accent_blue.alpha(0.5))
+    parts::banner(ui.accent_blue)
         .child(col().grow(1.0).min_w(0.0)
-            .child(text("The clipboard holds a cURL command.").font(font(500.0, 12.0, 16.0)).color(ui.text_primary))
-            .child(text(format!("{first} …")).font(mono(11.0)).color(ui.text_muted).truncate()))
+            .child(text("The clipboard holds a cURL command.").font(theme::label()).color(ui.text_primary))
+            .child(text(format!("{first} …")).font(theme::data_small()).color(ui.text_muted).truncate()))
         .child(tool_button(ui, "Paste as cURL", true).key("compose-offer-curl").on_press(|s: &mut WinState| {
             if let Some(command) = s.compose.paste_offer.take()
                 && let Err(why) = s.compose.paste_curl(&command)
@@ -424,31 +400,90 @@ fn paste_offer(ui: &Ui, command: &str) -> El {
         .child(mini(ui, "×", "Neither").on_press(|s: &mut WinState| s.compose.paste_offer = None))
 }
 
+/// How the rows of a list find their fields again in the window's state, and what their
+/// buttons do: the same rows are a draft's parameters, headers and form fields here, and
+/// the header lines of an exchange held at a breakpoint.
+#[derive(Clone, Copy)]
+pub struct Rows {
+    /// What the keys of the rows begin with.
+    pub key: &'static str,
+    /// The field of row `at`: its name (`false`) or its value (`true`).
+    pub edit: fn(&mut WinState, usize, bool) -> &mut TextEdit,
+    /// After a keystroke in any of them.
+    pub typed: fn(&mut WinState, &mut Tx),
+    pub toggle: fn(&mut WinState, usize),
+    /// One place up (`-1`) or down (`1`).
+    pub shift: fn(&mut WinState, usize, isize),
+    pub remove: fn(&mut WinState, usize),
+    pub add: fn(&mut WinState),
+}
+
+/// The rows of one list of the draft in front.
+macro_rules! draft_rows {
+    ($list:expr, $key:literal) => {
+        Rows {
+            key: $key,
+            edit: |s, at, value| s.compose.edit(Slot::Row($list, at, value)),
+            typed,
+            toggle: |s, at| with(s, |open| open.toggle_row($list, at)),
+            shift: |s, at, by| with(s, |open| open.move_row($list, at, by)),
+            remove: |s, at| with(s, |open| open.remove_row($list, at)),
+            add: |s| with(s, |open| open.add_row($list)),
+        }
+    };
+}
+
+const PARAMS: Rows = draft_rows!(List::Params, "compose-Params");
+const HEADERS: Rows = draft_rows!(List::Headers, "compose-Headers");
+const FORM: Rows = draft_rows!(List::Form, "compose-Form");
+
 /// A list of fields as rows: a checkbox, the name, the value, and the buttons that move
 /// and remove a row. The order shown is the order sent.
-fn rows(ui: &Ui, list: List, fields: &[Field], edits: &[RowEdit], hints: (&str, &str), add: &str) -> El {
+pub fn rows(ui: &Ui, lens: Rows, fields: &[Field], edits: &[RowEdit], hints: (&str, &str), add: &str) -> El {
+    let Rows { key, edit, typed, toggle, shift, remove, add: add_row } = lens;
+    let input = |edit_of: &TextEdit, hint: &str, at: usize, value: bool| {
+        text_input(edit_of, theme::data()).single_line()
+            .cursor(Cursor::Text).color(theme::ink())
+            .placeholder(hint, ui.text_muted.alpha(0.55)).label(hint)
+            .grow(1.0).min_w(0.0).h(18.0)
+            .on_edit(move |s: &mut WinState| edit(s, at, value))
+            .on_input_change(typed)
+            .key(format!("{key}-{at}-{}", if value { "value" } else { "name" }))
+    };
     let mut all = col().w_full();
     if !fields.is_empty() {
-        all = all.child(row().w_full().h(24.0).gap(8.0).center_y()
+        all = all.child(row().w_full().h(22.0).gap(8.0).center_y()
             .child(el().w(16.0))
-            .child(el().w_frac(0.32).child(title(ui, "Name")))
-            .child(el().grow(1.0).child(title(ui, "Value")))
-            .child(el().w(70.0)));
+            .child(el().w_frac(0.32).pl(9.0).child(title(ui, "Name")))
+            .child(el().grow(1.0).pl(9.0).child(title(ui, "Value")))
+            .child(el().w(CONTROLS_W)));
     }
-    for (at, (f, edit)) in fields.iter().zip(edits).enumerate() {
-        let cell = |inner: El| row().h(26.0).px(8.0).center_y().radius(4.0).fill(ui.bg_primary).border(1.0, ui.border).hover_border(ui.accent_blue).opacity(if f.on { 1.0 } else { 0.45 }).child(inner);
+    for (at, (f, row_edit)) in fields.iter().zip(edits).enumerate() {
+        let cell = |inner: El| row().h(26.0).px(8.0).center_y().radius(R_S).fill(ui.bg_primary).border(1.0, ui.border).hover_border(ui.accent_blue.alpha(0.7)).opacity(if f.on { 1.0 } else { 0.45 }).child(inner);
         let last = at + 1 == fields.len();
-        all = all.child(row().key(format!("compose-{list:?}-{at}")).w_full().h(32.0).gap(8.0).center_y()
-            .child(check(ui, f.on).on_press(move |s: &mut WinState| with(s, |open| open.toggle_row(list, at))))
-            .child(cell(field(ui, &edit.name, Slot::Row(list, at, false), hints.0, false).key(format!("compose-{list:?}-{at}-name"))).w_frac(0.32))
-            .child(cell(field(ui, &edit.value, Slot::Row(list, at, true), hints.1, false).key(format!("compose-{list:?}-{at}-value"))).grow(1.0).min_w(0.0))
-            .child(row().w(70.0).gap(2.0)
-                .child(mini(ui, "↑", "Move up: it is sent earlier").opacity(if at == 0 { 0.3 } else { 1.0 }).on_press(move |s: &mut WinState| with(s, |open| open.move_row(list, at, -1))))
-                .child(mini(ui, "↓", "Move down: it is sent later").opacity(if last { 0.3 } else { 1.0 }).on_press(move |s: &mut WinState| with(s, |open| open.move_row(list, at, 1))))
-                .child(mini(ui, "×", "Remove").on_press(move |s: &mut WinState| with(s, |open| open.remove_row(list, at))))));
+        // What moves and removes a line is faint until the line is pointed at, or a key has
+        // come to it: a list of twenty lines reads as twenty lines, not as sixty buttons.
+        all = all.child(row().key(format!("{key}-{at}")).w_full().h(30.0).gap(8.0).center_y().hover_group()
+            .child(check(ui, f.on).on_press(move |s: &mut WinState| toggle(s, at)))
+            .child(cell(input(&row_edit.name, hints.0, at, false)).w_frac(0.32))
+            .child(cell(input(&row_edit.value, hints.1, at, true)).grow(1.0).min_w(0.0))
+            .child(row().w(CONTROLS_W).gap(0.0).group_opacity(0.3, 1.0)
+                .child(mini(ui, "↑", "Move up: it is sent earlier").opacity(if at == 0 { 0.3 } else { 1.0 }).on_press(move |s: &mut WinState| shift(s, at, -1)))
+                .child(mini(ui, "↓", "Move down: it is sent later").opacity(if last { 0.3 } else { 1.0 }).on_press(move |s: &mut WinState| shift(s, at, 1)))
+                .child(mini(ui, "×", "Remove").on_press(move |s: &mut WinState| remove(s, at)))));
     }
     all.child(row().w_full().pt(6.0).pl(if fields.is_empty() { 0.0 } else { 24.0 })
-        .child(tool_button(ui, add, false).key(format!("compose-{list:?}-add")).on_press(move |s: &mut WinState| with(s, |open| open.add_row(list)))))
+        .child(parts::icon_text_button(ui, &parts::PLUS, add).key(format!("{key}-add")).on_press(move |s: &mut WinState| add_row(s))))
+}
+
+/// The room the buttons of a row have at its end.
+const CONTROLS_W: f32 = 72.0;
+
+/// The box a long text is edited in: it fills what it is given and scrolls. `input` is
+/// the text field, with its handlers.
+pub fn text_box(ui: &Ui, key: &str, input: El) -> El {
+    el().w_full().grow(1.0).min_h(120.0).radius(R_M).fill(ui.bg_primary).border(1.0, ui.border_subtle)
+        .child(scroll(ui, col().key(key.to_string()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(10.0).child(input)))
 }
 
 fn params(ui: &Ui, open: &OpenDraft) -> El {
@@ -456,7 +491,7 @@ fn params(ui: &Ui, open: &OpenDraft) -> El {
     if open.draft.params.is_empty() {
         all = all.child(small(ui, "The URL has no query. A parameter added here is written into the URL, and one typed into the URL appears here.").wrap());
     }
-    all = all.child(rows(ui, List::Params, &open.draft.params, &open.edits.params, ("name", "value"), "Add parameter"));
+    all = all.child(rows(ui, PARAMS, &open.draft.params, &open.edits.params, ("name", "value"), "Add parameter"));
     if !open.draft.params.is_empty() {
         all = all.child(small(ui, "Shown as they stand in the URL: nothing is decoded, so nothing can come back different.").wrap().pt(4.0));
     }
@@ -478,7 +513,7 @@ fn chrome_cookies(s: &WinState, ui: &Ui) -> El {
 
 fn headers(s: &WinState, ui: &Ui, open: &OpenDraft) -> El {
     let mut all = col().w_full().gap(10.0)
-        .child(rows(ui, List::Headers, &open.draft.headers, &open.edits.headers, ("Header-Name", "value"), "Add header"))
+        .child(rows(ui, HEADERS, &open.draft.headers, &open.edits.headers, ("Header-Name", "value"), "Add header"))
         .child(chrome_cookies(s, ui));
     if open.draft.identity == Identity::Chrome {
         all = all.child(small(ui, "Sent through Chrome: the order and spelling of these lines are Chrome's, and some are not sent as written. Identity lists them.").color(ui.accent_amber).wrap());
@@ -498,26 +533,26 @@ fn headers(s: &WinState, ui: &Ui, open: &OpenDraft) -> El {
 /// The body's editor: a box that fills the section and scrolls.
 fn body_text(ui: &Ui, open: &OpenDraft) -> El {
     let hint = if open.json { "{\n  \"name\": \"value\"\n}" } else { "The body, as it is to be sent" };
-    let input = text_input(&open.edits.body, mono(12.0)).key("compose-body").w_full().cursor(Cursor::Text)
+    let input = text_input(&open.edits.body, theme::data()).key("compose-body").w_full().cursor(Cursor::Text)
         .color(theme::ink()).placeholder(hint, ui.text_muted.alpha(0.55)).label("Body")
         .on_edit(|s: &mut WinState| s.compose.edit(Slot::Body))
         .on_input_change(typed);
-    el().w_full().grow(1.0).min_h(120.0).radius(5.0).fill(ui.bg_primary).border(1.0, ui.border_subtle)
-        .child(scroll(ui, col().key("compose-body-scroll").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(10.0).child(input)))
+    text_box(ui, "compose-body-scroll", input)
 }
 
 fn body(ui: &Ui, open: &OpenDraft) -> El {
     let kind = open.body_kind();
-    let mut switch = row().w_full().gap(4.0).center_y();
+    let mut switch = row().w_full().gap(8.0).center_y();
+    let mut kinds = parts::track(ui);
     let offered: &[BodyKind] = if kind == BodyKind::Binary {
         &[BodyKind::None, BodyKind::Text, BodyKind::Json, BodyKind::Form, BodyKind::File, BodyKind::Binary]
     } else {
         &[BodyKind::None, BodyKind::Text, BodyKind::Json, BodyKind::Form, BodyKind::File]
     };
     for &choice in offered {
-        switch = switch.child(chip(ui, choice.title(), choice == kind).on_press(move |s: &mut WinState| with(s, |open| open.set_body_kind(choice))));
+        kinds = kinds.child(parts::segment(ui, choice.title(), choice == kind).on_press(move |s: &mut WinState| with(s, |open| open.set_body_kind(choice))));
     }
-    switch = switch.child(el().grow(1.0));
+    switch = switch.child(kinds).child(el().grow(1.0));
     let size = match &open.draft.body {
         Body::None => None,
         Body::File(path) => std::fs::metadata(path).ok().map(|meta| meta.len()),
@@ -526,7 +561,7 @@ fn body(ui: &Ui, open: &OpenDraft) -> El {
         Body::Form(fields) => Some(super::draft::form_encode(fields).len() as u64),
     };
     if let Some(size) = size {
-        switch = switch.child(small(ui, size_label(size)).pr(6.0));
+        switch = switch.child(text(size_label(size)).font(theme::data_small()).color(ui.text_muted).pr(4.0));
     }
     if kind == BodyKind::Json {
         switch = switch.child(tool_button(ui, "Format JSON", false).key("compose-format").help("Indent the body; it is sent as it then stands")
@@ -536,12 +571,12 @@ fn body(ui: &Ui, open: &OpenDraft) -> El {
                 s.compose.notice = said;
             }));
     }
-    let middle = |what: &str| el().w_full().grow(1.0).min_h(0.0).center().px(30.0).child(text(what).font(font(400.0, 12.5, 19.0)).color(ui.text_muted).w_full().wrap().align(Align::Center));
+    let middle = |what: &str| col().w_full().grow(1.0).min_h(0.0).child(parts::empty(ui, &parts::TRAY, "", what, None));
     let content = match &open.draft.body {
         Body::None => middle("This request has no body."),
         Body::Text(_) => body_text(ui, open),
         Body::Form(fields) => col().w_full().grow(1.0).min_h(0.0).gap(8.0)
-            .child(rows(ui, List::Form, fields, &open.edits.form, ("name", "value"), "Add field"))
+            .child(rows(ui, FORM, fields, &open.edits.form, ("name", "value"), "Add field"))
             .child(small(ui, "Sent as name=value&…, percent-encoded.").wrap()),
         Body::File(path) => {
             let state = match std::fs::metadata(path) {
@@ -576,14 +611,14 @@ fn way(ui: &Ui, on: bool, name: &str, means: String, extra: Option<El>) -> El {
     let mark = el().size(16.0, 16.0).center().radius(8.0).border(1.5, if on { ui.accent_blue } else { ui.border_subtle }).mt(1.0)
         .child(el().size(8.0, 8.0).radius(4.0).fill(if on { ui.accent_blue } else { Color::TRANSPARENT }));
     let mut said = col().grow(1.0).min_w(0.0).gap(3.0)
-        .child(text(name).font(font(500.0, 12.5, 18.0)).color(if on { theme::ink() } else { ui.text_primary }))
+        .child(text(name).font(theme::body_strong()).color(if on { theme::ink() } else { ui.text_primary }))
         .child(small(ui, means).wrap());
     if let Some(extra) = extra.filter(|_| on) {
         said = said.child(extra.mt(4.0));
     }
-    row().w_full().px(12.0).py(10.0).gap(12.0).items_start().radius(6.0)
-        .fill(if on { ui.accent_blue.alpha(0.08) } else { Color::TRANSPARENT })
-        .border(1.0, if on { ui.accent_blue.alpha(0.6) } else { ui.border })
+    row().w_full().px(12.0).py(10.0).gap(12.0).items_start().radius(theme::R_L)
+        .fill(if on { ui.accent_blue.alpha(0.07) } else { Color::TRANSPARENT })
+        .border(1.0, if on { ui.accent_blue.alpha(0.5) } else { ui.border })
         .hover(theme::ink().alpha(0.03)).cursor(Cursor::Pointer).role("radio").checked(on).label(name)
         .child(mark).child(said)
 }
@@ -602,7 +637,7 @@ fn chrome_way(s: &WinState, ui: &Ui, open: &OpenDraft) -> El {
     let mut limits = col().w_full().gap(4.0).child(small(ui, "Chrome will not send this request exactly as written:").color(ui.text_primary));
     for line in open.draft.chrome_limits() {
         limits = limits.child(row().w_full().gap(7.0).items_start()
-            .child(text("•").font(font(400.0, 11.5, 16.0)).color(ui.accent_amber))
+            .child(text("•").font(theme::small()).color(ui.accent_amber))
             .child(small(ui, line).wrap().selectable(true).grow(1.0).min_w(0.0)));
     }
     if let Some(why) = unavailable.as_ref().filter(|_| on) {
@@ -645,7 +680,7 @@ fn identity(s: &WinState, ui: &Ui, open: &OpenDraft) -> El {
         .child(row().gap(8.0).center_y().child(small(ui, "Profile")).child(boxed(ui, field(ui, &open.edits.profile, Slot::Profile, "chrome_149", false).key("compose-profile")).w(190.0)))
         .child(names);
     let version = |label: &str, proto: Option<&'static str>| {
-        chip(ui, label, d.proto.as_deref() == proto).on_press(move |s: &mut WinState| with(s, |open| open.draft.proto = proto.map(str::to_string)))
+        parts::segment(ui, label, d.proto.as_deref() == proto).on_press(move |s: &mut WinState| with(s, |open| open.draft.proto = proto.map(str::to_string)))
     };
     col().w_full().gap(8.0)
         .child(title(ui, "The site sees"))
@@ -667,48 +702,49 @@ fn identity(s: &WinState, ui: &Ui, open: &OpenDraft) -> El {
             .on_press(|s: &mut WinState| with(s, |open| open.set_identity(Identity::Plain))))
         .child(chrome_way(s, ui, open))
         .child(title(ui, "HTTP version").pt(10.0))
-        .child(row().gap(4.0).center_y()
+        .child(row().child(parts::track(ui)
             .child(version("The site chooses", None))
             .child(version("HTTP/1.1", Some("http/1.1")))
-            .child(version("HTTP/2", Some("h2"))))
+            .child(version("HTTP/2", Some("h2")))))
         .child(small(ui, "HTTP/2 needs an https:// URL. With no choice made, the site picks among what the identity offers.").wrap())
 }
 
 fn editor(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
     let c = &s.compose;
-    let frame = col().grow(1.25).min_w(0.0).h_full().child(draft_tabs(s, ui));
-    let Some(open) = c.current() else { return frame.child(nothing_open(ui)) };
+    let frame = col().grow(1.0).min_w(0.0).h_full().child(draft_tabs(s, ui));
+    let Some(open) = c.current() else { return frame.child(theme::swapped("compose-nothing-open", nothing_open(ui))) };
     let d = &open.draft;
 
     let name = row().w_full().gap(8.0).center_y()
         .child(row().h(28.0).grow(1.0).min_w(0.0).center_y()
-            .child(text_input(&open.edits.name, font(600.0, 14.0, 20.0)).single_line().key("compose-name")
+            .child(text_input(&open.edits.name, theme::title()).single_line().key("compose-name")
                 .cursor(Cursor::Text).color(theme::ink()).placeholder(d.title(), ui.text_muted).label("Name")
-                .grow(1.0).min_w(0.0).h(20.0)
+                .grow(1.0).min_w(0.0).h(22.0)
                 .on_edit(|s: &mut WinState| s.compose.edit(Slot::Name))
                 .on_input_change(typed)))
-        .child(tool_button(ui, "Copy as cURL", false).key("compose-copy-curl").help("Copy a cURL command that sends this request")
+        .child(parts::icon_text_button(ui, &parts::COPY, "Copy as cURL").key("compose-copy-curl").help("Copy a cURL command that sends this request")
             .on_press_tx(|s: &mut WinState, tx: &mut Tx| {
                 if let Some(open) = s.compose.current() {
-                    tx.copy(super::curl::render(&open.draft));
-                    s.compose.notice = "Copied as a cURL command.".into();
+                    let made = open.curl();
+                    tx.copy(made.command);
+                    s.compose.notice = made.note.map_or_else(|| "Copied as a cURL command.".to_string(), |note| format!("Copied as a cURL command. {note}"));
                 }
             }))
         .child(tool_button(ui, "Save  ⌘S", false).key("compose-save").help("Keep this request in the list on the left").on_press(|s: &mut WinState| s.compose.save_current(0)));
 
     let count = |n: usize| if n == 0 { String::new() } else { format!("  {n}") };
     let on = |fields: &[Field]| fields.iter().filter(|f| f.on && !(f.name.is_empty() && f.value.is_empty())).count();
-    let mut sections = row().w_full().gap(4.0).center_y();
+    let mut sections = parts::tab_row();
     for (section, label) in [
         (Section::Params, format!("Params{}", count(on(&d.params)))),
         (Section::Headers, format!("Headers{}", count(on(&d.headers)))),
         (Section::Body, format!("Body{}", if d.body == Body::None { "" } else { "  •" })),
         (Section::Identity, "Identity".to_string()),
     ] {
-        sections = sections.child(tool_button(ui, &label, open.section == section).role("tab").on_press(move |s: &mut WinState| with(s, |open| open.section = section)));
+        sections = sections.child(parts::tab(ui, &label, open.section == section).on_press(move |s: &mut WinState| with(s, |open| open.section = section)));
     }
 
-    let mut top = col().w_full().px(14.0).pt(12.0).pb(10.0).gap(10.0)
+    let mut top = col().w_full().px(PAD).pt(12.0).gap(12.0)
         .child(name)
         .child(url_line(s, ui, open, layer));
     if let Some(command) = &c.paste_offer {
@@ -720,8 +756,7 @@ fn editor(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
             1 => "Sent through Chrome: 1 thing of this request is not sent as written. Identity says which.".to_string(),
             n => format!("Sent through Chrome: {n} things of this request are not sent as written. Identity lists them."),
         };
-        top = top.child(row().key("compose-chrome-strip").w_full().px(10.0).py(6.0).gap(8.0).center_y().radius(5.0)
-            .fill(ui.accent_amber.alpha(0.10)).border(1.0, ui.accent_amber.alpha(0.5))
+        top = top.child(parts::banner(ui.accent_amber).key("compose-chrome-strip")
             .cursor(Cursor::Pointer).role("button").label("What Chrome will not send as written")
             .on_press(|s: &mut WinState| with(s, |open| open.section = Section::Identity))
             .child(small(ui, said).color(theme::ink()).wrap().grow(1.0).min_w(0.0)));
@@ -731,21 +766,24 @@ fn editor(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
     let key = format!("compose-section-{}-{:?}", d.id, open.section);
     let content = match open.section {
         // The body's box fills the section and scrolls by itself.
-        Section::Body => el().w_full().grow(1.0).min_h(0.0).padding(14.0).child(body(ui, open)),
+        Section::Body => el().w_full().grow(1.0).min_h(0.0).padding(PAD).child(theme::swapped(format!("compose-body-of-{}-{:?}", d.id, open.body_kind()), body(ui, open))),
         section => {
             let inner = match section {
                 Section::Params => params(ui, open),
                 Section::Headers => headers(s, ui, open),
                 _ => identity(s, ui, open),
             };
-            el().w_full().grow(1.0).min_h(0.0).child(scroll(ui, col().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(14.0).child(inner)))
+            el().w_full().grow(1.0).min_h(0.0).child(scroll(ui, col().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(PAD).child(inner)))
         }
     };
+    // Another draft is another editor, and another section another content: shown at once,
+    // with nothing of the one before in it.
+    let (top, content) = (theme::swapped(format!("compose-top-{}", d.id), top), theme::swapped(format!("compose-content-{}-{:?}", d.id, open.section), content));
     let mut frame = frame.child(top).child(el().w_full().h(1.0).fill(ui.border)).child(content);
     if !c.notice.is_empty() {
-        frame = frame.child(row().w_full().px(14.0).py(7.0).gap(8.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], ui.border).fill(ui.bg_secondary)
-            .child(small(ui, c.notice.clone()).wrap().selectable(true).grow(1.0).min_w(0.0))
-            .child(mini(ui, "×", "Dismiss").size(18.0, 18.0).on_press(|s: &mut WinState| s.compose.notice.clear())));
+        frame = frame.child(row().w_full().px(PAD).py(6.0).gap(8.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], ui.border).fill(ui.bg_secondary)
+            .child(small(ui, c.notice.clone()).color(ui.text_secondary).wrap().selectable(true).grow(1.0).min_w(0.0))
+            .child(mini(ui, "×", "Dismiss").on_press(|s: &mut WinState| s.compose.notice.clear())));
     }
     frame
 }
@@ -760,21 +798,21 @@ const DIRECT_SHOWN: usize = 256 * 1024;
 fn direct_answer(ui: &Ui, direct: &DirectAnswer, draft: u64) -> El {
     let mut lines = col().w_full().gap(2.0);
     if !direct.url.is_empty() {
-        lines = lines.child(text(direct.url.clone()).font(mono(11.5)).color(ui.text_muted).wrap_anywhere().selectable(true));
+        lines = lines.child(text(direct.url.clone()).font(theme::data_small()).color(ui.text_muted).wrap_anywhere().selectable(true));
     }
     for (name, value) in &direct.headers {
         lines = lines.child(row().w_full().gap(8.0).items_start()
-            .child(text(format!("{name}:")).font(mono(11.5)).color(ui.accent_blue))
-            .child(text(value.clone()).font(mono(11.5)).color(ui.text_primary).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0)));
+            .child(text(format!("{name}:")).font(theme::data_small()).color(ui.accent_blue))
+            .child(text(value.clone()).font(theme::data_small()).color(ui.text_primary).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0)));
     }
     lines = lines.child(small(ui, "As fetch shows a response to an extension: names in lower case, and never Set-Cookie.").wrap().pt(4.0));
     let shown = &direct.body[..direct.body.len().min(DIRECT_SHOWN)];
     let body = match shown {
         [] => small(ui, "The answer has no body."),
-        bytes if super::draft::is_text(bytes) => text(String::from_utf8_lossy(bytes).into_owned()).font(mono(12.0)).color(theme::ink()).wrap_anywhere().selectable(true).w_full(),
+        bytes if super::draft::is_text(bytes) => text(String::from_utf8_lossy(bytes).into_owned()).font(theme::data()).color(theme::ink()).wrap_anywhere().selectable(true).w_full(),
         bytes => small(ui, format!("The body is not text ({}).", crate::window::size_label(bytes.len() as u64))),
     };
-    let mut all = col().key(format!("compose-direct-{draft}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(14.0).gap(12.0)
+    let mut all = col().key(format!("compose-direct-{draft}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(PAD).gap(12.0)
         .child(title(ui, "Response headers"))
         .child(lines)
         .child(title(ui, "Body"))
@@ -785,12 +823,22 @@ fn direct_answer(ui: &Ui, direct: &DirectAnswer, draft: u64) -> El {
     el().w_full().grow(1.0).min_h(0.0).child(scroll(ui, all))
 }
 
-fn answer(s: &WinState, ui: &Rc<Ui>) -> El {
-    let pane = col().grow(1.0).min_w(0.0).h_full().fill(ui.bg_primary);
-    let middle = |what: &str| el().w_full().grow(1.0).min_h(0.0).center().px(36.0).child(text(what).font(font(400.0, 13.0, 19.0)).color(ui.text_muted).w_full().wrap().align(Align::Center).selectable(true));
-    let Some(open) = s.compose.current() else { return pane.child(middle("The answer to what you send is shown here.")) };
+fn answer(s: &WinState, ui: &Rc<Ui>, width: f32) -> El {
+    // Keyed by the draft and by what there is of its answer: each is a pane of its own.
+    let what = s.compose.current().map_or("none".to_string(), |open| {
+        format!("{}-{}", open.draft.id, match open.answer.as_ref().map(|answer| &answer.state) {
+            None => "unsent".to_string(),
+            Some(AnswerState::Sending) => "sending".to_string(),
+            Some(AnswerState::Refused(_)) => "refused".to_string(),
+            Some(AnswerState::Begun(seq)) => format!("exchange-{seq}"),
+            Some(AnswerState::Direct(_)) => "direct".to_string(),
+        })
+    });
+    let pane = theme::swapped(format!("compose-answer-{what}"), col().w(width).h_full().fill(ui.bg_primary));
+    let middle = |title: &str, what: &str| col().w_full().grow(1.0).min_h(0.0).child(parts::empty(ui, &parts::SEND, title, what, None));
+    let Some(open) = s.compose.current() else { return pane.child(middle("No answer yet", "The answer to what you send is shown here.")) };
     let (Some(answer), Some((line, wrong))) = (&open.answer, s.answer_line(open)) else {
-        return pane.child(middle("Not sent yet. Send (⌘↵) and the answer is shown here: its status, its body, its cookies and how long it took."));
+        return pane.child(middle("Not sent yet", "Send (⌘↵) and the answer is shown here: its status, its body, its cookies and how long it took."));
     };
     let entry = match answer.state {
         AnswerState::Begun(seq) if answer.session == s.model.dir() => s.model.entry(seq),
@@ -801,7 +849,8 @@ fn answer(s: &WinState, ui: &Rc<Ui>) -> El {
         (Some(entry), false) if !entry.in_flight => outcome_ink(ui, entry),
         _ => ui.text_muted,
     };
-    let mut head = col().w_full().px(14.0).pt(12.0).pb(10.0).gap(8.0).border_sides([0.0, 0.0, 1.0, 0.0], ui.border);
+    // The head of the detail pane, for what came back: what it is of, how it went, its tabs.
+    let mut head = col().w_full().px(PAD).pt(10.0).gap(10.0).fill(ui.bg_secondary).border_sides([0.0, 0.0, 1.0, 0.0], ui.border);
     let mut first = row().w_full().h(26.0).gap(10.0).center_y().child(title(ui, "Answer").grow(1.0));
     if let (AnswerState::Begun(seq), Some(_)) = (&answer.state, entry) {
         let seq = *seq;
@@ -810,19 +859,28 @@ fn answer(s: &WinState, ui: &Rc<Ui>) -> El {
     }
     head = head.child(first);
     if let AnswerState::Direct(direct) = &answer.state {
-        head = head.child(text(line).font(font(600.0, 13.0, 18.0)).color(theme::ink()).wrap().selectable(true))
+        head = head.child(text(line).font(theme::heading()).color(theme::ink()).wrap().selectable(true))
             .child(small(ui, "Switch the extension's proxy switch on (its popup) and send again to have it recorded, with the request as it really went out.").color(ui.accent_amber).wrap());
         if let Some(said) = &answer.said {
             head = head.child(small(ui, said.clone()).wrap().selectable(true));
         }
-        return pane.child(head).child(direct_answer(ui, direct, open.draft.id));
+        return pane.child(head.pb(10.0)).child(direct_answer(ui, direct, open.draft.id));
     }
     let AnswerState::Begun(seq) = answer.state else {
         // Nothing was sent, or nothing is known yet: the one thing to say fills the pane.
-        return pane.child(head).child(el().w_full().grow(1.0).min_h(0.0).center().px(36.0)
-            .child(text(line).font(font(if wrong { 500.0 } else { 400.0 }, 13.0, 19.0)).color(ink).w_full().wrap().align(Align::Center).selectable(true)));
+        let state = if wrong { parts::empty(ui, &parts::WARN, "Not sent", line, None) } else { parts::empty(ui, &parts::SEND, "", line, None) };
+        return pane.child(head.pb(10.0)).child(col().w_full().grow(1.0).min_h(0.0).child(state));
     };
-    head = head.child(text(line).font(font(600.0, 13.0, 18.0)).color(ink).wrap().selectable(true));
+    // An exchange that is in the list is shown as the list's pane shows it; until it is,
+    // or when something is to be said about it, in words.
+    head = match entry.filter(|_| !wrong) {
+        Some(entry) => head
+            .child(row().w_full().gap(10.0).items_start()
+                .child(parts::method_tag(ui, &entry.method))
+                .child(el().grow(1.0).min_w(0.0).pt(1.0).child(url_text(ui, &entry.url))))
+            .child(el().w_full().help(line).child(summary_chips(ui, entry, s.model.stopped()))),
+        None => head.child(text(line).font(theme::heading()).color(ink).wrap().selectable(true)),
+    };
     if let Some(said) = &answer.said {
         head = head.child(small(ui, said.clone()).color(ui.accent_amber).wrap().selectable(true));
     }
@@ -839,15 +897,10 @@ fn answer(s: &WinState, ui: &Rc<Ui>) -> El {
 
 /// The menu of a saved request or a folder: where the pointer was, or under the line.
 fn item_menu(c: &Compose, ui: &Ui, target: Target, at: Option<rune::PointerPress>) -> Vec<El> {
-    let line = |label: String, danger: bool| {
-        row().w_full().h(28.0).px(10.0).center_y().radius(4.0).hover(theme::ink().alpha(0.06)).cursor(Cursor::Pointer).role("menuitem").label(label.clone())
-            .child(text(label).font(font(500.0, 12.5, 16.0)).color(if danger { ui.accent_red } else { ui.text_primary }).truncate())
-    };
+    let line = |label: String, danger: bool| if danger { parts::menu_danger(ui, &label) } else { parts::menu_item(ui, &label, "", true) };
     let done = |s: &mut WinState| s.compose.popup = None;
-    let mut menu = col().key("compose-item-menu").w(220.0).padding(5.0).radius(6.0)
-        .fill(ui.bg_elevated).border(1.0, ui.border_subtle).hit()
-        .shadow(8.0, 24.0, Color::BLACK.alpha(0.35))
-        .role("menu").label("Saved request").transition(rune::Transition::none())
+    let mut menu = parts::menu_surface(ui, "compose-item-menu", 220.0)
+        .role("menu").label("Saved request")
         .modal(true, done);
     menu = match target {
         Target::Saved(id) => {
@@ -872,7 +925,7 @@ fn item_menu(c: &Compose, ui: &Ui, target: Target, at: Option<rune::PointerPress
                     done(s);
                 }));
             }
-            menu.child(el().w_full().h(1.0).my(4.0).fill(ui.border)).child(line("Delete".into(), true).on_press(move |s: &mut WinState| {
+            menu.child(parts::menu_rule(ui)).child(line("Delete".into(), true).on_press(move |s: &mut WinState| {
                 s.compose.delete(target);
                 done(s);
             }))
@@ -888,7 +941,7 @@ fn item_menu(c: &Compose, ui: &Ui, target: Target, at: Option<rune::PointerPress
                 s.compose.start_rename(target);
                 done(s);
             }))
-            .child(el().w_full().h(1.0).my(4.0).fill(ui.border))
+            .child(parts::menu_rule(ui))
             .child(line(delete, true).on_press(move |s: &mut WinState| {
                 s.compose.delete(target);
                 done(s);
@@ -908,10 +961,13 @@ pub fn screen(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
     if let Some(Popup::Item(target, at)) = s.compose.popup {
         layer.extend(item_menu(&s.compose, ui, target, at));
     }
-    row().w_full().grow(1.0).min_h(0.0)
-        .child(sidebar(s, ui))
-        .child(el().w(1.0).h_full().fill(ui.border))
-        .child(editor(s, ui, layer))
-        .child(el().w(1.0).h_full().fill(ui.border))
-        .child(answer(s, ui))
+    // Three columns, and a divider over each of the two boundaries between them.
+    let (side, wide) = (s.split_size(Handle::ComposeSide), s.split_size(Handle::ComposeAnswer));
+    el().w_full().grow(1.0).min_h(0.0)
+        .child(row().w_full().h_full()
+            .child(sidebar(s, ui, side))
+            .child(editor(s, ui, layer))
+            .child(answer(s, ui, wide)))
+        .child(layout_ui::grip_at_x(s, ui, Handle::ComposeSide, side))
+        .child(layout_ui::grip(s, ui, Handle::ComposeAnswer).pin(None, Some(0.0), Some(wide - (GRIP + 1.0) / 2.0), Some(0.0)))
 }

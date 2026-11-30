@@ -626,7 +626,8 @@ On the control socket:
 {"cmd":"breakpoints","op":"list"}          → {"ok":true,"held":[{"id":7,"seq":12,"phase":"request","since":"2026-11-30T12:00:00.123+01:00",
                                                "head":{"method":"POST","url":"https://…","headers":[["host","…"],…]},
                                                "body_b64":"…","body_too_large":false,
-                                               "rule":"breakpoints#0","method":"POST","url":"https://…","body_decoded_from":null}]}
+                                               "rule":"breakpoints#0","method":"POST","url":"https://…","body_decoded_from":null,
+                                               "timeout_ms":300000}]}
 {"cmd":"breakpoints","op":"resume","id":7,"edit":null}                       → {"ok":true}
 {"cmd":"breakpoints","op":"resume","id":7,"edit":{"url":"https://…","body_b64":"…"}}
 {"cmd":"breakpoints","op":"abort","id":7}                                    → {"ok":true}
@@ -701,7 +702,12 @@ the window closes. It has no private way to a proxy: what it shows it reads from
 session's files, and what it asks for (`record`, `repeat`, `compose`) it asks over the
 control socket, as the command line does.
 
-The toolbar switches between the window's two tabs:
+The toolbar switches between the window's two tabs, and beside them says how the proxy
+stands, as chips: whether it records (a press pauses or resumes), the address it listens on
+(a press copies it), the system proxy while it points here, and the Chrome extension when
+the proxy has a bridge (a press opens "Chrome extension…"). At its right are the list's
+view and filter and, as icons with a tooltip each, Pause/Resume, Clear, where the detail
+pane is, and the menu.
 
 - **Traffic**: what passed through the proxy, as a list (in order, or by client and host)
   and, beside it, the selected exchange in full. A press selects; with ⌘ held a row joins
@@ -716,6 +722,8 @@ The toolbar switches between the window's two tabs:
 | ⌘E | Traffic | **Edit in Compose**: opens the selected request as a draft |
 | ⌘T | both | a new, empty draft in Compose |
 | ⌘↵ | Compose | sends the draft in front (↵ in the URL field does too) |
+| ⌘↵ | Traffic | **Execute**: lets the held exchange that is shown go on, with what was changed in its pane |
+| ⌘↵ | a rule's editor | **Save**: sets the rule in the proxy (↵ in any of its one-line fields does too) |
 | ⌘S | Compose | saves the draft in front |
 | ⌘W | Compose | closes the draft in front (with none open: the window) |
 | ⇧⌘T | both | **Reopen closed draft**: brings back the draft that was closed last |
@@ -771,9 +779,127 @@ is searched as it was when the last key was typed.
   `http://geist.proxy/` for a device that uses the proxy, the path of `ca.pem` on this
   machine (Copy path, Reveal in Finder) and the command `geist ca install` to copy.
   The window installs nothing and trusts nothing itself.
+- **Detail pane under the list / beside the list** and **Reset layout**, see "Layout".
 - **Copy Data API address**, when the proxy has one.
 
 Menus that open at the pointer open where there is room and stay inside the window.
+
+### Layout
+
+What stands where in the window is yours to change, with the pointer:
+
+- **Dividers.** Between the list and the detail pane, between the list and Find's panel,
+  between Compose's three columns (saved and history, editor, answer), and under the body
+  of a held exchange. A divider is a hairline that widens and takes the accent when
+  pointed at, with a resize cursor: drag it and the panes follow; double-click it and its
+  pane has its default size again. Neither side can be dragged to nothing or off the
+  window: the list keeps 320 points and the detail pane 360 (96 and 180 of height when it
+  is under the list), Find 110 and the list above it 90, Compose's left column 200, its
+  answer 300 and the editor between them 420. When the window is resized a pane you have
+  sized keeps its share of the window, within the same minimums; one you have not touched
+  keeps its default.
+- **Columns.** Drag the edge of a column in the list's header to resize it (a column left
+  of the path by its right edge, one right of it by its left); double-click the edge for
+  its default width. The path takes the width the others leave. A right-click on the
+  header, or the button at its end, chooses the columns: number, start time, method, host,
+  status code, content type, duration, response size, request size, protocol, client or
+  process, identity. (The content type is read from each exchange's record the first time
+  its line is shown.) In a list too narrow for all that is switched on, the path keeps 96
+  points and columns are left out, the protocol first and the status code last; the menu
+  says "no room" beside one that is on and not shown. **Reset columns** is in that menu.
+- **Where the detail pane is.** The toolbar's button (and the menu) puts it beside the
+  list or under it, as Charles and a browser's developer tools offer. Each place has its
+  own divider and remembers its own size.
+
+All of it is remembered in `layout.json` in the proxy's configuration directory (beside
+`ca.pem`; `~/Library/Application Support/geist/` on macOS), written when a divider
+is let go or a menu changes something, to a file beside it that is then moved into its
+place. A `layout.json` that cannot be read as one is ignored and replaced by the defaults;
+numbers in it that are no sizes fall back to theirs. **Reset layout** in the menu puts
+everything back. A window opened on a scene (`--scene`) reads and writes no layout.
+
+### The rules bar
+
+Under the Traffic screen stands what changes the traffic (see "Changing traffic: the
+rules"):
+
+```text
+Rules  Block (2/3)  Map Local (1)  Map Remote (1)  Rewrite (1)  Breakpoints (1)  |  No Caching ●  Block Cookies ○        ⏸ 2 held
+```
+
+A list's number is how many of its rules are switched on, `2/3` when some are off. The two
+switches switch at once. A press on a list opens its **panel**: every rule on one line
+(its pattern, an arrow, what it does), with a tick to switch it on or off, ↑ ↓ to move it
+(the order is the order rules are asked in), **Edit**, **Duplicate**, × to remove it, and
+**Add rule**.
+
+The rules are the proxy's, and the window keeps no copy it could change by itself. It shows
+what `rules get` answered, and every change is one `rules set` of the whole rule set:
+read in that moment, changed in the one place, set, and read again, on a worker thread.
+What the proxy refuses (`rewrite#1: step 0: …`) is said in the panel in the proxy's words,
+and nothing has changed. A change asked for on a rule that somebody else has moved or
+changed meanwhile is not made; the list then shows the rules as they are. What the command
+line changes shows here by itself: the proxy is asked every two seconds while a panel is
+open, every five while the Traffic screen is shown.
+
+**The editor of a rule** has the pattern twice: as one line, as the command line takes it
+(`POST https://example.com/api/*?debug=*`), and as fields (scheme, host, port, path,
+query, method). Typing into either fills the other; the fields are what the rule is made
+from (a `?` wildcard in a host or path can only be said there). Then, by kind: Block —
+answer 403 or close the connection; Map Local — a file or a folder (with the system's
+dialog), status, content type; Map Remote — the target and whether the Host header is
+kept; Rewrite — the steps in the order they run, each built from three choices (request
+or response; header, URL, query, body, status; set, add, remove, replace) of which only
+those are offered that the proxy would take, with the texts a step of that kind has;
+Breakpoint — at the request, at the response, or both. Nothing is set until **Save**; the
+proxy checks the rule and the editor stays open with its reason when it is refused.
+
+**From a row** (right click): **Block this host**, **Block this URL**, **Map Local…**,
+**Map Remote…**, **Rewrite…**, **Breakpoint on this URL** open the editor filled in from
+that exchange (the host and port, or the URL without its query). A tunnel can be blocked
+by its host and nothing else.
+
+**What the rules touched.** A row has a small purple mark when a rule touched its exchange
+(point at it for the rules' ids and what those rules are now). The filter finds them:
+`is:ruled`, `rule:block` (any rule of that list), `rule:rewrite#2` (that rule),
+`rule:no_caching`; and `is:held` what a breakpoint holds now. Overview lists the rules of
+the selected exchange. Where a rule changed the request or the response, the Request and
+Response tabs have a switch **Original | Changed**: Original (what the client sent, what
+the site sent) is shown first, Changed is the head and body that went on
+(`sent`/`delivered` of the record, `raw/N.req.sent.bin`, `raw/N.res.delivered.bin`), and a
+line in the rules' colour says on both which one the site saw or the client got.
+
+**A session that is only read** has its marks and its filters, which are the session's
+own; the bar has no numbers, and a panel says that no proxy is running and offers nothing
+to set.
+
+### Breakpoints in the window
+
+An exchange that a breakpoint holds has an amber pause mark in its row, the status line
+says `1 held`, and the bar has **⏸ 1 held**: a press goes to the next held exchange (one
+that is not recorded has no row and is shown all the same). Selecting a held row shows, in
+place of the detail tabs, **what is held**: the request before it leaves or the response
+before it is delivered, the breakpoint that holds it, since when, and how long until it
+goes on by itself, unchanged (`--breakpoint-timeout`, 300 s). Its head can be changed (a
+request's method and URL, a response's status; the header lines as ordered rows that can
+be switched off, moved, removed and added) and its body when the proxy read it whole: as
+text, with **Format JSON**. A body that came compressed is shown decoded, and the pane
+says that it goes on without the coding; one larger than the proxy takes into memory says
+"Too large to edit: it will pass through as it is"; one that is no text goes on as it is.
+
+- **Execute** (⌘↵) lets it go on: with what differs from what was held, and only that
+  (`breakpoints resume` with an `edit`), or exactly as it came when nothing was changed
+  (`"edit": null`).
+- **Abort** ends it where it is held.
+- **Execute all** (when several are held) lets every one go on, those changed in their
+  panes with their changes.
+
+An edit the proxy refuses is said in the pane in the proxy's words, and the exchange stays
+held with what was typed. A hold that ends from somewhere else — `geist breakpoint
+resume`, its time running out, the proxy stopping — takes its pane away, and the exchange
+says why. What is held is asked of the proxy (`breakpoints list`) on a worker when the
+index says a hold began or ended, and every two seconds while anything is held or a
+breakpoint is switched on.
 
 ### Compose
 

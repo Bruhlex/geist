@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use rune::{Align, Color, Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, Mods, Side, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, Mods, Side, Span, TextEdit, Tx, col, el, icon, row, text, text_input};
 use serde_json::json;
 use geist_core::{RunningProxy, control, marks, session, sysproxy};
 
@@ -24,9 +24,12 @@ use crate::viewers::Viewer;
 use crate::compose::Compose;
 use crate::detail::{self, Pane};
 use crate::feed::{self, Feed, Source};
-use crate::list::{self, LIST_W, ROW_H};
+use crate::layout::Layout;
+use crate::layout_ui::{self, Grip, Handle, Sizes};
+use crate::list::{self, ROW_H};
 use crate::model::{Entry, Filter, Model, Row, View};
-use crate::theme::{self, Ui, font, mono, tool_button};
+use crate::parts::{self, GRIP};
+use crate::theme::{self, BAR_H, PAD, R_M, R_S, S2, S3, S4, Ui, tool_button};
 
 /// The tabs of the detail pane.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -230,6 +233,10 @@ pub struct WinState {
     pub certificate: Option<Certificate>,
     /// "Chrome extension…" is open.
     pub extension: Option<Extension>,
+    /// The proxy's rules as it last reported them, and the panel that shows a list of them.
+    pub rules: crate::rules_ui::RulesUi,
+    /// What the proxy's breakpoints hold, and the panes in which that is changed.
+    pub held: crate::breakpoint_ui::HeldUi,
     /// When the proxy was last asked how its bridge stands.
     bridge_read: f64,
     /// Where the proxy keeps its certificate authority and what it saved of the system's
@@ -253,6 +260,20 @@ pub struct WinState {
     _runtime: Option<tokio::runtime::Runtime>,
     /// The temporary directory of a scene's canned session, kept for as long as it is shown.
     pub scene: Option<tempfile::TempDir>,
+    /// Where the dividers stand, which columns the list shows, where the detail pane is.
+    pub layout: Layout,
+    /// Where the layout is remembered (`layout.json`). `None`: it is not written anywhere
+    /// (a scene, a test that names no directory).
+    pub layout_dir: Option<PathBuf>,
+    /// What was last measured of the window, for the dividers.
+    pub sizes: Sizes,
+    /// The divider that is being dragged.
+    pub grip: Option<Grip>,
+    /// The menu of the list's columns is open: where the pointer was, or under its button.
+    pub columns_menu: Option<Option<rune::PointerPress>>,
+    /// The content types of the exchanges the list has shown with that column on, read
+    /// from their records once each.
+    pub(crate) content_types: RefCell<std::collections::HashMap<u64, String>>,
 }
 
 impl Default for WinState {
@@ -282,6 +303,8 @@ impl Default for WinState {
             find: None,
             certificate: None,
             extension: None,
+            rules: Default::default(),
+            held: Default::default(),
             bridge_read: 0.0,
             config_dir: None,
             runners: None,
@@ -291,6 +314,12 @@ impl Default for WinState {
             marks_read: 0.0,
             _runtime: None,
             scene: None,
+            layout: Layout::default(),
+            layout_dir: None,
+            sizes: Sizes::default(),
+            grip: None,
+            columns_menu: None,
+            content_types: RefCell::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -300,7 +329,10 @@ impl WinState {
     pub fn of_session(dir: &Path) -> io::Result<WinState> {
         // Said by the core in its own words when `dir` is no session.
         session::Session::open(dir)?;
-        Ok(WinState { model: Model::open(dir)?, status: Status { origin: Origin::Session, ..Status::default() }, ..WinState::default() })
+        let mut model = Model::open(dir)?;
+        // Nobody records into it: whatever its index says began to be held is not held.
+        model.set_holds_nothing(true);
+        Ok(WinState { model, status: Status { origin: Origin::Session, ..Status::default() }, ..WinState::default() })
     }
 
     /// The proxy that answers on `control`: its session, followed as it is recorded.
@@ -352,22 +384,140 @@ impl WinState {
     /// port, whether the system points at it. Beside what the proxy says of the system
     /// proxy counts what is saved in the window's own config directory: the two are the
     /// same directory unless the proxy was started with another.
+    ///
+    /// The proxy is asked here, on the caller's thread, for no longer than the control
+    /// socket's timeout: for a window that is starting or has just got its proxy. Where a
+    /// person is waiting (the menu), [`WinState::refresh_status_soon`] asks on a worker.
     pub fn refresh_status(&mut self) {
-        let said = self.proxy().and_then(|(control, _)| control::request(&control, "status").ok()).filter(|said| said["ok"] == true);
-        let saved = self.config_dir.as_ref().map(|dir| self.status.address.parse::<SocketAddr>().is_ok_and(|http| sysproxy::points_at(dir, http)));
+        let asked = self.proxy().map(|(control, _)| control::request(&control, "status"));
+        if let Some(Err(e)) = &asked
+            && e.kind() == io::ErrorKind::TimedOut
+        {
+            self.status.error = e.to_string();
+        }
+        let said = asked.and_then(Result::ok).filter(|said| said["ok"] == true);
+        if said.is_none() {
+            // Asked and not answered: nothing is known of a bridge.
+            self.status.bridge = None;
+        }
+        self.apply_status(said.as_ref());
+    }
+
+    /// [`WinState::refresh_status`] without waiting: what is saved in the window's own
+    /// config directory counts at once, and the proxy is asked on a worker; what it says
+    /// is taken when it has said it. A proxy that does not answer is said in the status
+    /// line after the timeout.
+    pub fn refresh_status_soon(&mut self) {
+        self.apply_status(None);
+        if let Some((control, _)) = self.proxy() {
+            self.jobs.status(control);
+        }
+    }
+
+    /// Whether the saved state in the window's config directory says the system points at
+    /// the proxy that is shown. Without a proxy here there is no address to compare with:
+    /// whatever is saved then is still to be put back, and counts. `None` without a
+    /// config directory.
+    fn saved_points_here(&self) -> Option<bool> {
+        self.config_dir.as_ref().map(|dir| match self.status.address.parse::<SocketAddr>() {
+            Ok(http) => sysproxy::points_at(dir, http),
+            Err(_) => sysproxy::status(dir).is_some(),
+        })
+    }
+
+    /// Takes what the proxy said of itself (`status`), when it said anything, and what is
+    /// saved of the system proxy.
+    pub(crate) fn apply_status(&mut self, said: Option<&serde_json::Value>) {
+        let saved = self.saved_points_here();
         if let Some(said) = &said {
             let text = |key: &str| said[key].as_str().map(str::to_string);
             (self.status.api, self.status.socks) = (text("api"), text("socks"));
         }
-        // Without a proxy to ask there is no bridge either.
-        self.status.bridge = said.as_ref().map(|said| &said["bridge"]).filter(|bridge| bridge.is_object()).map(|bridge| BridgeStatus {
-            addr: bridge["addr"].as_str().unwrap_or_default().to_string(),
-            connected: bridge["connected"] == true,
-            browser: bridge["browser"].as_str().map(str::to_string),
-        });
+        match &said {
+            Some(said) => {
+                self.status.bridge = Some(&said["bridge"]).filter(|bridge| bridge.is_object()).map(|bridge| BridgeStatus {
+                    addr: bridge["addr"].as_str().unwrap_or_default().to_string(),
+                    connected: bridge["connected"] == true,
+                    browser: bridge["browser"].as_str().map(str::to_string),
+                });
+            }
+            // Without a proxy to ask there is no bridge either.
+            None if self.proxy().is_none() => self.status.bridge = None,
+            // A proxy that is being asked on a worker: what it said last stands until it
+            // has answered ([`WinState::refresh_status_soon`]).
+            None => {}
+        }
         if said.is_some() || saved.is_some() {
             self.status.system_proxy = said.is_some_and(|said| said["system_proxy"] == true) || saved == Some(true);
         }
+    }
+
+    /// What the window does when the app quits, in this order: the system's proxy
+    /// settings are put back when they point at the window's own proxy (through the runner
+    /// the window was given), the open drafts are written, and the proxy the window
+    /// started is stopped in order (what is in flight gets its end on record, a WebSocket
+    /// its close line, the control socket's file goes); a proxy that is only followed is
+    /// let go of. Returns what there is to say about it, for stderr: the window is gone.
+    ///
+    /// The toolkit ends the process when its quit hooks have run, without dropping
+    /// anything, so nothing here may be left to a destructor. And nothing here waits for
+    /// good: putting the system proxy back is given `within`, stopping the proxy what is
+    /// left of that and a second at least.
+    pub fn quit(&mut self, within: std::time::Duration) -> Vec<String> {
+        use std::sync::mpsc::channel;
+        let deadline = std::time::Instant::now() + within;
+        let left = || deadline.saturating_duration_since(std::time::Instant::now());
+        let mut said = Vec::new();
+
+        // First, while the proxy still answers: the system is not left pointing at a port
+        // that is closed.
+        if self.status.origin == Origin::Own
+            && let (Some(runners), Some(dir)) = (self.runners.clone(), self.config_dir.clone())
+            && let Ok(http) = self.status.address.parse::<SocketAddr>()
+            && sysproxy::points_at(&dir, http)
+        {
+            let (done, put_back) = channel();
+            let spawned = std::thread::Builder::new().name("geist-quit".into()).spawn(move || {
+                let _ = done.send(runners().and_then(|mut runner| sysproxy::off(&dir, &mut *runner)));
+            });
+            let again = "`geist system-proxy off` puts it back";
+            match spawned.map_err(|e| e.to_string()).and_then(|_| put_back.recv_timeout(left()).map_err(|_| format!("not within {} s", within.as_secs_f32()))) {
+                Ok(Ok(_)) => {
+                    self.status.system_proxy = false;
+                    said.push("system proxy off: the network services have what they had before".to_string());
+                }
+                Ok(Err(e)) => said.push(format!("the system proxy could not be put back ({e}): the system still points at {http}, where nothing listens now; {again}")),
+                Err(why) => said.push(format!("the system proxy was not put back ({why}): the system still points at {http}, where nothing listens now; {again}")),
+            }
+        }
+
+        // What was typed last.
+        self.compose.flush(None);
+
+        // The proxy: stopped on its runtime, and waited for on a thread that can be given up on.
+        if self.feed.control().is_some() || self._runtime.is_some() {
+            let own = self.status.origin == Origin::Own;
+            let feed = std::mem::replace(&mut self.feed, Feed::start(Source::Closed, || {}));
+            let runtime = self._runtime.take();
+            let (done, stopped) = channel();
+            let spawned = std::thread::Builder::new().name("geist-quit".into()).spawn(move || {
+                // Letting go of the feed stops a proxy of the window's own and waits until it has.
+                drop(feed);
+                if let Some(runtime) = runtime {
+                    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+                }
+                let _ = done.send(());
+            });
+            let wait = left().max(std::time::Duration::from_secs(1));
+            if spawned.is_err() || stopped.recv_timeout(wait).is_err() {
+                if own {
+                    said.push(format!("the proxy on {} did not stop within {} s: what was in flight may have no end on record", self.status.address, wait.as_secs_f32()));
+                }
+            } else {
+                self.model.set_stopped();
+            }
+        }
+        said
     }
 
     /// A window with nothing in it but the reason.
@@ -378,10 +528,22 @@ impl WinState {
     /// Shows the session in `dir` instead of what is shown now. A proxy that was followed
     /// is let go of; the window's own is stopped. A directory that is no session leaves
     /// everything as it is and is said in the status line.
+    ///
+    /// While the system's proxy settings point at the window's own proxy it is refused, as
+    /// stopping that proxy is: the system would be left pointing at a port nobody listens on.
     pub fn open_session(&mut self, dir: &Path) {
         self.menu = false;
+        if self.status.origin == Origin::Own && self.proxy().is_some() && (self.status.system_proxy || self.saved_points_here() == Some(true)) {
+            self.status.system_proxy = true;
+            self.status.error = "the system proxy points at this proxy, which opening a session would stop: switch it off first (Menu, System proxy), then open the session".into();
+            return;
+        }
         match WinState::of_session(dir) {
-            Ok(opened) => self.replace_session(opened),
+            Ok(opened) => {
+                self.replace_session(opened);
+                // What is saved of the system proxy is not the session's: it still counts.
+                self.apply_status(None);
+            }
             Err(e) => self.status.error = e.to_string(),
         }
     }
@@ -406,7 +568,13 @@ impl WinState {
         // What was found was found in the session that was shown.
         self.find = None;
         self.certificate = None;
+        // The rules and what is held are another proxy's now, or nobody's.
+        self.rules = Default::default();
+        self.held = Default::default();
+        self.detail.view.rules = Default::default();
         *self.rows_cache.borrow_mut() = None;
+        self.content_types.borrow_mut().clear();
+        self.columns_menu = None;
         // The pane's workers go on waking this window.
         self.detail = Pane::with_waker(self.detail.waker());
     }
@@ -443,15 +611,26 @@ impl WinState {
             self.status.error = "this proxy has no control socket: it cannot be paused from here".into();
             return;
         };
-        match control::request_json(control, &json!({"cmd": "record", "on": on})) {
-            Ok(reply) if reply["ok"] == true => {
+        // Asked on a worker: a proxy that is stuck must not hold the window. What it
+        // answered is shown when it has ([`WinState::recording_switched`]).
+        self.status.error.clear();
+        self.jobs.record(control.to_path_buf(), on);
+    }
+
+    /// What the proxy on `control` answered to `record`: whether it records now, or why
+    /// nothing was switched.
+    pub(crate) fn recording_switched(&mut self, control: &Path, result: Result<bool, String>) {
+        // The answer of a proxy the window has let go of meanwhile says nothing about this one.
+        if self.feed.control() != Some(control) {
+            return;
+        }
+        match result {
+            Ok(now) => {
                 // What the index is about to say; said twice, it changes nothing.
-                let now = reply["recording"].as_bool().unwrap_or(on);
                 self.model.apply_line(&json!({"kind": "recording", "on": now}).to_string());
                 self.status.error.clear();
             }
-            Ok(reply) => self.status.error = format!("the proxy did not switch recording: {}", reply["error"].as_str().unwrap_or("no reason given")),
-            Err(e) => self.status.error = e.to_string(),
+            Err(why) => self.status.error = format!("recording was not switched: {why}"),
         }
     }
 
@@ -510,10 +689,15 @@ impl WinState {
 
     fn set_selected(&mut self, seq: Option<u64>) {
         if self.selected != seq {
-            // Which message of a WebSocket is open is said of one exchange, not of the next.
+            // Which message of a WebSocket is open is said of one exchange, not of the next;
+            // and every exchange is first shown as it came, not as the rules left it.
             self.detail.view.message = None;
+            (self.detail.view.request_changed, self.detail.view.response_changed) = (false, false);
+            // A hold that was shown without a row gives way to the row that was chosen.
+            self.held.pinned = None;
         }
         self.selected = seq;
+        self.sync_hold();
         // Nothing is open: there is no session to write it to.
         if self.model.dir().as_os_str().is_empty() {
             return;
@@ -688,7 +872,8 @@ impl WinState {
     /// Menu, Chrome extension…: how the extension is connected, and whether one is.
     pub fn open_extension(&mut self) {
         self.menu = false;
-        self.refresh_status();
+        // Asked on a worker: the panel opens whether or not the proxy answers.
+        self.refresh_status_soon();
         self.extension = Some(Extension::of(self.config_dir.as_deref()));
     }
 
@@ -747,7 +932,11 @@ impl WinState {
             feed::apply(&mut self.model, event);
             changed = true;
         }
-        changed | self.take_done() | self.take_hits()
+        // A hold began or ended: the proxy is asked what it holds now.
+        self.follow_holds();
+        let done = self.take_done();
+        self.sync_hold();
+        changed | done | self.take_hits()
     }
 
     /// The keys of the two tabs: `mod+enter` sends, `mod+s` saves, `mod+t` opens a new
@@ -758,6 +947,14 @@ impl WinState {
         let mods = event.mods;
         if !mods.cmd || mods.alt || self.repeat_dialog.is_some() || self.certificate.is_some() {
             return false;
+        }
+        // Over a rule that is being edited, `mod+enter` saves it and nothing else is asked.
+        if self.rules.panel.is_some() {
+            let saves = !mods.shift && event.key == Key::Enter && self.rules.form().is_some();
+            if saves {
+                self.save_rule();
+            }
+            return saves;
         }
         if mods.shift {
             // With no draft to bring back the key is nobody's.
@@ -771,6 +968,12 @@ impl WinState {
         match (self.screen, &event.key) {
             (_, Key::Command('f')) => self.open_find(),
             (Screen::Compose, Key::Enter) if self.compose.current().is_some() => self.send_draft(),
+            // The held exchange that is shown goes on, with what was changed.
+            (Screen::Traffic, Key::Enter) if self.shown_item().is_some() => {
+                if let Some(id) = self.shown_item().map(|item| item.id) {
+                    self.execute_held(id);
+                }
+            }
             (Screen::Compose, Key::Command('s')) if self.compose.current().is_some() => self.compose.save_current(0),
             (_, Key::Command('t')) => {
                 self.screen = Screen::Compose;
@@ -944,13 +1147,35 @@ pub fn poll(s: &mut WinState, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(400));
     }
     // Whether an extension is connected changes without the window's doing: while that is
-    // on show (the panel, a draft in Compose), the proxy is asked now and then.
+    // on show (the panel, a draft in Compose), the proxy is asked now and then: on a worker,
+    // so that a proxy that says nothing does not hold the window (what it answers wakes it).
     if (s.extension.is_some() || s.screen == Screen::Compose) && s.proxy().is_some() && clock - s.bridge_read >= 2.0 {
         s.bridge_read = clock;
-        let before = s.status.bridge.clone();
-        s.refresh_status();
-        changed |= s.status.bridge != before;
+        s.refresh_status_soon();
         tx.wake_after(std::time::Duration::from_secs(2));
+    }
+    // The rules are the command line's to change too: the proxy is asked for them now and
+    // then while they are on show, more often while a list of them is open. On a worker.
+    if s.proxy().is_some() && (s.rules.panel.is_some() || s.screen == Screen::Traffic) {
+        let every = if s.rules.panel.is_some() { 2.0 } else { 5.0 };
+        if clock - s.rules.read_at >= every {
+            s.rules.read_at = clock;
+            s.read_rules();
+            tx.wake_after(std::time::Duration::from_secs_f64(every));
+        }
+    }
+    // What is held changes without the window's doing (a hold ends by itself, or from the
+    // command line), and an exchange that is not recorded is held without a line to say so.
+    if s.watches_holds() && clock - s.held.read_at >= 2.0 {
+        s.held.read_at = clock;
+        s.read_held();
+        tx.wake_after(std::time::Duration::from_secs(2));
+    }
+    // The pane of a held exchange counts down the time it has left.
+    if s.screen == Screen::Traffic && s.shown_item().is_some() && clock - s.held.ticked_at >= 1.0 {
+        s.held.ticked_at = clock;
+        changed = true;
+        tx.wake_after(std::time::Duration::from_secs(1));
     }
     // The marks are the command line's to change too; a look now and then is enough.
     if clock - s.marks_read >= 1.0 {
@@ -977,7 +1202,7 @@ pub fn shortcut(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn on_key(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
     // The arrows are the list's, and the list is not in sight in Compose.
-    if s.screen != Screen::Traffic || s.repeat_dialog.is_some() || !s.key(event) {
+    if s.screen != Screen::Traffic || s.repeat_dialog.is_some() || s.rules.panel.is_some() || !s.key(event) {
         return false;
     }
     let [offset, viewport] = s.scroll.get();
@@ -990,21 +1215,37 @@ pub fn on_key(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn view(s: &WinState, _: &mut Cx<WinState>) -> El {
     let ui = Rc::new(Ui::new());
     let mut layer = Vec::new();
+    // How much there is to divide, for the dividers: measured, and drawn again when it changes.
+    let measured = |page: El| page.on_layout(|s: &mut WinState, rect: [f32; 4]| s.sizes.panes = [rect[2], rect[3]]);
     let panes = match s.screen {
         Screen::Traffic => {
-            let mut left = col().w(LIST_W).h_full().child(list::list(s, &ui));
+            let below = s.detail_below();
+            let mut left = col().key("traffic-left").min_w(0.0).min_h(0.0)
+                .on_layout(|s: &mut WinState, rect: [f32; 4]| s.sizes.left = [rect[2], rect[3]])
+                .child(list::list(s, &ui));
             if let Some(find) = &s.find {
-                left = left.child(list::find_panel(&ui, find));
+                let height = s.split_size(Handle::FindH);
+                left = left.child(list::find_panel(&ui, find).h(height))
+                    .child(layout_ui::grip(s, &ui, Handle::FindH).pin(Some(0.0), None, Some(0.0), Some(height - (GRIP + 1.0) / 2.0)));
             }
-            row().w_full().grow(1.0).min_h(0.0)
-                .child(left)
-                .child(el().w(1.0).h_full().fill(ui.border))
-                .child(detail(s, &ui))
+            // The pane of the selected exchange, beside the list or under it.
+            let pane = el().grow(1.0).min_w(0.0).min_h(0.0).child(detail(s, &ui));
+            let (split, grip) = if below {
+                let height = s.split_size(Handle::ListH);
+                (col().w_full().h_full().child(left.w_full().h(height)).child(pane.w_full()), layout_ui::grip_at_y(s, &ui, Handle::ListH, height))
+            } else {
+                let width = s.split_size(Handle::ListW);
+                (row().w_full().h_full().child(left.w(width).h_full()).child(pane.h_full()), layout_ui::grip_at_x(s, &ui, Handle::ListW, width))
+            };
+            measured(theme::swapped("page-traffic", el().w_full().grow(1.0).min_h(0.0).child(split).child(grip)))
         }
-        Screen::Compose => crate::compose::view::screen(s, &ui, &mut layer),
+        Screen::Compose => measured(theme::swapped("page-compose", crate::compose::view::screen(s, &ui, &mut layer))),
     };
     if let (Screen::Traffic, Some(at)) = (s.screen, s.context) {
         layer.extend(crate::menu::context_menu(s, &ui, at));
+    }
+    if let (Screen::Traffic, Some(at)) = (s.screen, s.columns_menu) {
+        layer.extend(list::columns_menu(s, &ui, at));
     }
     if let Some(dialog) = &s.repeat_dialog {
         layer.push(crate::menu::repeat_dialog(&ui, dialog));
@@ -1015,88 +1256,121 @@ pub fn view(s: &WinState, _: &mut Cx<WinState>) -> El {
     if let Some(panel) = &s.extension {
         layer.push(crate::menu::extension_panel(&ui, panel, s));
     }
-    let base = col().w_full().h_full().fill(ui.bg_primary)
+    if let Some(panel) = &s.rules.panel {
+        layer.push(crate::rules_view::panel(s, &ui, panel));
+    }
+    // What the window holds lands at once: a page, a tab's body, another exchange or draft
+    // takes the place of what was there in the same frame. Left to itself the toolkit fades
+    // every element in and out on a press and moves what it takes for the same element, so
+    // that one page was seen travelling into the next. (Colours keep their springs, and
+    // what is laid over the window, menus and dialogs, its own way of appearing.)
+    let mut base = col().w_full().h_full().fill(ui.bg_primary).instant_changes()
         // Before any field takes a key: these work wherever the focus is.
         .on_key_preview(shortcut)
         .child(toolbar(s, &ui, &mut layer))
-        .child(panes)
-        .child(status_line(s, &ui));
+        .child(panes);
+    // What changes the traffic stands under the traffic.
+    if s.screen == Screen::Traffic {
+        base = base.child(crate::rules_view::bar(s, &ui));
+    }
+    let base = base.child(status_line(s, &ui));
     rune_kit::root(base, layer)
 }
 
-/// One half of the switch between the window's two tabs.
-fn screen_tab(ui: &Ui, label: &str, screen: Screen, active: bool, first: bool) -> El {
-    el().key(format!("screen-{label}")).h(28.0).px(16.0).center()
-        .corners(if first { [6.0, 0.0, 0.0, 6.0] } else { [0.0, 6.0, 6.0, 0.0] })
-        .fill(if active { ui.accent_blue } else { ui.bg_tertiary })
-        .border(1.0, if active { ui.accent_blue } else { ui.border_subtle })
-        .hover(theme::ink().alpha(0.06))
+/// One of the window's two pages, as a tab of the toolbar.
+fn screen_tab(ui: &Ui, label: &str, screen: Screen, active: bool) -> El {
+    let mut tab = el().key(format!("screen-{label}")).h(BAR_H).px(12.0).center()
+        .hover(theme::ink().alpha(0.04))
         .cursor(Cursor::Pointer).role("tab").label(label).no_window_drag()
         .on_press(move |s: &mut WinState| s.screen = screen)
-        .child(text(label).font(font(600.0, 12.5, 16.0)).color(if active { Color::WHITE } else { ui.text_primary }))
+        .child(text(label).font(theme::heading()).color(if active { theme::ink() } else { ui.text_muted }));
+    if active {
+        tab = tab.child(el().pin(Some(10.0), None, Some(10.0), Some(0.0)).h(2.0).radius(1.0).fill(ui.accent_blue));
+    }
+    tab
 }
 
 /// The recording light: what the proxy is doing, and a press to pause or resume it.
 fn light(s: &WinState, ui: &Ui) -> El {
     let state = s.run_state();
-    let dot = match state {
-        RunState::Recording => ui.accent_red,
-        RunState::Paused => ui.accent_amber,
-        RunState::Stopped | RunState::ReadOnly | RunState::Idle => ui.text_muted,
+    let tone = match state {
+        RunState::Recording => Some(ui.accent_red),
+        RunState::Paused => Some(ui.accent_amber),
+        RunState::Stopped | RunState::ReadOnly | RunState::Idle => None,
     };
     let live = matches!(state, RunState::Recording | RunState::Paused);
-    let mut button = row().key("record").h(26.0).px(10.0).gap(7.0).center_y().radius(5.0)
-        .fill(if state == RunState::Recording { dot.alpha(0.16) } else { ui.bg_tertiary })
-        .border(1.0, if state == RunState::Recording { dot } else { ui.border })
-        .role("button").label(state.label()).no_window_drag()
-        .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
-        .child(text(state.label()).font(font(500.0, 12.0, 16.0)).color(ui.text_primary));
+    let mut chip = parts::status_chip(ui, tone, state.label()).key("record").role("button").label(state.label());
     if live {
-        button = button.hover(theme::ink().alpha(0.05)).cursor(Cursor::Pointer)
+        chip = chip.hover(theme::ink().alpha(0.05)).cursor(Cursor::Pointer)
             .help(if state == RunState::Recording { "Pause recording" } else { "Resume recording" })
             .on_press(|s: &mut WinState| s.toggle_recording());
     }
-    button
+    chip
 }
 
-/// One half of the switch between the two views.
-fn segment(ui: &Ui, label: &str, view: View, active: bool, first: bool) -> El {
-    el().h(26.0).px(11.0).center()
-        .corners(if first { [5.0, 0.0, 0.0, 5.0] } else { [0.0, 5.0, 5.0, 0.0] })
-        .fill(if active { ui.accent_blue.alpha(0.22) } else { ui.bg_tertiary })
-        .border(1.0, if active { ui.accent_blue } else { ui.border })
-        .hover(theme::ink().alpha(0.05))
-        .cursor(Cursor::Pointer).role("tab").label(label).no_window_drag()
-        .on_press(move |s: &mut WinState| s.view = view)
-        .child(text(label).font(font(500.0, 12.0, 16.0)).color(if active { theme::ink() } else { ui.text_primary }))
+/// How the proxy stands, as chips: whether it records, where it listens, and what else is
+/// worth a look (the system proxy when it points here, the Chrome extension, what is held).
+fn state_chips(s: &WinState, ui: &Ui) -> El {
+    let state = s.run_state();
+    let mut chips = row().gap(S2).center_y().shrink().min_w(0.0).child(light(s, ui));
+    if !s.status.address.is_empty() {
+        // Where to point a program: a press copies it.
+        chips = chips.child(row().key("address").h(24.0).px(8.0).gap(6.0).center_y().radius(R_M).hover(theme::ink().alpha(0.06)).hover_group()
+            .cursor(Cursor::Pointer).role("button").label("Copy the proxy's address").help("Copy the proxy's address").no_window_drag()
+            .on_press_tx(|s: &mut WinState, tx: &mut Tx| tx.copy(s.status.address.clone()))
+            .child(text(s.status.address.clone()).font(theme::data()).color(if state == RunState::Stopped { ui.text_muted } else { ui.text_primary }))
+            .child(icon(&parts::COPY, 12.0).color(ui.text_muted).group_opacity(0.0, 1.0)));
+    }
+    if s.system_busy || s.status.system_proxy {
+        chips = chips.child(parts::status_chip(ui, Some(ui.accent_amber), if s.system_busy { "System proxy…" } else { "System proxy" }).key("toolbar-system-proxy")
+            .help("The system's proxy settings point at this proxy. Menu, System proxy switches it off"));
+    }
+    if let Some(bridge) = &s.status.bridge {
+        let (tone, label) = match (bridge.connected, &bridge.browser) {
+            (true, Some(browser)) => (Some(ui.accent_green), browser.clone()),
+            (true, None) => (Some(ui.accent_green), "Extension".to_string()),
+            (false, _) => (None, "No extension".to_string()),
+        };
+        chips = chips.child(parts::status_chip(ui, tone, &label).key("toolbar-bridge").role("button").label("Chrome extension")
+            .hover(theme::ink().alpha(0.05)).cursor(Cursor::Pointer)
+            .help(if bridge.connected { "The Chrome extension is connected. Press for how it is set up" } else { "No Chrome extension is connected. Press for how to connect one" })
+            .on_press(|s: &mut WinState| s.open_extension()));
+    }
+    // On the Traffic page the rules bar says what is held; here it is said where it is seen.
+    let held = s.held_count();
+    if held > 0 && s.screen == Screen::Compose {
+        chips = chips.child(parts::status_chip(ui, Some(ui.accent_amber), &format!("{held} held")).key("toolbar-held").role("button").label("Show what is held")
+            .hover(theme::ink().alpha(0.05)).cursor(Cursor::Pointer).help("Exchanges a breakpoint holds. Press to go to the next one")
+            .on_press(|s: &mut WinState| s.show_next_held()));
+    }
+    chips
+}
+
+/// One half of the switch between the two views of the list.
+fn segment(ui: &Ui, label: &str, view: View, active: bool) -> El {
+    parts::segment(ui, label, active).on_press(move |s: &mut WinState| s.view = view)
 }
 
 fn toolbar(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
     let state = s.run_state();
-    let mut left = row().gap(10.0).center_y().child(light(s, ui));
-    if !s.status.address.is_empty() {
-        // Where to point a program: a press copies it.
-        left = left.child(el().key("address").h(26.0).px(6.0).center().radius(5.0).hover(theme::ink().alpha(0.05))
-            .cursor(Cursor::Pointer).role("button").label("Copy the proxy's address").help("Copy the proxy's address").no_window_drag()
-            .on_press_tx(|s: &mut WinState, tx: &mut Tx| tx.copy(s.status.address.clone()))
-            .child(text(s.status.address.clone()).font(mono(12.0)).color(if state == RunState::Stopped { ui.text_muted } else { ui.text_primary })));
-    }
-    let screens = row().center_y()
-        .child(screen_tab(ui, "Traffic", Screen::Traffic, s.screen == Screen::Traffic, true))
-        .child(screen_tab(ui, "Compose", Screen::Compose, s.screen == Screen::Compose, false).ml(-1.0));
-    let views = row().center_y()
-        .child(segment(ui, "Structure", View::Structure, s.view == View::Structure, true))
-        .child(segment(ui, "Sequence", View::Sequence, s.view == View::Sequence, false).ml(-1.0));
+    let screens = row().h_full().center_y()
+        .child(screen_tab(ui, "Traffic", Screen::Traffic, s.screen == Screen::Traffic))
+        .child(screen_tab(ui, "Compose", Screen::Compose, s.screen == Screen::Compose));
+    let views = parts::track(ui)
+        .child(segment(ui, "Structure", View::Structure, s.view == View::Structure))
+        .child(segment(ui, "Sequence", View::Sequence, s.view == View::Sequence));
 
-    let filter = row().key("filter").w(300.0).h(28.0).px(10.0).center_y().radius(5.0).no_window_drag()
-        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue)
-        .child(text_input(&s.filter, font(400.0, 12.5, 18.0)).single_line().grow(1.0).min_w(0.0).h(18.0)
+    let filter = row().key("filter").w(300.0).shrink().min_w(150.0).h(theme::FIELD_H).px(9.0).gap(7.0).center_y().radius(R_M).no_window_drag()
+        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue.alpha(0.7))
+        .child(icon(&parts::FILTER, 13.0).color(ui.text_muted))
+        .child(text_input(&s.filter, theme::body()).single_line().grow(1.0).min_w(0.0).h(18.0)
             .cursor(Cursor::Text)
-            .color(theme::ink()).placeholder("Filter: cart  host:example.com  -status:4xx", ui.text_muted).label("Filter")
+            .color(theme::ink()).placeholder("Filter: cart  host:example.com  -status:4xx", ui.text_faint).label("Filter")
             .on_edit(|s: &mut WinState| &mut s.filter));
 
     let live = matches!(state, RunState::Recording | RunState::Paused);
-    let mut pause = tool_button(ui, if state == RunState::Paused { "Resume" } else { "Pause" }, state == RunState::Paused).key("pause");
+    let paused = state == RunState::Paused;
+    let mut pause = parts::tool_icon(ui, if paused { &parts::PLAY } else { &parts::PAUSE }, if paused { "Resume recording" } else { "Pause recording" }, paused).key("pause");
     pause = if live { pause.on_press(|s: &mut WinState| s.toggle_recording()) } else { pause.opacity(0.4).disabled(true) };
 
     if s.menu {
@@ -1104,40 +1378,46 @@ fn toolbar(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
     }
     // The window's own buttons sit over the left end of this bar on macOS, so it starts
     // clear of them; the bar is also what the window is dragged by.
-    let lead = if cfg!(target_os = "macos") { 84.0 } else { 12.0 };
-    let mut bar = row().key("toolbar").w_full().h(44.0).pl(lead).pr(12.0).gap(12.0).center_y().window_drag()
+    let lead = if cfg!(target_os = "macos") { 80.0 } else { S3 };
+    // What the bar holds differs from one screen to the other: what stays (Pause, Menu) is
+    // at its new place at once, and what belongs to the list comes and goes with the list.
+    let (views, filter) = (theme::swapped("toolbar-views", views), filter.transition(rune::Transition::none()));
+    let sep = || el().w(1.0).h(18.0).fill(ui.border_subtle.alpha(0.7));
+    let mut bar = row().key("toolbar").w_full().h(BAR_H).pl(lead).pr(S3).gap(S3).center_y().window_drag().motion(rune::Spring::NONE)
         .fill(ui.bg_secondary).border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
         .child(screens)
-        .child(left);
+        .child(sep())
+        .child(state_chips(s, ui))
+        .child(el().grow(1.0));
     // What sorts, filters and clears the list is the list's.
-    bar = match s.screen {
-        Screen::Traffic => bar.child(views).child(el().grow(1.0)).child(filter),
-        Screen::Compose => bar.child(el().grow(1.0)),
-    };
-    bar = bar.child(pause);
     if s.screen == Screen::Traffic {
-        bar = bar.child(tool_button(ui, "Clear", false).key("clear").help("Hide what was recorded so far; no file is deleted")
-            .on_press(|s: &mut WinState| s.clear()));
+        bar = bar.child(views).child(filter);
     }
-    bar.child(tool_button(ui, "Menu ▾", s.menu).key(MENU_KEY).on_press(|s: &mut WinState| {
+    let mut tools = row().gap(6.0).center_y().child(pause);
+    if s.screen == Screen::Traffic {
+        let below = s.detail_below();
+        tools = tools
+            .child(parts::tool_icon(ui, &parts::CLEAR, "Clear: hide what was recorded so far; no file is deleted", false).key("clear").transition(rune::Transition::none())
+                .on_press(|s: &mut WinState| s.clear()))
+            .child(parts::tool_icon(ui, if below { &parts::PANEL_RIGHT } else { &parts::PANEL_BOTTOM }, if below { "Put the detail pane beside the list" } else { "Put the detail pane under the list" }, false)
+                .key("detail-placement").transition(rune::Transition::none())
+                .on_press(|s: &mut WinState| s.toggle_detail_placement()));
+    }
+    bar.child(tools.child(parts::tool_icon(ui, &parts::MENU, "Menu", s.menu).key(MENU_KEY).on_press(|s: &mut WinState| {
         s.menu = !s.menu;
         if s.menu {
-            // What the menu says of the proxy is what the proxy says now.
-            s.refresh_status();
+            // What the menu says of the proxy is what the proxy says now: asked on a
+            // worker, so that the menu opens whether or not the proxy answers.
+            s.refresh_status_soon();
         }
-    }))
+    })))
 }
 
 const MENU_KEY: &str = "menu";
 
-/// One line of the menu. `action` is `None` for a line that cannot be chosen now.
+/// One line of the menu. A line that cannot be chosen now takes no press.
 fn menu_item(ui: &Ui, label: &str, note: &str, enabled: bool) -> El {
-    let mut item = row().w_full().h(30.0).px(12.0).gap(16.0).center_y().radius(4.0)
-        .child(text(label).font(font(500.0, 12.5, 16.0)).color(if enabled { ui.text_primary } else { ui.text_muted.alpha(0.6) }).grow(1.0));
-    if !note.is_empty() {
-        item = item.child(text(note).font(font(400.0, 11.5, 14.0)).color(ui.text_muted.alpha(if enabled { 1.0 } else { 0.6 })));
-    }
-    if enabled { item.hover(theme::ink().alpha(0.06)).cursor(Cursor::Pointer).role("menuitem").label(label) } else { item.disabled(true) }
+    parts::menu_item(ui, label, note, enabled)
 }
 
 /// The toolbar's menu, open under its button.
@@ -1152,7 +1432,7 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
             Err(e) => s.status.error = format!("the folder dialog could not be shown: {e}"),
         });
     });
-    let rule = || el().w_full().h(1.0).my(4.0).fill(ui.border);
+    let rule = || parts::menu_rule(ui);
     // The window's own proxy is the window's to start and to stop; one it only follows is not.
     let live = s.proxy().is_some();
     let proxy = if s.can_stop_proxy() {
@@ -1193,12 +1473,15 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         }),
         None => menu_item(ui, "Copy Data API address", "not running", false),
     };
-    col().key("menu-list").w(330.0).padding(5.0).radius(6.0)
-        .fill(ui.bg_elevated).border(1.0, ui.border_subtle).hit()
-        .shadow(8.0, 24.0, Color::BLACK.alpha(0.35))
+    // Where things stand in the window: remembered in `layout.json`.
+    let below = s.detail_below();
+    let placement = menu_item(ui, if below { "Detail pane beside the list" } else { "Detail pane under the list" }, if below { "now under it" } else { "now beside it" }, true)
+        .key("menu-detail-placement").on_press(|s: &mut WinState| s.toggle_detail_placement());
+    let reset = menu_item(ui, "Reset layout", "dividers and columns", s.layout != crate::layout::Layout::default())
+        .key("menu-reset-layout").on_press(|s: &mut WinState| s.reset_layout());
+    parts::menu_surface(ui, "menu-list", 330.0)
         .anchored(MENU_KEY, Side::Bottom, Align::End, 4.0)
         .role("menu").label("Menu")
-        .transition(rune::Transition::none())
         .modal(true, |s: &mut WinState| s.menu = false)
         .child(open)
         .child(reopen)
@@ -1208,36 +1491,103 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         .child(certificate)
         .child(extension)
         .child(rule())
+        .child(placement)
+        .child(reset)
+        .child(rule())
         .child(copy)
 }
 
-/// The right-hand pane: the selected exchange, a tab of it at a time.
+/// Where in a URL its path begins: after the scheme and the host.
+fn path_start(url: &str) -> usize {
+    let host = url.find("://").map_or(0, |at| at + 3);
+    url[host..].find(['/', '?', '#']).map_or(url.len(), |at| host + at)
+}
+
+/// A URL to read: where it goes in a quiet ink, the path in the ink of what is read first.
+pub fn url_text(ui: &Ui, url: &str) -> El {
+    let split = path_start(url);
+    let mut shown = text(url.to_string()).font(theme::data()).color(ui.text_primary).wrap_anywhere().max_lines(3).selectable(true);
+    // An address with no path (a tunnel's host) is all there is to read.
+    if split > 0 && split < url.len() {
+        shown = shown.spans(vec![Span::new(0, split).color(ui.text_muted)]);
+    }
+    shown
+}
+
+/// The facts of [`summary`], each a chip: how it went in its colour, then how long it
+/// took, how much came back and how it travelled.
+pub fn summary_chips(ui: &Ui, e: &Entry, stopped: bool) -> El {
+    let failed = e.outcome.starts_with("failed");
+    let mut chips = row().w_full().gap(6.0).center_y().flex_wrap();
+    chips = match e.status {
+        _ if e.in_flight && stopped => chips.child(parts::fact(ui, "unfinished: the proxy stopped first", Some(ui.accent_amber))),
+        _ if e.in_flight => chips.child(parts::fact(ui, "in flight", Some(ui.accent_blue))),
+        Some(status) if !failed => chips.child(parts::fact(ui, status.to_string(), Some(parts::status_ink(ui, status)))),
+        Some(status) => chips.child(parts::fact(ui, status.to_string(), Some(ui.accent_red))).child(parts::fact(ui, e.outcome.clone(), Some(ui.accent_red))),
+        None => chips.child(parts::fact(ui, e.outcome.clone(), failed.then_some(ui.accent_red))),
+    };
+    if let Some(ms) = e.took_ms {
+        chips = chips.child(parts::fact(ui, duration_label(ms), None));
+    }
+    if e.res_bytes > 0 {
+        chips = chips.child(parts::fact(ui, size_label(e.res_bytes), None));
+    }
+    if e.proto != "tunnel" && !e.proto.is_empty() {
+        chips = chips.child(parts::fact(ui, e.proto_short(), None));
+    }
+    if !e.identity.is_empty() {
+        chips = chips.child(parts::fact(ui, e.identity.clone(), None));
+    }
+    if e.outcome == "incomplete" {
+        chips = chips.child(parts::fact(ui, "incomplete", Some(ui.accent_amber)));
+    }
+    if e.ws {
+        chips = chips.child(parts::fact(ui, "WebSocket", Some(ui.accent_purple)));
+    }
+    chips
+}
+
+/// The pane of the selected exchange, a tab of it at a time.
 fn detail(s: &WinState, ui: &Rc<Ui>) -> El {
+    // A held exchange is shown as what is held, to be changed and let go: its record has
+    // nothing of that yet.
+    if let Some(edit) = s.shown_hold() {
+        return crate::breakpoint_view::pane(s, ui, edit);
+    }
     let Some(e) = s.selected.and_then(|seq| s.model.entry(seq)) else {
-        return el().grow(1.0).min_w(0.0).h_full().center()
-            .child(text("Select an exchange to see it in full.").font(font(400.0, 13.0, 18.0)).color(ui.text_muted));
+        return theme::swapped("detail-none", col().grow(1.0).min_w(0.0).h_full()
+            .child(parts::empty(ui, &parts::ROWS, "No exchange selected", "Select an exchange in the list to see its request, its response and how it travelled.", None)));
     };
     let seq = e.seq;
     let many = s.also.len() + 1;
     // What can be done with the request: again as it was, or changed. A tunnel has none.
-    let mut again = row().gap(4.0).center_y();
+    let mut again = row().gap(6.0).center_y();
     if e.proto != "tunnel" {
         again = again
-            .child(tool_button(ui, &if many > 1 { format!("Repeat {many}") } else { "Repeat".to_string() }, false).key("detail-repeat")
+            .child(parts::icon_text_button(ui, &parts::REPEAT, &if many > 1 { format!("Repeat {many}") } else { "Repeat".to_string() }).key("detail-repeat")
                 .help("Send it again, as recorded, and select the new exchange (⌘R)").on_press(|s: &mut WinState| s.repeat_selected()))
             .child(tool_button(ui, "Repeat…", false).key("detail-repeat-more").help("Send it again several times").on_press(|s: &mut WinState| s.ask_repeat()))
-            .child(tool_button(ui, "Edit in Compose", false).key("detail-edit").help("Open the request in Compose to change it and send it (⌘E)")
+            .child(parts::icon_text_button(ui, &parts::EDIT, "Edit in Compose").key("detail-edit").help("Open the request in Compose to change it and send it (⌘E)")
                 .on_press(move |s: &mut WinState| s.edit_in_compose(seq)));
     }
-    let head = col().key("detail-head").w_full().px(14.0).py(10.0).gap(8.0).border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
-        .child(text(format!("{} {}", e.method, e.url)).font(mono(12.5)).color(ui.text_primary).wrap_anywhere().max_lines(3).selectable(true))
-        .child(row().w_full().gap(10.0).center_y()
-            .child(text(summary(e, s.model.stopped())).font(font(500.0, 12.0, 16.0)).color(outcome_ink(ui, e)).selectable(true).truncate().grow(1.0).min_w(0.0))
+    let mut head = col().key("detail-head").w_full().px(PAD).pt(S3).gap(10.0).fill(ui.bg_secondary).border_sides([0.0, 0.0, 1.0, 0.0], ui.border);
+    // Its hold ended while its pane was open: said where the pane was.
+    if let Some((_, said)) = s.hold_notice().filter(|(of, _)| *of == seq) {
+        head = head.child(crate::breakpoint_view::notice(ui, &said));
+    }
+    let head = head
+        .child(row().w_full().gap(10.0).items_start()
+            .child(parts::method_tag(ui, &e.method))
+            .child(el().grow(1.0).min_w(0.0).pt(1.0).child(url_text(ui, &e.url))))
+        // In a narrow pane the buttons go under the facts, not over them.
+        .child(row().w_full().gap(10.0).center_y().flex_wrap()
+            .child(el().grow(1.0).min_w(180.0).help(summary(e, s.model.stopped())).child(summary_chips(ui, e, s.model.stopped())))
             .child(again))
         .child(detail::tab_bar(ui, &Tab::ALL, s.tab, |s, tab| s.tab = tab));
-    col().grow(1.0).min_w(0.0).h_full()
+    // Another exchange is another pane, head and all: nothing of the one before stays.
+    theme::swapped(format!("detail-of-{seq}"), col().grow(1.0).min_w(0.0).h_full()
         .child(head)
-        .child(detail::tab_body(ui, &s.detail, "detail", s.model.dir(), e.seq, e.conn, s.tab, |s| &mut s.detail))
+        .child(detail::tab_body(ui, &s.detail, "detail", s.model.dir(), e.seq, e.conn, s.tab, |s| &mut s.detail)))
 }
 
 fn status_line(s: &WinState, ui: &Rc<Ui>) -> El {
@@ -1247,15 +1597,20 @@ fn status_line(s: &WinState, ui: &Rc<Ui>) -> El {
         (shown, total) if shown == total => format!("{total} exchange{}", if total == 1 { "" } else { "s" }),
         (shown, total) => format!("{shown} of {total} shown"),
     };
-    let small = |t: String, ink: Color| text(t).font(font(400.0, 11.5, 14.0)).color(ink);
-    let mut line = row().key("status").w_full().h(26.0).px(12.0).gap(14.0).center_y()
+    let small = |t: String, ink: Color| text(t).font(theme::small()).color(ink);
+    let mut line = row().key("status").w_full().h(24.0).px(S3).gap(S4).center_y()
         .fill(ui.bg_secondary).border_sides([1.0, 0.0, 0.0, 0.0], ui.border)
         .child(small(counts, ui.text_muted));
     if s.run_state() == RunState::Stopped {
         line = line.child(small("proxy stopped".into(), ui.accent_amber));
     }
+    // Exchanges that wait for somebody: said where it is seen whatever is on show.
+    let held = s.held_count();
+    if held > 0 {
+        line = line.child(small(format!("{held} held"), ui.accent_amber).key("status-held"));
+    }
     // What went wrong, else what was done: in whole when pointed at.
-    let said = if s.status.error.is_empty() { (&s.status.notice, ui.text_primary) } else { (&s.status.error, ui.accent_red) };
+    let said = if s.status.error.is_empty() { (&s.status.notice, ui.text_secondary) } else { (&s.status.error, ui.accent_red) };
     if !said.0.is_empty() {
         line = line.child(small(said.0.clone(), said.1).key("status-said").truncate().shrink().min_w(0.0).help(said.0.clone()).selectable(true));
     }
@@ -1264,7 +1619,7 @@ fn status_line(s: &WinState, ui: &Rc<Ui>) -> El {
         // Where the session is, for whoever wants its files: a press copies the path.
         let dir = s.model.dir().to_path_buf();
         let name = dir.file_name().map_or(String::new(), |name| name.to_string_lossy().into_owned());
-        line = line.child(el().key("session-dir").h(20.0).px(6.0).center().radius(4.0).hover(theme::ink().alpha(0.05))
+        line = line.child(el().key("session-dir").h(20.0).px(6.0).center().radius(R_S).hover(theme::ink().alpha(0.06))
             .cursor(Cursor::Pointer).role("button").label("Copy the session's path").help("Copy the session's path")
             .on_press_tx(move |_: &mut WinState, tx: &mut Tx| tx.copy(dir.to_string_lossy().into_owned()))
             .child(small(name, ui.text_muted)));

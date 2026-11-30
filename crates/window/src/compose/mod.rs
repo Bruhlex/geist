@@ -19,7 +19,7 @@
 pub mod curl;
 pub mod draft;
 #[cfg(test)]
-mod live_tests;
+pub(crate) mod live_tests;
 pub mod store;
 #[cfg(test)]
 mod tests;
@@ -134,7 +134,7 @@ fn set(edit: &mut TextEdit, text: &str) {
     }
 }
 
-fn set_rows(edits: &mut Vec<RowEdit>, fields: &[Field]) {
+pub(crate) fn set_rows(edits: &mut Vec<RowEdit>, fields: &[Field]) {
     edits.truncate(fields.len());
     edits.resize_with(fields.len(), RowEdit::default);
     for (edit, field) in edits.iter_mut().zip(fields) {
@@ -143,7 +143,7 @@ fn set_rows(edits: &mut Vec<RowEdit>, fields: &[Field]) {
     }
 }
 
-fn rows_of(edits: &[RowEdit], fields: &[Field]) -> Vec<Field> {
+pub(crate) fn rows_of(edits: &[RowEdit], fields: &[Field]) -> Vec<Field> {
     edits.iter().zip(fields).map(|(edit, field)| Field { on: field.on, name: edit.name.text.clone(), value: edit.value.text.clone() }).collect()
 }
 
@@ -378,10 +378,26 @@ impl OpenDraft {
     /// Indents the body as JSON. `Err` says why it is not JSON; the text is then untouched.
     pub fn format_json(&mut self) -> Result<(), String> {
         let Body::Text(text) = &self.draft.body else { return Err("the body is not text".into()) };
-        let value: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("the body is not JSON: {e}"))?;
-        self.draft.body = Body::Text(serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?);
+        // Checked without being read into values, and indented by moving white space only:
+        // a number too long for this program, or a name said twice, is sent as it was typed.
+        serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|e| format!("the body is not JSON: {e}"))?;
+        let indented = geist_core::render::indent_json(text.as_bytes()).ok_or("the body is not JSON")?;
+        self.draft.body = Body::Text(indented);
         self.refresh();
         Ok(())
+    }
+
+    /// The draft as a cURL command. A body that is not text is read by the command from a
+    /// file: the recorded body the draft was made from, while that still holds these bytes.
+    pub fn curl(&self) -> curl::Rendered {
+        let recorded = match (&self.draft.body, &self.draft.from_session, self.draft.from_seq) {
+            (Body::Bytes(bytes), Some(session), Some(seq)) => geist_core::session::Session::open(session)
+                .ok()
+                .map(|reader| reader.request_body_path(seq))
+                .filter(|file| crate::actions::recorded_body(file).is_ok_and(|there| there == *bytes)),
+            _ => None,
+        };
+        curl::render_noted(&self.draft, recorded.as_deref())
     }
 
     pub fn set_identity(&mut self, identity: Identity) {
@@ -441,7 +457,14 @@ pub struct Compose {
     /// Wait for the answer pane's pages however long they take (a scene).
     pub patient: bool,
     waker: Option<Waker>,
-    next_id: u64,
+    /// What this window last read or wrote of each of its three files: what it has that
+    /// differs from that is what it changed, and is what it writes ([`store`]).
+    base_saved: Saved,
+    known_sent: std::collections::HashSet<store::SentKey>,
+    base_open: Vec<Draft>,
+    /// The files that could not be read when the window opened, each with the reason:
+    /// nothing is written to them from here.
+    untouchable: Vec<(&'static str, String)>,
     /// The open drafts have changed since they were last written.
     unwritten: bool,
     written_at: f64,
@@ -467,7 +490,10 @@ impl Default for Compose {
             paste_offer: None,
             patient: false,
             waker: None,
-            next_id: 1,
+            base_saved: Saved::default(),
+            known_sent: std::collections::HashSet::new(),
+            base_open: Vec::new(),
+            untouchable: Vec::new(),
             unwritten: false,
             written_at: 0.0,
             scratch: TextEdit::new(""),
@@ -485,12 +511,17 @@ impl Compose {
     /// What is kept in `dir`: the saved requests, the history, and the drafts that were
     /// open. A file that could not be read is said in the notice.
     pub fn load(dir: &Path, waker: Option<Waker>) -> Compose {
-        let (saved, said_saved) = Saved::load(dir);
-        let (history, said_history) = History::load(dir);
-        let (open, said_open) = Open::load(dir);
+        let (saved, history, open) = (Saved::read(dir), History::read(dir), Open::read(dir));
         let mut compose = Compose::default();
+        for (name, unreadable, said) in [(store::SAVED_FILE, saved.unreadable, &saved.said), (store::HISTORY_FILE, history.unreadable, &history.said), (store::OPEN_FILE, open.unreadable, &open.said)] {
+            if unreadable {
+                compose.untouchable.push((name, said.clone().unwrap_or_default()));
+            }
+        }
+        let (said_saved, said_history, said_open) = (saved.said, history.said, open.said);
+        let (saved, history, open) = (saved.value, history.value, open.value);
+        (compose.base_saved, compose.known_sent, compose.base_open) = (saved.clone(), history.keys(), open.drafts.clone());
         (compose.dir, compose.saved, compose.history, compose.waker) = (Some(dir.to_path_buf()), saved, history, waker);
-        compose.next_id = 1 + compose.saved.max_id().max(open.drafts.iter().map(|d| d.id).max().unwrap_or(0));
         for draft in open.drafts {
             let saved = compose.saved.get(draft.id).cloned();
             let mut opened = OpenDraft::new(draft, compose.waker.clone());
@@ -526,9 +557,18 @@ impl Compose {
         self.unwritten = true;
     }
 
+    /// A number for a new draft that no other draft has, in this window or in another:
+    /// two windows make drafts at the same time and keep them in the same files, where a
+    /// draft is told by its number. Drawn at random from 2^53 (what JSON keeps exactly).
     fn fresh_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id - 1
+        use std::hash::{BuildHasher, Hasher};
+        loop {
+            let id = std::collections::hash_map::RandomState::new().build_hasher().finish() >> 11;
+            let taken = id == 0 || self.saved.get(id).is_some() || self.open.iter().any(|open| open.draft.id == id) || self.closed.iter().any(|draft| draft.id == id);
+            if !taken {
+                return id;
+            }
+        }
     }
 
     /// Opens `draft` in a tab of its own and brings it to the front.
@@ -750,20 +790,49 @@ impl Compose {
         false
     }
 
-    pub fn write_saved(&mut self) {
-        if let Some(dir) = &self.dir
-            && let Err(e) = self.saved.save(dir)
-        {
-            self.notice = format!("The saved requests could not be written to {}: {e}", dir.display());
+    /// Why `name` is not written from this window, when it is not.
+    fn refused(&self, name: &str) -> Option<String> {
+        self.untouchable.iter().find(|(file, _)| *file == name).map(|(_, why)| format!("{name} was not written: {why}"))
+    }
+
+    /// Takes what came of writing one of the three files: an error, or something that
+    /// was said about the file as it was found, goes into the notice.
+    fn written(&mut self, what: &str, result: std::io::Result<Option<String>>) {
+        match (result, &self.dir) {
+            (Ok(Some(said)), _) => self.notice = said,
+            (Ok(None), _) => {}
+            (Err(e), Some(dir)) => self.notice = format!("{what} could not be written to {}: {e}", dir.display()),
+            (Err(e), None) => self.notice = format!("{what} could not be written: {e}"),
         }
     }
 
-    pub fn write_history(&mut self) {
-        if let Some(dir) = &self.dir
-            && let Err(e) = self.history.save(dir)
-        {
-            self.notice = format!("The history could not be written to {}: {e}", dir.display());
+    /// Writes the saved requests: what was changed here goes into the file as it is now,
+    /// and what another window has saved meanwhile is shown here from then on.
+    pub fn write_saved(&mut self) {
+        let Some(dir) = self.dir.clone() else { return };
+        if let Some(why) = self.refused(store::SAVED_FILE) {
+            self.notice = why;
+            return;
         }
+        let result = self.saved.sync(&mut self.base_saved, &dir);
+        if result.is_ok() {
+            // A tab's request may have been changed or removed by another window: what
+            // "unsaved changes" is measured against is what is saved now.
+            for open in self.open.iter_mut().filter(|open| open.saved.is_some()) {
+                open.saved = self.saved.get(open.draft.id).cloned();
+            }
+        }
+        self.written("The saved requests", result);
+    }
+
+    pub fn write_history(&mut self) {
+        let Some(dir) = self.dir.clone() else { return };
+        if let Some(why) = self.refused(store::HISTORY_FILE) {
+            self.notice = why;
+            return;
+        }
+        let result = self.history.sync(&mut self.known_sent, &dir);
+        self.written("The history", result);
     }
 
     /// Writes the open drafts when they have changed and `clock` says a second has passed
@@ -774,12 +843,14 @@ impl Compose {
         }
         self.unwritten = false;
         self.written_at = clock.unwrap_or(self.written_at);
-        if let Some(dir) = &self.dir {
-            let open = Open { drafts: self.open.iter().map(|open| open.draft.clone()).collect(), active: self.active };
-            if let Err(e) = open.save(dir) {
-                self.notice = format!("The open drafts could not be written to {}: {e}", dir.display());
-            }
+        let Some(dir) = self.dir.clone() else { return };
+        if let Some(why) = self.refused(store::OPEN_FILE) {
+            self.notice = why;
+            return;
         }
+        let open = Open { drafts: self.open.iter().map(|open| open.draft.clone()).collect(), active: self.active };
+        let result = open.sync(&mut self.base_open, &dir);
+        self.written("The open drafts", result);
     }
 
     /// The field a handler asked for; a scratch field when it is gone.
