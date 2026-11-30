@@ -519,6 +519,7 @@ pub fn test_config(dir: &std::path::Path) -> Config {
         limits: geist_core::Limits::default(),
         local_targets: geist_core::LocalTargets::default(),
         api: None,
+        bridge: None,
     }
 }
 

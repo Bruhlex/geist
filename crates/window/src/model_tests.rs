@@ -576,6 +576,7 @@ fn config(dir: &Path, control: Control) -> Config {
         limits: Limits::default(),
         local_targets: LocalTargets::default(),
         api: None,
+        bridge: None,
     }
 }
 

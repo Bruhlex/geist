@@ -85,6 +85,10 @@ pub enum Identity {
     Profile(String),
     /// No emulation.
     Plain,
+    /// Chrome itself: the extension that is connected to the proxy's bridge makes the
+    /// request with `fetch`, so it carries Chrome's cookies and goes out through Chrome's
+    /// own TLS and HTTP stack. Chrome decides part of the head ([`Draft::chrome_limits`]).
+    Chrome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -352,6 +356,41 @@ impl Draft {
             (Identity::MirrorOf(conn), _) => (Some(format!("mirror:{conn}")), None, None),
             (Identity::Profile(name), _) => (Some(format!("profile:{}", name.trim())), None, None),
             (Identity::Plain, _) => (Some("plain".into()), None, None),
+            // Not the proxy's to send at all: the bridge hands it to the extension.
+            (Identity::Chrome, _) => (None, None, None),
+        }
+    }
+
+    /// What Chrome will not send as this draft has it, a line for each thing, to be read
+    /// before sending: the headers Chrome decides itself, those a rule of the extension
+    /// sets because `fetch` refuses them, the HTTP version, and (always, as the last
+    /// line) the order and spelling of the head.
+    pub fn chrome_limits(&self) -> Vec<String> {
+        let headers: Vec<(String, String)> = self.headers.iter().filter(|f| f.on && !f.is_blank()).map(|f| (f.name.clone(), f.value.clone())).collect();
+        geist_core::bridge::chrome_limits(&headers, self.proto.as_deref())
+    }
+
+    /// How many of those lines are about what this draft asks for: zero for a request
+    /// Chrome sends just as it stands (but for what no request can choose).
+    pub fn chrome_losses(&self) -> usize {
+        self.chrome_limits().len().saturating_sub(1)
+    }
+
+    /// Puts the cookies Chrome would send into the draft's `Cookie` line: in the place and
+    /// spelling of the one that is there (switched on, and a second one taken out), else as
+    /// a new last line. With no cookies, the line is taken out: an empty one is not sent.
+    pub fn set_cookie_header(&mut self, header: &str) {
+        let is_cookie = |f: &Field| f.name.eq_ignore_ascii_case("cookie");
+        let first = self.headers.iter().position(is_cookie);
+        let mut at = 0;
+        self.headers.retain(|f| {
+            at += 1;
+            !is_cookie(f) || (Some(at - 1) == first && !header.is_empty())
+        });
+        match first.filter(|_| !header.is_empty()) {
+            Some(first) => (self.headers[first].on, self.headers[first].value) = (true, header.to_string()),
+            None if !header.is_empty() => self.headers.push(Field::new("Cookie", header)),
+            None => {}
         }
     }
 }

@@ -79,6 +79,8 @@ pub(crate) struct Shared {
     pub rules_setting: Mutex<()>,
     /// The exchanges that breakpoints hold ([`crate::rules::hold`]).
     pub holds: crate::rules::Holds,
+    /// The bridge to the Chrome extension, when this run has one.
+    pub bridge: Option<Arc<crate::bridge::Bridge>>,
 }
 
 impl Shared {
@@ -715,7 +717,7 @@ async fn answer_canned<W: AsyncWrite + Unpin>(w: &mut W, mut canned: crate::rule
 async fn exchange<R, W>(
     r: &mut BufReader<R>,
     w: &mut W,
-    head: RequestHead,
+    mut head: RequestHead,
     scheme: &str,
     authority: Option<&str>,
     ctx: &ConnCtx,
@@ -733,6 +735,9 @@ where
         }
     };
     let shared = &ctx.shared;
+    // A request Chrome made for the bridge says so with a marker that is not the client's
+    // to send on: it comes off before the head is recorded or forwarded.
+    let bridged = crate::bridge::claim(shared, &mut head.headers, Some(&mut head.raw));
     let framing = http1::request_framing(&head);
     let has_body = !matches!(framing, Framing::None | Framing::Length(0));
     let keep_alive = if head.version == 0 {
@@ -761,6 +766,7 @@ where
             return Next::Close;
         }
     };
+    crate::bridge::link(shared, bridged, &mut record);
     if crate::caserve::is_magic(&url) {
         return answer_magic(w, &head.method, &url, record, shared).await;
     }

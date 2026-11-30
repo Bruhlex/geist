@@ -19,7 +19,7 @@ use geist_core::{RunningProxy, control, marks, session, sysproxy};
 
 use crate::actions::{Jobs, Launcher, Runners};
 use crate::find::{Hit, Place, Search};
-use crate::menu::Certificate;
+use crate::menu::{Certificate, Extension};
 use crate::viewers::Viewer;
 use crate::compose::Compose;
 use crate::detail::{self, Pane};
@@ -140,6 +140,8 @@ pub struct Status {
     pub socks: Option<String>,
     /// The Data API of the run, `http://127.0.0.1:7777`, when it has one.
     pub api: Option<String>,
+    /// The proxy's bridge to the Chrome extension, when it has one.
+    pub bridge: Option<BridgeStatus>,
     /// Whether the system's proxy settings point at the proxy: what the proxy's `status`
     /// says, or the state saved in the window's own config directory.
     pub system_proxy: bool,
@@ -147,6 +149,17 @@ pub struct Status {
     pub error: String,
     /// The last thing that was done and is worth saying, for the status line.
     pub notice: String,
+}
+
+/// What the proxy's `status` says of its bridge to the Chrome extension.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BridgeStatus {
+    /// `127.0.0.1:7778`.
+    pub addr: String,
+    /// An extension is connected and has proved the token.
+    pub connected: bool,
+    /// `Chrome 149`, as the extension says.
+    pub browser: Option<String>,
 }
 
 /// What the recording light says.
@@ -215,6 +228,10 @@ pub struct WinState {
     pub find: Option<Find>,
     /// "Certificate…" is open.
     pub certificate: Option<Certificate>,
+    /// "Chrome extension…" is open.
+    pub extension: Option<Extension>,
+    /// When the proxy was last asked how its bridge stands.
+    bridge_read: f64,
     /// Where the proxy keeps its certificate authority and what it saved of the system's
     /// proxy settings. `None`: nothing there is read or written (a scene, a test that
     /// names no directory).
@@ -264,6 +281,8 @@ impl Default for WinState {
             menu: false,
             find: None,
             certificate: None,
+            extension: None,
+            bridge_read: 0.0,
             config_dir: None,
             runners: None,
             system_busy: false,
@@ -340,6 +359,12 @@ impl WinState {
             let text = |key: &str| said[key].as_str().map(str::to_string);
             (self.status.api, self.status.socks) = (text("api"), text("socks"));
         }
+        // Without a proxy to ask there is no bridge either.
+        self.status.bridge = said.as_ref().map(|said| &said["bridge"]).filter(|bridge| bridge.is_object()).map(|bridge| BridgeStatus {
+            addr: bridge["addr"].as_str().unwrap_or_default().to_string(),
+            connected: bridge["connected"] == true,
+            browser: bridge["browser"].as_str().map(str::to_string),
+        });
         if said.is_some() || saved.is_some() {
             self.status.system_proxy = said.is_some_and(|said| said["system_proxy"] == true) || saved == Some(true);
         }
@@ -660,6 +685,25 @@ impl WinState {
         self.certificate = Some(Certificate::of(self.config_dir.as_deref()));
     }
 
+    /// Menu, Chrome extension…: how the extension is connected, and whether one is.
+    pub fn open_extension(&mut self) {
+        self.menu = false;
+        self.refresh_status();
+        self.extension = Some(Extension::of(self.config_dir.as_deref()));
+    }
+
+    /// Why a request cannot be handed to Chrome just now, in words for the person; `None`
+    /// when an extension is connected to the running proxy's bridge.
+    pub fn chrome_unavailable(&self) -> Option<String> {
+        // The status has a bridge only when a running proxy said so.
+        match (&self.status.bridge, self.proxy()) {
+            (Some(bridge), _) if bridge.connected => None,
+            (Some(_), _) => Some("No Chrome extension is connected. Menu, Chrome extension… says how to connect one.".into()),
+            (None, Some(_)) => Some("The proxy that is running has no bridge to the Chrome extension: start it with `geist run --bridge` (the window's own proxy has one).".into()),
+            (None, None) => Some("No proxy is running here, and Chrome is asked through the proxy.".into()),
+        }
+    }
+
     /// Hides everything recorded so far. No file is deleted.
     pub fn clear(&mut self) {
         self.select(None);
@@ -899,6 +943,15 @@ pub fn poll(s: &mut WinState, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
         tx.wake_after(std::time::Duration::from_millis(400));
     }
+    // Whether an extension is connected changes without the window's doing: while that is
+    // on show (the panel, a draft in Compose), the proxy is asked now and then.
+    if (s.extension.is_some() || s.screen == Screen::Compose) && s.proxy().is_some() && clock - s.bridge_read >= 2.0 {
+        s.bridge_read = clock;
+        let before = s.status.bridge.clone();
+        s.refresh_status();
+        changed |= s.status.bridge != before;
+        tx.wake_after(std::time::Duration::from_secs(2));
+    }
     // The marks are the command line's to change too; a look now and then is enough.
     if clock - s.marks_read >= 1.0 {
         s.marks_read = clock;
@@ -958,6 +1011,9 @@ pub fn view(s: &WinState, _: &mut Cx<WinState>) -> El {
     }
     if let Some(panel) = &s.certificate {
         layer.push(crate::menu::certificate_panel(&ui, panel));
+    }
+    if let Some(panel) = &s.extension {
+        layer.push(crate::menu::extension_panel(&ui, panel, s));
     }
     let base = col().w_full().h_full().fill(ui.bg_primary)
         // Before any field takes a key: these work wherever the focus is.
@@ -1118,6 +1174,12 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         menu_item(ui, "System proxy", if on { "on" } else if live { "off" } else { "off · no proxy runs" }, false)
     };
     let certificate = menu_item(ui, "Certificate…", "", true).on_press(|s: &mut WinState| s.open_certificate());
+    let extension = match &s.status.bridge {
+        Some(bridge) if bridge.connected => bridge.browser.clone().unwrap_or_else(|| "connected".into()),
+        Some(_) => "not connected".into(),
+        None => String::new(),
+    };
+    let extension = menu_item(ui, "Chrome extension…", &extension, true).on_press(|s: &mut WinState| s.open_extension());
     let reopen = menu_item(ui, "Reopen closed draft", "⇧⌘T", !s.compose.closed.is_empty()).on_press(|s: &mut WinState| {
         s.menu = false;
         if s.compose.reopen_closed() {
@@ -1144,6 +1206,7 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         .child(proxy)
         .child(system)
         .child(certificate)
+        .child(extension)
         .child(rule())
         .child(copy)
 }

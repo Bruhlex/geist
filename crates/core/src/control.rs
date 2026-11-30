@@ -2,6 +2,7 @@
 //! object per line.
 //!
 //! - `{"cmd":"status"}` → `{"ok":true,"pid":…,"http":"…","socks":"…"|null,"session":"…","exchanges":N,"upstream":"…","recording":true|false,"api":"http://127.0.0.1:7777"|null,"system_proxy":true|false}`
+//!   plus `"bridge":{"addr":"127.0.0.1:7778","connected":true|false,"browser":"Chrome 149"|null}|null`
 //!   (`system_proxy`: the system's proxy settings were pointed at this proxy's HTTP port and
 //!   not put back yet, as far as the saved state in the proxy's config directory says; see
 //!   [`crate::sysproxy`]. The system itself is not asked)
@@ -38,6 +39,10 @@
 //! - both answer `{"ok":false,"error":"…"}` and send nothing when they cannot: an exchange
 //!   or connection that is not there, a URL that cannot be requested, an unknown profile, a
 //!   limit exceeded, recording switched off
+//! - `{"cmd":"bridge","op":"status"|"cookies"|"fetch"|"proxy"|"new-token",…}` → relayed to the
+//!   Chrome extension that is connected to the bridge ([`crate::bridge::control`]);
+//!   `{"ok":false,"error":"no Chrome extension is connected"}` when there is none. A `fetch`
+//!   can be asked for here and nowhere else
 //! - `{"cmd":"stop"}` → the proxy shuts down and the socket is removed, then `{"ok":true}`
 //! - `{"cmd":"attach"}` → `{"ok":true}`, then every index line as it is written (exchanges
 //!   beginning and ending, tunnels, connections, recording switched off or on), until the
@@ -136,6 +141,8 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
                 "api": shared.api.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|api| format!("http://{}", api.addr())),
                 // One small file read, when there is one.
                 "system_proxy": crate::sysproxy::points_at(&shared.config_dir, shared.http_addr),
+                // Where the Chrome extension connects and whether one has; never its token.
+                "bridge": crate::bridge::status(&shared),
             }),
             // Answered once the proxy has stopped: listeners closed, connections ended,
             // exchanges in flight written, the socket file gone.
@@ -150,6 +157,7 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
             Some("breakpoints") => breakpoints(&shared, &asked),
             Some("repeat") => crate::replay::control_repeat(&shared, &asked).await,
             Some("compose") => crate::replay::control_compose(&shared, &asked).await,
+            Some("bridge") => crate::bridge::control(&shared, &asked).await,
             Some("stop") => {
                 crate::shutdown_then(&shared, async {
                     let _ = write.write_all(b"{\"ok\":true}\n").await;

@@ -179,7 +179,10 @@ async fn answer_canned(mut out: Respond, mut canned: crate::rules::Canned, head_
 /// One stream: one request and its response.
 async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Option<Arc<ClientIdentity>>) {
     let shared = &ctx.shared;
-    let Request { stream, headers: req_headers, body: mut recv, respond: mut out, .. } = request;
+    let Request { stream, headers: mut req_headers, body: mut recv, respond: mut out, .. } = request;
+    // The marker of a request Chrome made for the bridge comes off before anything else
+    // is made of the fields (see [`crate::bridge`]).
+    let bridged = crate::bridge::claim(shared, &mut req_headers, None);
     let pseudo = |name: &str| req_headers.iter().find(|h| h.name == name).map(|h| String::from_utf8_lossy(&h.value).into_owned());
     let method = pseudo(":method").unwrap_or_default();
     let scheme = pseudo(":scheme").unwrap_or_else(|| "https".to_string());
@@ -205,6 +208,7 @@ async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Opti
         return;
     };
 
+    crate::bridge::link(shared, bridged, &mut record);
     // The rules, before anything is said to the client or to a site.
     let mut ruled = match crate::rules::apply::request(shared, &mut record, &method, &url, &req_headers) {
         crate::rules::apply::Request::Untouched => None,

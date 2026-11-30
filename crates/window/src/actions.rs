@@ -27,8 +27,10 @@ use geist_core::session::Session;
 use geist_core::trust::Runner;
 use geist_core::{RunningProxy, control, sysproxy};
 
-use crate::compose::draft::Draft;
-use crate::compose::{Answer, AnswerState, OpenDraft, now};
+use base64::Engine as _;
+
+use crate::compose::draft::{Draft, Identity};
+use crate::compose::{Answer, AnswerState, DirectAnswer, OpenDraft, now};
 use crate::detail::Waker;
 use crate::feed::{Feed, Source};
 use crate::window::{Origin, RunState, Screen, WinState, summary};
@@ -82,12 +84,35 @@ pub enum Done {
         /// The new exchange's number, or why nothing was sent.
         result: Result<u64, String>,
     },
+    /// A draft was handed to Chrome through the extension: what came of it.
+    SentThroughChrome { draft: u64, snapshot: Box<Draft>, session: PathBuf, result: Result<ChromeAnswer, String> },
+    /// Chrome's cookies for the URL of an open draft were asked for.
+    Cookies { draft: u64, result: Result<ChromeCookies, String> },
     /// The new exchanges in the order they began; with an error, those that had begun
     /// before it.
     Repeated { began: Vec<u64>, error: Option<String> },
     Launched { result: io::Result<Launched>, then: Pending },
     /// The system proxy was switched: what to say of it, or why it was not.
     SystemProxy { result: Result<String, String> },
+}
+
+/// What the proxy's bridge said of a request Chrome made.
+pub struct ChromeAnswer {
+    /// The exchange the proxy recorded for it, when Chrome is going through the proxy.
+    pub seq: Option<u64>,
+    /// The answer as the extension saw it.
+    pub direct: DirectAnswer,
+    /// What Chrome did not send as the draft had it.
+    pub said: String,
+}
+
+/// What the extension said of the cookies Chrome holds for a URL.
+pub struct ChromeCookies {
+    /// The value of the `Cookie` header Chrome would send.
+    pub header: String,
+    pub count: usize,
+    /// The cookies of the same host that this URL does not get, each with the reason.
+    pub left_out: Vec<String>,
 }
 
 /// The window's workers and what they have handed back.
@@ -135,6 +160,45 @@ fn compose(control: &Path, request: Value, identity: Option<String>, from: Optio
     reply["seq"].as_u64().ok_or_else(|| format!("the proxy's answer names no exchange: {reply}"))
 }
 
+/// Hands `request` (`compose`'s) to Chrome through the proxy's bridge and waits for what
+/// the extension says of the answer.
+fn through_chrome(control: &Path, request: Value) -> Result<ChromeAnswer, String> {
+    let reply = ask(control, &json!({"cmd": "bridge", "op": "fetch", "request": request}))?;
+    let response = &reply["response"];
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let headers = response["headers"].as_array().into_iter().flatten().map(|pair| (text(&pair[0]), text(&pair[1]))).collect();
+    let body = base64::engine::general_purpose::STANDARD.decode(response["body_b64"].as_str().unwrap_or_default()).map_err(|e| format!("the extension's answer holds a body that is not base64: {e}"))?;
+    let direct = DirectAnswer {
+        status: response["status"].as_u64().unwrap_or(0) as u16,
+        status_text: text(&response["status_text"]),
+        url: text(&response["url"]),
+        headers,
+        body,
+        truncated: response["truncated"] == true,
+    };
+    let not_set: Vec<String> = reply["not_set"].as_array().into_iter().flatten().map(|lost| format!("{} ({})", text(&lost["name"]), text(&lost["why"]))).collect();
+    let by_rule: Vec<String> = reply["by_rule"].as_array().into_iter().flatten().map(text).collect();
+    let mut said = "Sent by Chrome, through the extension: the head is Chrome's own but for what the draft could set.".to_string();
+    if !not_set.is_empty() {
+        said.push_str(&format!(" Not sent as written: {}.", not_set.join("; ")));
+    }
+    if !by_rule.is_empty() {
+        said.push_str(&format!(" Set by a rule of the extension, for this request alone: {}.", by_rule.join(", ")));
+    }
+    Ok(ChromeAnswer { seq: reply["seq"].as_u64(), direct, said })
+}
+
+/// Asks the extension, through the proxy's bridge, which cookies Chrome would send to `url`.
+fn chrome_cookies(control: &Path, url: &str) -> Result<ChromeCookies, String> {
+    let reply = ask(control, &json!({"cmd": "bridge", "op": "cookies", "url": url}))?;
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    Ok(ChromeCookies {
+        header: text(&reply["header"]),
+        count: reply["cookies"].as_array().map_or(0, Vec::len),
+        left_out: reply["left_out"].as_array().into_iter().flatten().map(|left| format!("{} ({})", text(&left["name"]), text(&left["why"]))).collect(),
+    })
+}
+
 impl WinState {
     /// The proxy that can be asked: its control socket and its session.
     pub fn proxy(&self) -> Option<(PathBuf, PathBuf)> {
@@ -177,6 +241,15 @@ impl WinState {
     fn send_now(&mut self, id: u64) {
         let Some((control, session)) = self.proxy() else { return };
         let Some(draft) = self.compose.by_id(id).map(|open| open.draft.clone()) else { return };
+        if draft.identity == Identity::Chrome {
+            // Not the proxy's to send: its bridge hands the request to the extension, and
+            // answers when Chrome has an answer (or has not, in time).
+            self.set_answer(id, AnswerState::Sending, session.clone(), None);
+            return self.jobs.run(move || {
+                let result = draft.to_request().and_then(|request| through_chrome(&control, request.to_json()));
+                Done::SentThroughChrome { draft: id, snapshot: Box::new(draft), session, result }
+            });
+        }
         let (identity, from, said) = draft.wire_identity(&session);
         self.set_answer(id, AnswerState::Sending, session.clone(), said.clone());
         self.jobs.run(move || {
@@ -184,6 +257,27 @@ impl WinState {
             let result = draft.to_request().and_then(|request| compose(&control, request.to_json(), identity, from));
             Done::Sent { draft: id, snapshot: Box::new(draft), session, said, result }
         });
+    }
+
+    /// Headers, Use Chrome's cookies: asks the extension which cookies Chrome would send
+    /// to the draft's URL and puts them into its `Cookie` line. They go into the draft and
+    /// nowhere else; a saved request keeps them only when the person then saves it.
+    pub fn use_chrome_cookies(&mut self) {
+        let Some(open) = self.compose.current_mut() else { return };
+        if open.draft.assume_scheme() {
+            open.refresh();
+        }
+        let (id, url) = (open.draft.id, open.draft.url.trim().to_string());
+        self.compose.notice.clear();
+        if url.is_empty() {
+            self.compose.notice = "Chrome's cookies are asked for by URL, and this request has none yet.".into();
+            return;
+        }
+        let Some((control, _)) = self.proxy() else {
+            self.compose.notice = "Chrome's cookies could not be had: no proxy is running here, and Chrome is asked through the proxy.".into();
+            return;
+        };
+        self.jobs.run(move || Done::Cookies { draft: id, result: chrome_cookies(&control, &url) });
     }
 
     /// Sends the requests of these exchanges again, in the order they were recorded in:
@@ -433,6 +527,38 @@ impl WinState {
                     }
                     Err(why) => self.set_answer(draft, AnswerState::Refused(why), session, None),
                 },
+                Done::SentThroughChrome { draft, snapshot, session, result } => match result {
+                    Ok(ChromeAnswer { seq: Some(seq), said, .. }) => {
+                        self.compose.history.push(&snapshot, seq, &session, now());
+                        self.compose.write_history();
+                        self.set_answer(draft, AnswerState::Begun(seq), session, Some(said));
+                    }
+                    // Chrome was not going through the proxy: nothing was recorded, and what
+                    // the extension saw of the answer is all there is.
+                    Ok(ChromeAnswer { seq: None, direct, said }) => self.set_answer(draft, AnswerState::Direct(Box::new(direct)), session, Some(said)),
+                    Err(why) => self.set_answer(draft, AnswerState::Refused(why), session, None),
+                },
+                Done::Cookies { draft, result } => {
+                    self.compose.notice = match result {
+                        Ok(got) => {
+                            if let Some(open) = self.compose.by_id(draft) {
+                                open.draft.set_cookie_header(&got.header);
+                                open.refresh();
+                            }
+                            self.compose.touch();
+                            let mut said = match got.count {
+                                0 => "Chrome holds no cookie it would send to this URL: the request has no Cookie line.".to_string(),
+                                1 => "Cookie holds the 1 cookie Chrome would send to this URL.".to_string(),
+                                n => format!("Cookie holds the {n} cookies Chrome would send to this URL."),
+                            };
+                            if !got.left_out.is_empty() {
+                                said.push_str(&format!(" Left out: {}.", got.left_out.join(", ")));
+                            }
+                            said
+                        }
+                        Err(why) => format!("Chrome's cookies could not be had: {why}"),
+                    };
+                }
                 Done::Repeated { began, error } => {
                     if let Some(error) = error {
                         self.status.error = match began.len() {
@@ -511,7 +637,7 @@ impl WinState {
         self.compose.current().and_then(|open| open.answer.as_ref()).is_some_and(|answer| match answer.state {
             AnswerState::Sending => true,
             AnswerState::Begun(seq) => answer.session == self.model.dir() && self.model.entry(seq).is_none_or(|entry| entry.in_flight && !self.model.stopped()),
-            AnswerState::Refused(_) => false,
+            AnswerState::Refused(_) | AnswerState::Direct(_) => false,
         })
     }
 
@@ -522,6 +648,16 @@ impl WinState {
         Some(match &answer.state {
             AnswerState::Sending => ("Sending…".to_string(), false),
             AnswerState::Refused(why) => (why.clone(), true),
+            AnswerState::Direct(direct) => (
+                format!(
+                    "{}{} · {}{} · not recorded: Chrome is not going through the proxy",
+                    direct.status,
+                    if direct.status_text.is_empty() { String::new() } else { format!(" {}", direct.status_text) },
+                    crate::window::size_label(direct.body.len() as u64),
+                    if direct.truncated { " (the body is longer; this is all the extension reports back)" } else { "" },
+                ),
+                false,
+            ),
             AnswerState::Begun(seq) => {
                 let entry = self.model.entry(*seq).filter(|_| answer.session == self.model.dir());
                 match entry {

@@ -94,6 +94,7 @@ ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your
 | `--api [PORT]` | Serve this run's session over the Data API on `127.0.0.1`, port 7777 unless one is given. Off unless asked for. See "The Data API". |
 | `--rules PATH` | The rule file: read at the start, written when rules are set. Default: `rules.json` in the CA directory. A file that is not there is no rules; one with a rule that cannot be applied stops the start, naming the rule. See "Changing traffic: the rules". |
 | `--breakpoint-timeout SECONDS` | How long a breakpoint holds an exchange nobody answers before it goes on as it is. Default: 300. See "Breakpoints". |
+| `--bridge [PORT]` | Listen for the Chrome extension on `127.0.0.1`, port 7778 unless one is given. Off unless asked for (the window's own proxy has it on). See "The Chrome extension". |
 | `--session DIR` | Where to record. Default: a new directory under the cache directory (`GEIST_SESSIONS` changes where). A directory that exists must be empty (it is used as it is; its permissions are not changed); one that holds anything is refused. |
 | `--ca-dir DIR`, `--control PATH` | The CA directory; the control socket. At the control path only a stale socket is ever replaced: any other file there is an error and is left alone. |
 
@@ -858,6 +859,63 @@ requests hold — cookies and tokens among it — and stay on this machine.
 
 Not there: environments and `{{variables}}`, scripts, OAuth helpers, importing
 collections, multipart forms.
+
+## The Chrome extension
+
+`extension/` is a Manifest V3 extension that makes Chrome a client the proxy can drive:
+its popup's switch sends the Chrome profile through the proxy (and puts back exactly what
+its proxy setting was), Compose's "Use Chrome's cookies" fills a draft's `Cookie` line with
+what Chrome holds for the URL, and Compose's identity "Chrome (extension)" has Chrome make
+the request itself. `extension/README.md` has the steps to load it ("Load unpacked"), what
+it may and may not do, and what Chrome does not let any extension set. **It was tested
+against a fake `chrome` object only, never in a real browser.**
+
+```bash
+geist run --bridge           # the bridge, on ws://127.0.0.1:7778
+geist bridge token           # the token to paste into the extension's options
+geist bridge token --new     # a new one: every extension has to be paired again
+geist bridge status          # connected? which browser? its proxy switch?
+geist bridge cookies https://shop.example.com/cart [--header]
+geist bridge proxy on [--host shop.example.com --host '*.example.net']
+geist bridge proxy off
+```
+
+The window's Menu has "Chrome extension…": the bridge's address, whether an extension is
+connected, "Copy token", and the folder to load.
+
+**The bridge** is a WebSocket on a loopback port of its own. What it relays is a browser's
+session, so it is guarded like the Data API and then some:
+
+- It binds a loopback address or the proxy does not start.
+- The upgrade must name the bridge in `Host` (`127.0.0.1:<port>` or `localhost:<port>`) and
+  come from `Origin: chrome-extension://<an extension's id>`; anything else gets a bare
+  `403`.
+- The first message, within 5 s, must prove the pairing token: `<config dir>/bridge-token`,
+  32 random bytes as hex, mode 0600, never logged, never in `status`, never in a session.
+  The token itself does not travel: the extension sends a nonce and an HMAC-SHA256 of it,
+  the proxy compares in constant time and answers with its own HMAC, so neither side
+  learns the token from a stranger on the port. A wrong proof, anything else, or silence
+  ends the connection without a word.
+- Commands go one way: from the control socket (mode 0600) to the extension. Nothing that
+  arrives on the WebSocket is a command, so there is no way to make Chrome fetch from the
+  network side. `bridge fetch` exists on the control socket only (the window uses it).
+- Cookies the extension returns pass through to whoever asked on the control socket and
+  are kept nowhere by the proxy.
+
+**A request sent through Chrome** is recorded when Chrome is going through the proxy: the
+extension marks it with a one-time header (`x-geist-bridge-fetch`), which the proxy takes
+off before the request is recorded or forwarded and mentions in a note; the answer pane
+then follows that exchange. No marker is handed out for a passthrough host, and the
+extension sends none when its switch does not cover the host: a site never sees it. When
+Chrome is not going through the proxy, the answer pane shows what the extension saw of the
+answer (status, headers without `Set-Cookie`, at most 4 MiB of body), marked "not recorded:
+Chrome is not going through the proxy".
+
+`status` has `"bridge":{"addr":"127.0.0.1:7778","connected":true,"browser":"Chrome 149"}`
+(`null` for a run without one). On the control socket:
+`{"cmd":"bridge","op":"status"|"cookies"|"fetch"|"proxy"|"new-token",…}`; without an
+extension the answer is `{"ok":false,"error":"no Chrome extension is connected"}`, and one
+that does not answer within 30 s is an error too.
 
 ## The system proxy
 
