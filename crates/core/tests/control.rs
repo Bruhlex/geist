@@ -245,7 +245,7 @@ async fn the_blocking_client_speaks_the_same_protocol() {
 
 #[test]
 fn default_socket_path_is_short_and_per_port() {
-    assert_eq!(geist_core::control::default_control_path(8888), PathBuf::from("/tmp/geist-8888.sock"));
+    assert_eq!(geist_core::control::default_control_path(9999), PathBuf::from("/tmp/geist-9999.sock"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

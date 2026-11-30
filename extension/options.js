@@ -16,7 +16,7 @@ async function load() {
   const stored = await chrome.storage.local.get(['bridge_token', 'bridge_port', 'proxy_server', 'hosts', 'only_hosts', 'narrow']);
   $('token').value = stored.bridge_token ?? '';
   $('port').value = String(portOf(stored.bridge_port ?? 7778));
-  $('server').value = stored.proxy_server ?? '127.0.0.1:8888';
+  $('server').value = stored.proxy_server ?? '127.0.0.1:9999';
   $('hosts').value = (stored.hosts ?? []).join('\n');
   $('only-hosts').checked = !!stored.only_hosts;
   $('narrow').checked = !!stored.narrow;

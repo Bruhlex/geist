@@ -11,7 +11,7 @@ import { createProxySwitch, covers, isHostPattern, parseServer } from './lib/pro
 import { cookiesFor } from './lib/cookies.js';
 import { clearRules, runFetch } from './lib/fetch.js';
 
-const DEFAULT_SERVER = '127.0.0.1:8888';
+const DEFAULT_SERVER = '127.0.0.1:9999';
 
 function browserName() {
   const brands = navigator.userAgentData?.brands ?? [];

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { fakeChrome } from '../testing/fake-chrome.mjs';
 import { createProxySwitch, pacFor, isHostPattern, parseServer, CHECKS_BEFORE_OFF } from '../lib/proxy.js';
 
-const SERVER = '127.0.0.1:8888';
+const SERVER = '127.0.0.1:9999';
 
 test('proxy_on_sets_a_fixed_server_and_off_restores_what_was_there', async () => {
   const before = { mode: 'pac_script', pacScript: { url: 'http://corp.example/proxy.pac', mandatory: false } };
@@ -15,7 +15,7 @@ test('proxy_on_sets_a_fixed_server_and_off_restores_what_was_there', async () =>
   const set = chrome.fake.calls.filter(([name]) => name === 'proxy.set');
   assert.equal(set.length, 1);
   assert.deepEqual(set[0][1], {
-    value: { mode: 'fixed_servers', rules: { singleProxy: { scheme: 'http', host: '127.0.0.1', port: 8888 }, bypassList: [] } },
+    value: { mode: 'fixed_servers', rules: { singleProxy: { scheme: 'http', host: '127.0.0.1', port: 9999 }, bypassList: [] } },
     scope: 'regular',
   });
   // What was there was read, and kept, before the first set.
@@ -25,7 +25,7 @@ test('proxy_on_sets_a_fixed_server_and_off_restores_what_was_there', async () =>
   assert.deepEqual(chrome.fake.store.proxy_saved, { levelOfControl: 'controllable_by_this_extension', value: before });
   // It shows.
   assert.equal(chrome.action.badge.text, 'ON');
-  assert.match(chrome.action.badge.title, /through Geist at 127\.0\.0\.1:8888/);
+  assert.match(chrome.action.badge.title, /through Geist at 127\.0\.0\.1:9999/);
 
   // Switched on a second time (another host list): what is kept is still what was there
   // before the first, not the extension's own setting.
@@ -67,12 +67,12 @@ test('a setting that is not the extension\'s to change is left alone', async () 
 test('only a proxy on this machine is ever set, and only real host names', async () => {
   const chrome = fakeChrome();
   const sw = createProxySwitch(chrome);
-  for (const server of ['evil.example:8888', '10.0.0.1:8888', '127.0.0.1', '127.0.0.1:0', '127.0.0.1:99999', 'http://127.0.0.1:8888', '']) {
+  for (const server of ['evil.example:9999', '10.0.0.1:9999', '127.0.0.1', '127.0.0.1:0', '127.0.0.1:99999', 'http://127.0.0.1:9999', '']) {
     await assert.rejects(sw.on({ server, hosts: [] }), /127\.0\.0\.1/, server);
   }
   await assert.rejects(sw.on({ server: SERVER, hosts: ['shop.test"; return "PROXY evil.example:1'] }), /host/);
   assert.equal(chrome.fake.calls.filter(([name]) => name === 'proxy.set').length, 0);
-  assert.deepEqual(parseServer('localhost:8888'), { host: 'localhost', port: 8888 });
+  assert.deepEqual(parseServer('localhost:9999'), { host: 'localhost', port: 9999 });
   assert.equal(isHostPattern('*.shop.test'), true);
   assert.equal(isHostPattern('shop.test/'), false);
 });
@@ -86,14 +86,14 @@ test('a host list becomes a PAC script that sends only those hosts to the proxy'
   assert.equal(value.pacScript.mandatory, true);
   // The script is made of names that were checked, and can be run to see what it says.
   const find = new Function(`${value.pacScript.data}; return FindProxyForURL;`)();
-  assert.equal(find('https://shop.test/a', 'shop.test'), 'PROXY 127.0.0.1:8888');
-  assert.equal(find('https://SHOP.test/a', 'SHOP.test'), 'PROXY 127.0.0.1:8888');
-  assert.equal(find('https://img.cdn.test/a', 'img.cdn.test'), 'PROXY 127.0.0.1:8888');
+  assert.equal(find('https://shop.test/a', 'shop.test'), 'PROXY 127.0.0.1:9999');
+  assert.equal(find('https://SHOP.test/a', 'SHOP.test'), 'PROXY 127.0.0.1:9999');
+  assert.equal(find('https://img.cdn.test/a', 'img.cdn.test'), 'PROXY 127.0.0.1:9999');
   assert.equal(find('https://cdn.test/', 'cdn.test'), 'DIRECT');
   assert.equal(find('https://notshop.test/', 'notshop.test'), 'DIRECT');
   assert.equal(find('https://bank.example/', 'bank.example'), 'DIRECT');
-  assert.equal(find('http://geist.proxy/', 'geist.proxy'), 'PROXY 127.0.0.1:8888');
-  assert.equal(pacFor(['shop.test'], { host: '127.0.0.1', port: 8888 }), value.pacScript.data.replace('"*.cdn.test",', '').replace(',"*.cdn.test"', ''));
+  assert.equal(find('http://geist.proxy/', 'geist.proxy'), 'PROXY 127.0.0.1:9999');
+  assert.equal(pacFor(['shop.test'], { host: '127.0.0.1', port: 9999 }), value.pacScript.data.replace('"*.cdn.test",', '').replace(',"*.cdn.test"', ''));
   assert.equal(chrome.action.badge.text, 'ON');
   assert.match(chrome.action.badge.title, /shop\.test/);
 });
@@ -114,7 +114,7 @@ test('after three failed health checks the switch turns itself off and says so',
   assert.equal(probes, CHECKS_BEFORE_OFF);
   assert.equal(CHECKS_BEFORE_OFF, 3);
   assert.equal(state.on, false);
-  assert.match(state.note, /switched itself off.*127\.0\.0\.1:8888 did not answer 3 times/);
+  assert.match(state.note, /switched itself off.*127\.0\.0\.1:9999 did not answer 3 times/);
   assert.equal(chrome.fake.setting.levelOfControl, 'controllable_by_this_extension');
   assert.deepEqual(chrome.fake.setting.value, { mode: 'system' });
   assert.equal(chrome.action.badge.text, '!');

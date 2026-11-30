@@ -142,7 +142,7 @@ pub fn page(ca: &Ca, proxy: Option<SocketAddr>) -> String {
         ),
         None => format!(
             "<p>To send a device's traffic through the proxy, start it with <code>geist run --lan</code> and set this \
-             machine's address and the proxy's port (8888 unless told otherwise) as the HTTP proxy of the device's Wi-Fi \
+             machine's address and the proxy's port (9999 unless told otherwise) as the HTTP proxy of the device's Wi-Fi \
              network. This page is then also at <code>http://{MAGIC_HOST}/</code>.</p>"
         ),
     };

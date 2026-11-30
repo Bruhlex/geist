@@ -26,7 +26,7 @@ export function isHostPattern(text) {
   return typeof text === 'string' && text.length <= 253 && /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i.test(text);
 }
 
-/** `127.0.0.1:8888` or `localhost:8888` taken apart; `null` for anything else. */
+/** `127.0.0.1:9999` or `localhost:9999` taken apart; `null` for anything else. */
 export function parseServer(text) {
   const found = typeof text === 'string' ? /^(127\.0\.0\.1|localhost):([0-9]{1,5})$/.exec(text) : null;
   if (!found) return null;

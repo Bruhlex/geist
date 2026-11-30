@@ -66,10 +66,10 @@ prints where it listens and records, then one line per exchange:
 
 ```
 geist 0.1.0
-http proxy   127.0.0.1:8888
+http proxy   127.0.0.1:9999
 socks5       127.0.0.1:8889
 session      /Users/you/Library/Caches/geist/sessions/2026-11-29T15-04-05-4211
-control      /tmp/geist-8888.sock
+control      /tmp/geist-9999.sock
 upstream     mirror (nearest profile when a client cannot be mirrored)
 ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your-mac))
      1  200  GET  https://example.com/  182 ms
@@ -77,9 +77,9 @@ ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your
 
 | Flag | |
 |---|---|
-| `--listen ADDR` | HTTP proxy port. Default `127.0.0.1:8888`. |
+| `--listen ADDR` | HTTP proxy port. Default `127.0.0.1:9999`. |
 | `--socks ADDR`, `--no-socks` | SOCKS5 port. Default `127.0.0.1:8889`. |
-| `--lan` | Open the proxy to the network, for a phone on the same Wi-Fi. A port whose address was **not** given listens on `0.0.0.0`; an address that **was** given is bound exactly as given (`--lan --listen 192.168.1.5:8888` opens that one interface, not all). Without `--lan` an address that is not this machine's own is refused. See "Opening it to the network". |
+| `--lan` | Open the proxy to the network, for a phone on the same Wi-Fi. A port whose address was **not** given listens on `0.0.0.0`; an address that **was** given is bound exactly as given (`--lan --listen 192.168.1.5:9999` opens that one interface, not all). Without `--lan` an address that is not this machine's own is refused. See "Opening it to the network". |
 | `--allow-local-targets` | Also take clients that come over the network to services on this machine itself (`127.0.0.1`, `::1`, link-local addresses). Without it only clients on this machine are. |
 | `--max-connections N` | Client connections served at once, both ports together. Default 512; further clients wait in the listen queue. |
 | `--identity mirror\|profile\|plain` | How the proxy looks to sites; see "Which client the site sees". Default `mirror`: each client's own ClientHello and HTTP/2 opening. `profile`: one built-in browser profile for every client. `plain`: no emulation. The banner's `upstream` line says which: `mirror (nearest profile when a client cannot be mirrored)`, `profile:NAME` or `plain`. |
@@ -111,7 +111,7 @@ geist rules block add '*.ads.example'   # answer 403 to everything for those hos
 geist stop            # returns when the proxy has stopped: ports closed, exchanges in flight written
 ```
 
-These find the proxy by `--port N` (default 8888) or `--control PATH`. The control socket
+These find the proxy by `--port N` (default 9999) or `--control PATH`. The control socket
 speaks one JSON object per line: `{"cmd":"status"}`, `{"cmd":"stop"}`, `{"cmd":"attach"}`,
 `{"cmd":"record","on":false}` (answered `{"ok":true,"recording":false}`), `repeat` and
 `compose` (see "Repeat and compose"), and `rules` (see "Changing traffic: the rules").
@@ -696,7 +696,7 @@ cargo run -p geist-window -- --listen 127.0.0.1:9000
 ```
 
 Without a session directory the window follows the proxy whose control socket answers
-(`--control`, else the default socket of the port in `--listen`, else of 8888); when none
+(`--control`, else the default socket of the port in `--listen`, else of 9999); when none
 does, it starts one of its own with the defaults of `geist run`, which stops when
 the window closes. It has no private way to a proxy: what it shows it reads from the
 session's files, and what it asks for (`record`, `repeat`, `compose`) it asks over the
@@ -1103,20 +1103,20 @@ What cannot be put back, and what is not touched:
 ## Pointing a client at it
 
 ```
-curl -x http://127.0.0.1:8888 --cacert "$HOME/Library/Application Support/geist/ca.pem" https://example.com/
+curl -x http://127.0.0.1:9999 --cacert "$HOME/Library/Application Support/geist/ca.pem" https://example.com/
 curl -x socks5h://127.0.0.1:8889 --cacert … https://example.com/
 ```
 
-A browser: set its HTTP and HTTPS proxy to `127.0.0.1:8888` (or SOCKS5 `127.0.0.1:8889`)
+A browser: set its HTTP and HTTPS proxy to `127.0.0.1:9999` (or SOCKS5 `127.0.0.1:8889`)
 and trust the CA (`ca install` for Chrome and Safari; Firefox imports `ca.pem` under
 Settings → Certificates). Chrome with a profile of its own, leaving your normal one alone:
 
 ```
 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-  --user-data-dir=/tmp/geist-chrome --proxy-server=http://127.0.0.1:8888
+  --user-data-dir=/tmp/geist-chrome --proxy-server=http://127.0.0.1:9999
 ```
 
-Other programs: `HTTPS_PROXY=http://127.0.0.1:8888` plus whatever makes them trust
+Other programs: `HTTPS_PROXY=http://127.0.0.1:9999` plus whatever makes them trust
 `ca.pem`.
 
 ### Phones and other devices
@@ -1124,7 +1124,7 @@ Other programs: `HTTPS_PROXY=http://127.0.0.1:8888` plus whatever makes them tru
 A phone has to do two things: send its traffic through the proxy, and trust the CA.
 
 1. Start the proxy for the network: `geist run --lan` (read "Opening it to the
-   network" first), and set this machine's address and port 8888 as the HTTP proxy of the
+   network" first), and set this machine's address and port 9999 as the HTTP proxy of the
    phone's Wi-Fi network.
 2. On the phone, open **`http://geist.proxy/`** (http, not https). The proxy answers that
    name itself: a page with the steps for iOS, Android and macOS, and the certificate as

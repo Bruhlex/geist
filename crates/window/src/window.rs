@@ -137,7 +137,7 @@ pub enum Origin {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub origin: Origin,
-    /// Where the proxy listens for HTTP, `127.0.0.1:8888`. Empty without a proxy.
+    /// Where the proxy listens for HTTP, `127.0.0.1:9999`. Empty without a proxy.
     pub address: String,
     /// Where it listens for SOCKS5, when it does.
     pub socks: Option<String>,

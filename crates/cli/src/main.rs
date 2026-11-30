@@ -609,7 +609,7 @@ fn identity_of(identity: Option<IdentityArg>, profile: Option<&str>) -> Result<I
 
 #[derive(Args)]
 struct RunArgs {
-    /// Address of the HTTP proxy port [default: 127.0.0.1:8888; with --lan 0.0.0.0:8888]
+    /// Address of the HTTP proxy port [default: 127.0.0.1:9999; with --lan 0.0.0.0:9999]
     #[arg(long, value_name = "ADDR")]
     listen: Option<SocketAddr>,
     /// Address of the SOCKS5 port [default: 127.0.0.1:8889; with --lan 0.0.0.0:8889]
@@ -698,7 +698,7 @@ struct ControlArgs {
     #[arg(long, value_name = "PATH", conflicts_with = "port")]
     control: Option<PathBuf>,
     /// The running proxy's HTTP port, when its control socket is the default one
-    #[arg(long, value_name = "N", default_value_t = 8888)]
+    #[arg(long, value_name = "N", default_value_t = 9999)]
     port: u16,
 }
 
@@ -1939,7 +1939,7 @@ fn attach(args: &ControlArgs) -> io::Result<()> {
     control::attach(&path, |line| writeln!(io::stdout(), "{line}").is_ok())
 }
 
-const DEFAULT_HTTP_PORT: u16 = 8888;
+const DEFAULT_HTTP_PORT: u16 = 9999;
 const DEFAULT_SOCKS_PORT: u16 = 8889;
 
 /// The two listen addresses as they will be bound. `listen` is `--listen` when given;
@@ -2331,14 +2331,14 @@ mod tests {
         };
         let unasked = || -> io::Result<serde_json::Value> { panic!("a given address needs no proxy to be asked") };
         // Given: as given, whatever it is; the proxy is not asked.
-        assert_eq!(system_proxy_target(Some(addr("192.168.1.5:8888")), None, unasked).unwrap(), (addr("192.168.1.5:8888"), None));
+        assert_eq!(system_proxy_target(Some(addr("192.168.1.5:9999")), None, unasked).unwrap(), (addr("192.168.1.5:9999"), None));
         assert_eq!(system_proxy_target(Some(addr("127.0.0.1:9")), Some(addr("127.0.0.1:10")), unasked).unwrap(), (addr("127.0.0.1:9"), Some(addr("127.0.0.1:10"))));
         // Not given: the running proxy's, when that is on this machine alone.
-        assert_eq!(system_proxy_target(None, None, status("127.0.0.1:8888", Some("127.0.0.1:8889"))).unwrap(), (addr("127.0.0.1:8888"), Some(addr("127.0.0.1:8889"))));
-        assert_eq!(system_proxy_target(None, None, status("[::1]:8888", None)).unwrap(), (addr("[::1]:8888"), None));
-        for (http, socks) in [("0.0.0.0:8888", None), ("192.168.1.5:8888", None), ("127.0.0.1:8888", Some("0.0.0.0:8889"))] {
+        assert_eq!(system_proxy_target(None, None, status("127.0.0.1:9999", Some("127.0.0.1:8889"))).unwrap(), (addr("127.0.0.1:9999"), Some(addr("127.0.0.1:8889"))));
+        assert_eq!(system_proxy_target(None, None, status("[::1]:9999", None)).unwrap(), (addr("[::1]:9999"), None));
+        for (http, socks) in [("0.0.0.0:9999", None), ("192.168.1.5:9999", None), ("127.0.0.1:9999", Some("0.0.0.0:8889"))] {
             let error = system_proxy_target(None, None, status(http, socks)).unwrap_err().to_string();
-            assert!(error.contains("--http 127.0.0.1:8888") && error.contains("not an address of this machine alone"), "{error}");
+            assert!(error.contains("--http 127.0.0.1:9999") && error.contains("not an address of this machine alone"), "{error}");
         }
         // No proxy answers: nothing to point at.
         let nobody = || Err(io::Error::new(io::ErrorKind::NotFound, "no proxy answers on the control socket /tmp/x.sock"));
@@ -2347,9 +2347,9 @@ mod tests {
         assert!(system_proxy_target(None, None, || Ok(serde_json::json!({"ok": false}))).is_err());
 
         // `run --system-proxy` names its own ports: every interface is this machine.
-        assert_eq!(system_proxy_addr(addr("0.0.0.0:8888")), addr("127.0.0.1:8888"));
-        assert_eq!(system_proxy_addr(addr("[::]:8888")), addr("[::1]:8888"));
-        assert_eq!(system_proxy_addr(addr("192.168.1.5:8888")), addr("192.168.1.5:8888"));
+        assert_eq!(system_proxy_addr(addr("0.0.0.0:9999")), addr("127.0.0.1:9999"));
+        assert_eq!(system_proxy_addr(addr("[::]:9999")), addr("[::1]:9999"));
+        assert_eq!(system_proxy_addr(addr("192.168.1.5:9999")), addr("192.168.1.5:9999"));
         assert_eq!(system_proxy_addr(addr("127.0.0.1:1")), addr("127.0.0.1:1"));
     }
 
@@ -2357,7 +2357,7 @@ mod tests {
     fn system_proxy_and_ca_serve_parse_as_documented() {
         let parse = |args: &[&str]| Cli::try_parse_from([&["geist"], args].concat()).map(|cli| cli.command);
         assert!(matches!(parse(&["system-proxy", "on"]), Ok(Some(Command::SystemProxy { command: SystemProxyCommand::On { http: None, socks: None, .. } }))));
-        assert!(matches!(parse(&["system-proxy", "on", "--http", "127.0.0.1:8888", "--socks", "127.0.0.1:8889"]), Ok(Some(Command::SystemProxy { command: SystemProxyCommand::On { http: Some(_), socks: Some(_), .. } }))));
+        assert!(matches!(parse(&["system-proxy", "on", "--http", "127.0.0.1:9999", "--socks", "127.0.0.1:8889"]), Ok(Some(Command::SystemProxy { command: SystemProxyCommand::On { http: Some(_), socks: Some(_), .. } }))));
         // A SOCKS port alone would leave the rest to a proxy that may not be the same one.
         assert!(parse(&["system-proxy", "on", "--socks", "127.0.0.1:8889"]).is_err());
         assert!(matches!(parse(&["system-proxy", "off", "--ca-dir", "/x"]), Ok(Some(Command::SystemProxy { command: SystemProxyCommand::Off { .. } }))));
@@ -2382,7 +2382,7 @@ mod tests {
         let setting = |server: &str, authenticated: bool| sysproxy::ProxySetting { enabled: !server.is_empty(), server: server.to_string(), port: 3128, authenticated };
         let saved = sysproxy::Saved {
             version: 1,
-            http: addr("127.0.0.1:8888"),
+            http: addr("127.0.0.1:9999"),
             socks: Some(addr("127.0.0.1:8889")),
             socks_changed: true,
             services: vec![
@@ -2391,7 +2391,7 @@ mod tests {
             ],
         };
         let text = system_proxy_summary(&saved, Path::new("/cfg/system-proxy.json"));
-        assert!(text.starts_with("system proxy on: web and secure web proxy 127.0.0.1:8888, SOCKS proxy 127.0.0.1:8889
+        assert!(text.starts_with("system proxy on: web and secure web proxy 127.0.0.1:9999, SOCKS proxy 127.0.0.1:8889
 "), "{text}");
         assert!(text.contains("Wi-Fi, USB 10/100 LAN") && text.contains("/cfg/system-proxy.json") && text.contains("system-proxy off"), "{text}");
         assert!(text.contains("warning: Wi-Fi (web proxy proxy.corp.test:3128) had a user name and password"), "{text}");
@@ -2399,21 +2399,21 @@ mod tests {
 
     #[test]
     fn only_lan_opens_the_listeners_to_the_network() {
-        let (http, socks) = (addr("127.0.0.1:8888"), addr("127.0.0.1:8889"));
+        let (http, socks) = (addr("127.0.0.1:9999"), addr("127.0.0.1:8889"));
         // Nothing given: this machine only.
         assert_eq!(listen_addrs(None, Some(None), false).unwrap(), (http, Some(socks)));
         assert_eq!(listen_addrs(None, None, false).unwrap(), (http, None));
         assert_eq!(listen_addrs(Some(addr("[::1]:9000")), None, false).unwrap(), (addr("[::1]:9000"), None));
         // --lan moves the defaults to every interface, on their ports.
-        assert_eq!(listen_addrs(None, Some(None), true).unwrap(), (addr("0.0.0.0:8888"), Some(addr("0.0.0.0:8889"))));
+        assert_eq!(listen_addrs(None, Some(None), true).unwrap(), (addr("0.0.0.0:9999"), Some(addr("0.0.0.0:8889"))));
         // An address that was given is the address that is bound, with --lan too: asking for
         // one interface must never open all of them.
-        let one = addr("192.168.1.5:8888");
+        let one = addr("192.168.1.5:9999");
         assert_eq!(listen_addrs(Some(one), Some(Some(addr("192.168.1.5:9999"))), true).unwrap(), (one, Some(addr("192.168.1.5:9999"))));
         assert_eq!(listen_addrs(Some(http), Some(Some(socks)), true).unwrap(), (http, Some(socks)));
         assert_eq!(listen_addrs(Some(one), Some(None), true).unwrap(), (one, Some(addr("0.0.0.0:8889"))));
         // Without --lan nothing but this machine.
-        for (listen, socks) in [("0.0.0.0:8888", None), ("192.168.1.5:8888", None), ("127.0.0.1:8888", Some("0.0.0.0:8889"))] {
+        for (listen, socks) in [("0.0.0.0:9999", None), ("192.168.1.5:9999", None), ("127.0.0.1:9999", Some("0.0.0.0:8889"))] {
             let error = listen_addrs(Some(addr(listen)), socks.map(|s| Some(addr(s))), false).unwrap_err().to_string();
             assert!(error.contains("--lan"), "{error}");
         }
@@ -2423,11 +2423,11 @@ mod tests {
     fn the_network_warning_says_what_others_can_reach() {
         assert_eq!(network_warning(&[], false), None);
         assert_eq!(network_warning(&[], true), None);
-        let warning = network_warning(&["0.0.0.0:8888".to_string(), "0.0.0.0:8889".to_string()], false).unwrap();
-        assert!(warning.contains("0.0.0.0:8888 and 0.0.0.0:8889"), "{warning}");
+        let warning = network_warning(&["0.0.0.0:9999".to_string(), "0.0.0.0:8889".to_string()], false).unwrap();
+        assert!(warning.contains("0.0.0.0:9999 and 0.0.0.0:8889"), "{warning}");
         assert!(warning.contains("without authentication") && warning.contains("other machines on the LAN"), "{warning}");
         assert!(warning.contains("loopback and link-local addresses are refused") && warning.contains("--allow-local-targets"), "{warning}");
-        let lifted = network_warning(&["192.168.1.5:8888".to_string()], true).unwrap();
+        let lifted = network_warning(&["192.168.1.5:9999".to_string()], true).unwrap();
         assert!(lifted.contains("they also reach what listens on this machine's loopback"), "{lifted}");
     }
 

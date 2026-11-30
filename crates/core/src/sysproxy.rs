@@ -550,31 +550,31 @@ mod tests {
     fn on_saves_then_sets_every_enabled_service() {
         let tmp = tempfile::tempdir().unwrap();
         let mut fake = Fake::new(tmp.path(), two_services());
-        on(tmp.path(), addr("127.0.0.1:8888"), Some(addr("127.0.0.1:8889")), &mut fake).unwrap();
+        on(tmp.path(), addr("127.0.0.1:9999"), Some(addr("127.0.0.1:8889")), &mut fake).unwrap();
 
         // What was there is on disk, and was before anything was changed.
         assert_eq!(fake.saved_before_first_set, Some(true));
         let saved = status(tmp.path()).expect("no saved state");
         assert_eq!(saved.services, two_services());
-        assert_eq!((saved.http, saved.socks), (addr("127.0.0.1:8888"), Some(addr("127.0.0.1:8889"))));
+        assert_eq!((saved.http, saved.socks), (addr("127.0.0.1:9999"), Some(addr("127.0.0.1:8889"))));
 
         assert_eq!(
             fake.sets,
             vec![
-                words("-setwebproxy|Wi-Fi|127.0.0.1|8888"),
-                words("-setsecurewebproxy|Wi-Fi|127.0.0.1|8888"),
+                words("-setwebproxy|Wi-Fi|127.0.0.1|9999"),
+                words("-setsecurewebproxy|Wi-Fi|127.0.0.1|9999"),
                 words("-setsocksfirewallproxy|Wi-Fi|127.0.0.1|8889"),
                 // The list that was there, and what keeps this machine's own ports out of the proxy.
                 words("-setproxybypassdomains|Wi-Fi|*.local|169.254/16|localhost|127.0.0.1|::1"),
-                words("-setwebproxy|USB 10/100 LAN|127.0.0.1|8888"),
-                words("-setsecurewebproxy|USB 10/100 LAN|127.0.0.1|8888"),
+                words("-setwebproxy|USB 10/100 LAN|127.0.0.1|9999"),
+                words("-setsecurewebproxy|USB 10/100 LAN|127.0.0.1|9999"),
                 words("-setsocksfirewallproxy|USB 10/100 LAN|127.0.0.1|8889"),
                 words("-setproxybypassdomains|USB 10/100 LAN|localhost|127.0.0.1|::1|*.local"),
             ]
         );
         for service in &fake.services {
-            assert_eq!(service.web, setting(true, "127.0.0.1", 8888), "{}", service.name);
-            assert_eq!(service.secure, setting(true, "127.0.0.1", 8888), "{}", service.name);
+            assert_eq!(service.web, setting(true, "127.0.0.1", 9999), "{}", service.name);
+            assert_eq!(service.secure, setting(true, "127.0.0.1", 9999), "{}", service.name);
             assert_eq!(service.socks, setting(true, "127.0.0.1", 8889), "{}", service.name);
         }
         // Nothing but `networksetup` reading, then setting.
@@ -586,7 +586,7 @@ mod tests {
     fn without_a_socks_port_the_socks_setting_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap();
         let mut fake = Fake::new(tmp.path(), two_services());
-        on(tmp.path(), addr("127.0.0.1:8888"), None, &mut fake).unwrap();
+        on(tmp.path(), addr("127.0.0.1:9999"), None, &mut fake).unwrap();
         assert!(fake.sets.iter().all(|set| !set[0].contains("socks")), "{:?}", fake.sets);
         assert!(off(tmp.path(), &mut fake).unwrap());
         assert!(fake.sets.iter().all(|set| !set[0].contains("socks")), "{:?}", fake.sets);
@@ -596,7 +596,7 @@ mod tests {
     fn on_twice_keeps_the_first_saved_state() {
         let tmp = tempfile::tempdir().unwrap();
         let mut fake = Fake::new(tmp.path(), two_services());
-        on(tmp.path(), addr("127.0.0.1:8888"), Some(addr("127.0.0.1:8889")), &mut fake).unwrap();
+        on(tmp.path(), addr("127.0.0.1:9999"), Some(addr("127.0.0.1:8889")), &mut fake).unwrap();
         // The system now points at the proxy: saving that would lose what was there before.
         on(tmp.path(), addr("127.0.0.1:9000"), None, &mut fake).unwrap();
         let saved = status(tmp.path()).unwrap();
@@ -614,7 +614,7 @@ mod tests {
     fn off_restores_exactly_what_on_saved() {
         let tmp = tempfile::tempdir().unwrap();
         let mut fake = Fake::new(tmp.path(), two_services());
-        on(tmp.path(), addr("127.0.0.1:8888"), Some(addr("127.0.0.1:8889")), &mut fake).unwrap();
+        on(tmp.path(), addr("127.0.0.1:9999"), Some(addr("127.0.0.1:8889")), &mut fake).unwrap();
         fake.sets.clear();
         fake.reads.clear();
 
@@ -670,7 +670,7 @@ mod tests {
         services.push(ServiceState { name: "Old VPN".to_string(), web: setting(true, "vpn.test", 1), secure: off_setting(), socks: off_setting(), bypass: vec![] });
         let mut fake = Fake::new(tmp.path(), services.clone());
         fake.listed[2] = "*Old VPN".to_string();
-        on(tmp.path(), addr("127.0.0.1:8888"), None, &mut fake).unwrap();
+        on(tmp.path(), addr("127.0.0.1:9999"), None, &mut fake).unwrap();
         let touched = |calls: &[Vec<String>]| calls.iter().any(|call| call.iter().any(|arg| arg.contains("Old VPN")));
         assert!(!touched(&fake.reads) && !touched(&fake.sets), "{:?} {:?}", fake.reads, fake.sets);
         assert_eq!(fake.services[2], services[2]);
@@ -701,7 +701,7 @@ mod tests {
         }
         fake.saved_before_first_set = None;
         let mut failing = FailOnce(fake, 5);
-        let error = on(tmp.path(), addr("127.0.0.1:8888"), Some(addr("127.0.0.1:8889")), &mut failing).unwrap_err().to_string();
+        let error = on(tmp.path(), addr("127.0.0.1:9999"), Some(addr("127.0.0.1:8889")), &mut failing).unwrap_err().to_string();
         let fake = failing.0;
         assert!(error.contains("-setsecurewebproxy") && error.contains("USB 10/100 LAN") && error.contains("exit code 1"), "{error}");
         assert!(error.contains("put back"), "{error}");
@@ -717,7 +717,7 @@ mod tests {
         let mut fake = Fake::new(tmp.path(), two_services());
         // Every set from the third on fails: the `on`, and the putting back after it.
         fake.fail_from = Some(2);
-        let error = on(tmp.path(), addr("127.0.0.1:8888"), None, &mut fake).unwrap_err().to_string();
+        let error = on(tmp.path(), addr("127.0.0.1:9999"), None, &mut fake).unwrap_err().to_string();
         assert!(error.contains("system-proxy off") && error.contains(STATE_FILE), "{error}");
         assert_eq!(status(tmp.path()).unwrap().services, two_services());
         // `off` says so too, and keeps the file; once the commands work it restores.
@@ -734,7 +734,7 @@ mod tests {
     fn an_address_nothing_can_connect_to_is_refused_before_anything_is_read() {
         let tmp = tempfile::tempdir().unwrap();
         let mut fake = Fake::new(tmp.path(), two_services());
-        for (http, socks) in [("0.0.0.0:8888", None), ("127.0.0.1:0", None), ("127.0.0.1:8888", Some("[::]:8889"))] {
+        for (http, socks) in [("0.0.0.0:9999", None), ("127.0.0.1:0", None), ("127.0.0.1:9999", Some("[::]:8889"))] {
             let error = on(tmp.path(), addr(http), socks.map(addr), &mut fake).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
         }
@@ -747,7 +747,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(STATE_FILE), b"{ not json").unwrap();
         let mut fake = Fake::new(tmp.path(), two_services());
-        let error = on(tmp.path(), addr("127.0.0.1:8888"), None, &mut fake).unwrap_err().to_string();
+        let error = on(tmp.path(), addr("127.0.0.1:9999"), None, &mut fake).unwrap_err().to_string();
         assert!(error.contains(STATE_FILE), "{error}");
         assert!(off(tmp.path(), &mut fake).is_err());
         assert!(fake.sets.is_empty());
@@ -760,14 +760,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("config");
         let mut fake = Fake::new(&dir, two_services());
-        on(&dir, addr("127.0.0.1:8888"), None, &mut fake).unwrap();
+        on(&dir, addr("127.0.0.1:9999"), None, &mut fake).unwrap();
         assert_eq!(std::fs::metadata(dir.join(STATE_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
-        assert!(points_at(&dir, addr("127.0.0.1:8888")));
+        assert!(points_at(&dir, addr("127.0.0.1:9999")));
         // A proxy on every interface is the one the system reaches on 127.0.0.1.
-        assert!(points_at(&dir, addr("0.0.0.0:8888")));
+        assert!(points_at(&dir, addr("0.0.0.0:9999")));
         assert!(!points_at(&dir, addr("127.0.0.1:8889")));
-        assert!(!points_at(tmp.path(), addr("127.0.0.1:8888")));
+        assert!(!points_at(tmp.path(), addr("127.0.0.1:9999")));
     }
 
     #[test]

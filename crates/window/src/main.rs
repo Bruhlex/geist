@@ -6,7 +6,7 @@
 //!
 //! With a session directory it shows that session, read-only. Without one it follows the
 //! proxy that is running (the one whose control socket answers: `--control`, or the default
-//! socket of the port in `--listen`, or of port 8888), and when none is, it starts one of
+//! socket of the port in `--listen`, or of port 9999), and when none is, it starts one of
 //! its own with the defaults of `geist run`, which stops when the window closes.
 //!
 //! The flags of the toolkit come on top: `--scene NAME --snap out.png` renders a canned
@@ -59,7 +59,7 @@ use geist_core::{Config, Control, Limits, LocalTargets, Probe, Proxy, bridge, co
 use window::WinState;
 
 /// Where `geist run` listens unless told otherwise.
-const DEFAULT_HTTP: &str = "127.0.0.1:8888";
+const DEFAULT_HTTP: &str = "127.0.0.1:9999";
 const DEFAULT_SOCKS_PORT: u16 = 8889;
 
 const USAGE: &str = "usage: geist-window [SESSION_DIR] [--control PATH] [--listen ADDR]";
@@ -89,7 +89,7 @@ impl Args {
                 "--control" => parsed.control = Some(PathBuf::from(value()?)),
                 "--listen" => {
                     let value = value()?;
-                    parsed.listen = Some(value.parse().map_err(|_| format!("--listen {value}: not an address like 127.0.0.1:8888\n{USAGE}"))?);
+                    parsed.listen = Some(value.parse().map_err(|_| format!("--listen {value}: not an address like 127.0.0.1:9999\n{USAGE}"))?);
                 }
                 flag if flag.starts_with('-') => return Err(format!("{flag}: no such option\n{USAGE}")),
                 dir if parsed.session.is_none() => parsed.session = Some(PathBuf::from(dir)),
@@ -155,7 +155,7 @@ fn own_proxy(args: &Args, waker: Waker) -> io::Result<WinState> {
 
 /// Where the proxy's control socket is, by the arguments.
 fn control_path(args: &Args) -> PathBuf {
-    let port = args.listen.map_or(8888, |listen| listen.port());
+    let port = args.listen.map_or(9999, |listen| listen.port());
     args.control.clone().unwrap_or_else(|| control::default_control_path(port))
 }
 
@@ -274,12 +274,12 @@ mod tests {
         assert_eq!(parse(&["--listen=[::1]:9000"]).unwrap().listen, Some("[::1]:9000".parse().unwrap()));
         for (wrong, says) in [
             (&["--control"][..], "--control needs a value"),
-            (&["--listen", "8888"], "not an address"),
+            (&["--listen", "9999"], "not an address"),
             (&["--lan"], "--lan: no such option"),
             (&["a", "b"], "one session directory at a time"),
             (&["a", "--control", "/tmp/x.sock"], "a session directory is only read"),
-            (&["--listen", "0.0.0.0:8888"], "reachable from other machines"),
-            (&["--listen", "192.168.1.5:8888"], "reachable from other machines"),
+            (&["--listen", "0.0.0.0:9999"], "reachable from other machines"),
+            (&["--listen", "192.168.1.5:9999"], "reachable from other machines"),
         ] {
             let said = parse(wrong).expect_err(&format!("{wrong:?} was taken"));
             assert!(said.contains(says), "{wrong:?}: {said}");

@@ -35,7 +35,7 @@ use crate::window::{BridgeStatus, Origin, RepeatDialog, Screen, Status, Tab, Win
 pub const SCENES: &[(&str, fn(&mut WinState))] = &[
     // The window's own proxy has just started and nothing has gone through it yet.
     ("proxy-empty", |s| {
-        s.status = Status { origin: Origin::Own, address: "127.0.0.1:8888".into(), ..Status::default() };
+        s.status = Status { origin: Origin::Own, address: "127.0.0.1:9999".into(), ..Status::default() };
     }),
     ("proxy-sequence", |s| {
         fill(s);
@@ -434,7 +434,7 @@ fn ruled_live(s: &mut WinState) {
         Err(e) => return s.status.error = format!("the scene's proxy could not be started: {e}"),
     };
     *s = shown;
-    s.status.address = "127.0.0.1:8888".into();
+    s.status.address = "127.0.0.1:9999".into();
     (s.detail.patient, s.compose.patient) = (true, true);
     s.runners = Some(std::sync::Arc::new(|| Err(io::Error::other("a scene switches nothing"))));
     // What is held, as of a moment 48 seconds after the first of them was: before
@@ -734,7 +734,7 @@ fn fill(s: &mut WinState) {
     match made {
         Ok((tmp, shown)) => {
             *s = shown;
-            s.status = Status { origin: Origin::Attached, address: "127.0.0.1:8888".into(), api: Some("http://127.0.0.1:7777".into()), ..Status::default() };
+            s.status = Status { origin: Origin::Attached, address: "127.0.0.1:9999".into(), api: Some("http://127.0.0.1:7777".into()), ..Status::default() };
             // A picture is taken once: whatever the pane shows has to be there by then.
             s.detail.patient = true;
             s.compose.patient = true;

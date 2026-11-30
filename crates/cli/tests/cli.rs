@@ -1315,13 +1315,13 @@ fn system_proxy_status_reads_the_saved_state_only() {
     let setting = r#"{"enabled":false,"server":"","port":0,"authenticated":false}"#;
     std::fs::write(
         &file,
-        format!(r#"{{"version":1,"http":"127.0.0.1:8888","socks":null,"socks_changed":false,"services":[{{"name":"Wi-Fi","web":{setting},"secure":{setting},"socks":{setting},"bypass":["*.local"]}}]}}"#),
+        format!(r#"{{"version":1,"http":"127.0.0.1:9999","socks":null,"socks_changed":false,"services":[{{"name":"Wi-Fi","web":{setting},"secure":{setting},"socks":{setting},"bypass":["*.local"]}}]}}"#),
     )
     .unwrap();
     let before = std::fs::read(&file).unwrap();
     let out = status();
     assert!(out.status.success(), "{out:?}");
-    assert!(stdout(&out).starts_with("system proxy on: web and secure web proxy 127.0.0.1:8888\n"), "{}", stdout(&out));
+    assert!(stdout(&out).starts_with("system proxy on: web and secure web proxy 127.0.0.1:9999\n"), "{}", stdout(&out));
     assert!(stdout(&out).contains("Wi-Fi") && stdout(&out).contains(file.to_str().unwrap()), "{}", stdout(&out));
     assert_eq!(std::fs::read(&file).unwrap(), before);
 

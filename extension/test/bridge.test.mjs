@@ -34,7 +34,7 @@ async function paired(s) {
   ws.open();
   await settle();
   const hello = ws.sent[0];
-  await ws.say({ ok: true, mac: mac('server', hello.nonce), proxy: '127.0.0.1:8888', version: '0.1.0' });
+  await ws.say({ ok: true, mac: mac('server', hello.nonce), proxy: '127.0.0.1:9999', version: '0.1.0' });
   await settle();
   return ws;
 }
@@ -89,7 +89,7 @@ test('nothing is obeyed before the other end has proved the token', async () => 
     const sock = t.sockets.made[0];
     sock.open();
     await settle();
-    await sock.say({ ok: true, mac: wrong(sock.sent[0].nonce), proxy: '127.0.0.1:8888' });
+    await sock.say({ ok: true, mac: wrong(sock.sent[0].nonce), proxy: '127.0.0.1:9999' });
     await settle();
     assert.equal(sock.closedByUs, true);
     assert.equal(t.bridge.status().state, 'refused');
@@ -103,7 +103,7 @@ test('commands are obeyed one shape at a time, and nothing sent is ever run', as
   const s = setup();
   const ws = await paired(s);
   assert.equal(s.bridge.status().state, 'connected');
-  assert.equal(s.chrome.fake.store.bridge_proxy, '127.0.0.1:8888');
+  assert.equal(s.chrome.fake.store.bridge_proxy, '127.0.0.1:9999');
 
   await ws.say({ id: 7, cmd: 'cookies', url: 'https://shop.test/' });
   await ws.say({ id: 8, cmd: 'proxy', on: true, hosts: ['shop.test'] });
