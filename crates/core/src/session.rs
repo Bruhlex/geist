@@ -37,6 +37,12 @@
 //! `raw/NNNNNN.req` and `.res` are always the client's and the site's bytes. `sent` and
 //! `delivered` are then there even when the two heads are the same.
 //!
+//! **A hold at a breakpoint** ([`crate::rules::hold`]) has two lines in the index, with the
+//! number of the exchange that is held:
+//! `{"kind":"breakpoint","seq":12,"id":7,"phase":"request","event":"hit"}` when it begins
+//! and one with `resumed`, `edited`, `aborted` or `timeout` when it ends. They are not
+//! entries ([`SessionReader::entries`] leaves them out, as it does `ws` lines).
+//!
 //! **Recording can be switched off and on** ([`Session::set_recording`]). Whether a thing
 //! is recorded is decided once, when it begins: an exchange ([`Session::begin`]), a client
 //! connection (`Session::connection`), a tunnel, an exchange's WebSocket frames. What
@@ -588,6 +594,7 @@ impl Session {
             delivered_head: None,
             sent_body: None,
             delivered_body: None,
+            holding: None,
             began: Instant::now(),
             called: None,
             sent: None,
@@ -775,6 +782,8 @@ pub struct ExchangeWriter {
     /// The sizes of the changed bodies on disk (`.req.sent.bin`, `.res.delivered.bin`).
     sent_body: Option<u64>,
     delivered_body: Option<u64>,
+    /// What the record says when the exchange ends while a breakpoint holds it.
+    holding: Option<String>,
     // For the timings: when the request head had been read, the upstream client was
     // called, the request was handed over in full, the response head came, the response
     // body ended. Each as far as the exchange got.
@@ -910,6 +919,13 @@ impl ExchangeWriter {
         self.keep_failure(&name, written).ok().map(|()| body.len() as u64)
     }
 
+    /// Says that a breakpoint holds the exchange from now on (`Some`), or no longer
+    /// (`None`). An exchange that is written out while it is held — the proxy was stopped
+    /// — has the text among its notes.
+    pub fn holding(&mut self, note: Option<String>) {
+        self.holding = note;
+    }
+
     /// The phases as far as they were reached. See [`Timings`].
     fn timings(&self) -> Timings {
         let ms = |from: Instant, to: Instant| Some(to.saturating_duration_since(from).as_secs_f64() * 1000.0);
@@ -952,7 +968,7 @@ impl ExchangeWriter {
             res_bytes: self.res.bytes,
             outcome: outcome.to_string(),
             error,
-            notes: self.notes.clone(),
+            notes: self.notes.iter().chain(&self.holding).cloned().collect(),
             conn: self.meta.conn,
             stream: self.meta.stream,
             identity: self.identity.clone(),
@@ -1251,8 +1267,9 @@ impl SessionReader {
     /// and has no line for its end (it is still in flight, or the proxy died first) is
     /// there as an `http` entry marked `unfinished`, made from what is on disk.
     pub fn entries(&self) -> io::Result<Vec<IndexEntry>> {
-        // A `ws` line carries the number of the exchange it belongs to and is no entry.
-        let lines: Vec<IndexEntry> = self.lines()?.into_iter().filter(|e| e.kind != "ws").collect();
+        // A `ws` line carries the number of the exchange it belongs to and is no entry;
+        // neither is the line of a breakpoint that held it.
+        let lines: Vec<IndexEntry> = self.lines()?.into_iter().filter(|e| e.kind != "ws" && e.kind != "breakpoint").collect();
         let finished: std::collections::HashSet<u64> = lines.iter().filter(|e| e.kind != "begin").map(|e| e.seq).collect();
         let mut entries: Vec<IndexEntry> = lines
             .into_iter()

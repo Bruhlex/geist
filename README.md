@@ -93,6 +93,7 @@ ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your
 | `--system-proxy` | Point this machine's network settings at the proxy while it runs and put them back when it stops. See "The system proxy". |
 | `--api [PORT]` | Serve this run's session over the Data API on `127.0.0.1`, port 7777 unless one is given. Off unless asked for. See "The Data API". |
 | `--rules PATH` | The rule file: read at the start, written when rules are set. Default: `rules.json` in the CA directory. A file that is not there is no rules; one with a rule that cannot be applied stops the start, naming the rule. See "Changing traffic: the rules". |
+| `--breakpoint-timeout SECONDS` | How long a breakpoint holds an exchange nobody answers before it goes on as it is. Default: 300. See "Breakpoints". |
 | `--session DIR` | Where to record. Default: a new directory under the cache directory (`GEIST_SESSIONS` changes where). A directory that exists must be empty (it is used as it is; its permissions are not changed); one that holds anything is refused. |
 | `--ca-dir DIR`, `--control PATH` | The CA directory; the control socket. At the control path only a stale socket is ever replaced: any other file there is an error and is left alone. |
 
@@ -258,6 +259,14 @@ geist rules rewrite add 'example.com/api/*' --response --status --set --value 50
 geist rules rewrite list                 # rewrite#0  on   api.example.com/*: request header set Authorization = "Bearer test"
 geist rules no-caching on|off
 geist rules block-cookies on|off
+geist breakpoint add 'example.com/checkout/*'            # hold such requests before they are sent
+geist breakpoint add 'example.com/api/*' --response      # hold the responses before they are delivered
+geist breakpoint list                    # and `remove N`, as for the rules
+geist breakpoint held                    # what is held now: 7  request   #12  POST https://example.com/checkout/pay  (…)
+geist breakpoint held --json             # the same with heads and bodies, to make an edit from
+geist breakpoint resume 7                # let it go on as it is
+geist breakpoint resume 7 --edit change.json   # … or changed
+geist breakpoint abort 7                 # end it where it is
 ```
 
 These talk to the running proxy (`--port N` or `--control PATH`): the change is in force
@@ -323,13 +332,12 @@ does not start; a `set` on a running proxy is refused whole, and the rules that 
 force stay in force and stay in the file. Regular expressions are compiled once, when the
 rules are set; nothing is compiled per request.
 
-**What each kind does** (this build: the block list, Map Local, Map Remote, Rewrite and
-the two switches; breakpoints are read, checked and kept, and **not applied yet**). In
-this order: a block rule that matches ends the exchange; otherwise a Map Local rule that
-matches answers it, and no other rule touches an exchange a rule answered; otherwise a Map
-Remote rule that matches says where it goes, then every rewrite rule that matches acts,
-and then the switches. A response passes the rewrite rules and the switches in the same
-order.
+**What each kind does.** In this order: a block rule that matches ends the exchange;
+otherwise a Map Local rule that matches answers it, and no other rule touches an exchange
+a rule answered; otherwise a Map Remote rule that matches says where it goes, then every
+rewrite rule that matches acts, then the switches, and last a breakpoint holds the request
+as it would now leave. A response passes the rewrite rules, the switches and the
+breakpoints in the same order.
 
 - **Block.** The first block rule that matches ends the exchange: nothing is sent to the
   site, and no other rule touches it. `"403"`: the proxy answers `403 Forbidden` with one
@@ -338,7 +346,7 @@ order.
   gets no answer. Over HTTP/1 its connection is closed; over HTTP/2 the stream is reset
   (`CANCEL`) and the connection with its other streams goes on. The exchange is recorded
   as `failed`, with `dropped by rule block#N: …` as its error.
-- **Map Local**, **Map Remote** and **Rewrite**: see below.
+- **Map Local**, **Map Remote**, **Rewrite** and **Breakpoints**: see below.
 - **No Caching**, as Charles does it. From the request `If-Modified-Since` and
   `If-None-Match` are removed, and `Cache-Control: no-cache` and `Pragma: no-cache` are
   set. From the response `ETag`, `Last-Modified` and `Expires` are removed, and
@@ -499,6 +507,70 @@ before left; every rule that matches is applied, in the order of the list.
 - The record keeps the body that came (`raw/NNNNNN.req`, `.res`) and, beside it, the
   body that went on: see below.
 
+**Breakpoints: an exchange that waits for you.** `{"match":M,"request":true,"response":false}`.
+The first breakpoint that matches holds the exchange — at its request, at its response,
+or at both — until somebody says what becomes of it.
+
+- **Held at the request, the site has seen nothing of it**: no connection to the site has
+  been asked for. The request has been read, with its body (a client that sent
+  `Expect: 100-continue` was told to go on). What is held is the request as it would leave:
+  after Map Remote, the rewrite rules and the switches.
+- **Held at the response, the client has seen nothing of it**: not a status line. The
+  site has answered, and its body has been read; what is held is the response as it would
+  be delivered.
+- `breakpoint held` (or `{"cmd":"breakpoints","op":"list"}`) shows what is held, the one
+  held longest first. `run` prints a line when an exchange is held and when it goes on,
+  and so does the index (below): nothing waits unnoticed.
+- **Resume** lets it go on as it is. **Resume with an edit** changes it first. The edit is
+  JSON with any of: `"method"` and `"url"` (at the request), `"status"` (at the response),
+  `"headers"` — all the lines of the head, `[["name","value"], …]`, in the order they are
+  to go in — and `"body_b64"`. What is left out stays as it is. The `head` that `held
+  --json` prints is exactly such an object: copy it, change it, add `"body_b64"` if the
+  body is to change, and give it to `resume ID --edit FILE`.
+- **An edit that cannot be made is refused, and the exchange stays held**: a status at the
+  request, a method at the response, a URL that is not absolute, a header name or value no
+  head can carry, a status that is not 200 to 599, a body for a response that has none by
+  what it is (the answer to a `HEAD`, a 204, a 304).
+- **The message stays well-formed**, by the rules of Rewrite: after an edit of the lines
+  or the body, `content-length` says the body's length and `transfer-encoding` is gone
+  (over HTTP/2 a `content-length` is corrected where there is one). A URL that is edited
+  without the lines being given takes the `Host` line with it when it names another host;
+  an HTTP/2 request's pseudo-headers always say what method and URL say. Trailers stay.
+- **A compressed body is shown decoded** (`gzip`, `deflate`, `br`, `zstd`;
+  `"body_decoded_from":"gzip"` says so). A body put in its place is sent as it is, without
+  the coding. With no body in the edit, the body goes on as it came, compressed.
+- **A body larger than 4 MiB is not held**: the head is, `body_too_large` is true, and
+  the body goes on as it came once the exchange is resumed. Its head can be edited but
+  for `content-length`, `transfer-encoding` and `content-encoding`; the body cannot be
+  replaced.
+- **Abort** ends the exchange where it is. At the request nothing is sent to the site; at
+  the response nothing is delivered. The client's connection is closed without an answer
+  (HTTP/2: its stream is reset, the connection goes on), and the exchange is recorded as
+  `failed`: `aborted at breakpoint breakpoints#0, where it was held at the request for
+  5210 ms: nothing was sent to the site`.
+- **Nobody answers**: after `--breakpoint-timeout` seconds (300) the exchange goes on as
+  it is, and says so. **The client goes away** while its exchange is held: the hold ends,
+  nothing more is sent, and the exchange is `incomplete` with the note `… the client went
+  away while its exchange was held at the request …: aborted by the client`. (Over HTTP/1
+  that is noticed once the client's request body has been read to its end.) **The proxy
+  stops**: every hold is let go of first, as it was, and the stop does not wait for it.
+- **At most 64 exchanges are held at once** (`rules::MAX_HELD`). One more that matches a
+  breakpoint passes as it is, with the note `breakpoints#0: not held at the request: 64
+  exchanges were held already, …`.
+- **A held exchange holds up nothing else.** The client connection's idle and head
+  timeouts do not run against it. Over HTTP/2 the connection's other streams go on, and
+  what the client still sends for a held stream is not counted against the connection.
+- **The record**: `rules` names the breakpoint, a note says how long the exchange was held
+  and what became of it (`resumed unchanged`, `resumed with changes to the URL and the
+  body`), and an edit is recorded like any change — the original as it came, `sent` or
+  `delivered` and the changed body beside it. The index has a line when a hold begins and
+  one when it ends, with the id the hold is answered by:
+  `{"kind":"breakpoint","seq":12,"id":7,"phase":"request","event":"hit"}`, then `"event"`
+  `"resumed"` (as it was; also when the proxy stopped), `"edited"`, `"aborted"` (by the
+  command, or by the client going away) or `"timeout"`.
+- **Repeat and compose** are held like a client's request; nobody waits for their answer,
+  so nothing goes away while they are held.
+
 **Only what is read can be changed.** A tunnel that is passed through unread
 (`--passthrough`, outside `--focus`, not TLS) shows no requests. It can be blocked, and
 only by a block rule that asks for nothing a tunnel hides — host, port and scheme; no
@@ -548,6 +620,23 @@ On the control socket:
 {"cmd":"rules","op":"set","rules":{…}}     → {"ok":true}
                                            → {"ok":false,"error":"rewrite#1: step 0: the regular expression … is too large: …"}
 ```
+
+```
+{"cmd":"breakpoints","op":"list"}          → {"ok":true,"held":[{"id":7,"seq":12,"phase":"request","since":"2026-11-30T12:00:00.123+01:00",
+                                               "head":{"method":"POST","url":"https://…","headers":[["host","…"],…]},
+                                               "body_b64":"…","body_too_large":false,
+                                               "rule":"breakpoints#0","method":"POST","url":"https://…","body_decoded_from":null}]}
+{"cmd":"breakpoints","op":"resume","id":7,"edit":null}                       → {"ok":true}
+{"cmd":"breakpoints","op":"resume","id":7,"edit":{"url":"https://…","body_b64":"…"}}
+{"cmd":"breakpoints","op":"abort","id":7}                                    → {"ok":true}
+                                           → {"ok":false,"error":"breakpoints: nothing is held under id 7: …"}
+```
+
+At the response `head` is `{"status":200,"headers":[…]}`, and `method` and `url` beside it
+say which request it answers. `body_b64` is `null` when there is no body, or when it was
+too large to hold (`body_too_large`). An edit has any of `method`, `url`, `status`,
+`headers`, `body_b64`; a field this build does not know is refused. In the proxy's own
+process: `RunningProxy::held`, `resume_held` and `abort_held`.
 
 `get` answers with every field of the file written out. `set` takes the whole rule set,
 checks all of it, puts it in force and writes the rule file; when anything is wrong (or
@@ -760,8 +849,9 @@ what had arrived**: `show` lists it as `unfinished` and prints its request, the 
 head if there was one and the bodies so far. If you read `index.jsonl` yourself, skip
 `"kind":"begin"` lines whose `seq` has an `http` line, the `"kind":"conn"` lines, which
 are connections and have no `seq`, the `"kind":"recording"` lines, which say that recording
-was switched off or on ("Recording off and on"), and the `"kind":"ws"` lines, which carry the `seq` of
-the exchange whose WebSocket they tell of (see "WebSocket")
+was switched off or on ("Recording off and on"), and the `"kind":"ws"` and
+`"kind":"breakpoint"` lines, which carry the `seq` of the exchange whose WebSocket, or
+whose hold at a breakpoint, they tell of (see "WebSocket", "Breakpoints")
 (`jq 'select(.kind == "http" or .kind == "tunnel")'`
 gives the old one-line-per-exchange view); `status`' `exchanges` counts ended exchanges
 and tunnels.
@@ -1469,9 +1559,11 @@ What follows from mirroring:
   memory.
 - The helpers for trusting the CA are macOS only, and so are naming the client's process
   and the system proxy. The iOS profile is unsigned.
-- **Rules**: breakpoints can be written into the rule file and are checked, and are not
-  applied yet. A rewrite rule changes a body of at most 4 MiB, and a body it changed is
-  sent on without its content coding, not compressed again. The Data API serves the
+- **Rules**: a rewrite rule changes, and a breakpoint shows, a body of at most 4 MiB, and a body it changed is
+  sent on without its content coding, not compressed again. A response held at a
+  breakpoint with a body too large to hold keeps what the site still sends waiting in the
+  upstream connection: other requests of the same client to the same site may wait with
+  it until it is resumed. The Data API serves the
   bodies as they came, not the changed ones (those are in the session directory). A
   response body a rule wants is read whole before any of the response is delivered: the
   client waits that much longer for its first byte. Map Local answers with the file alone: no header of

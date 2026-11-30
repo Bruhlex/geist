@@ -1556,6 +1556,100 @@ fn rewrite_rules_are_added_listed_and_removed() {
 }
 
 #[test]
+fn breakpoints_are_set_and_held_exchanges_listed_resumed_and_aborted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (site, kept) = keeping_origin();
+    let mut run = Run::start(tmp.path(), "s", &["--breakpoint-timeout", "120"]);
+    let control = run.control.to_str().unwrap().to_string();
+    let breakpoint = |args: &[&str]| geist_with(&[&["breakpoint"], args, &["--control", &control]].concat(), &[], None);
+    let ok = |args: &[&str]| {
+        let out = breakpoint(args);
+        assert!(out.status.success(), "breakpoint {args:?}: {}", stderr(&out));
+        stdout(&out)
+    };
+    // A request written to the proxy; its answer is read later, on the thread it returns.
+    let http = run.http.clone();
+    let send = |request: String| {
+        let proxy = http.clone();
+        std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(proxy).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            let _ = stream.read_to_string(&mut answer);
+            answer
+        })
+    };
+    let get = |path: &str| send(format!("GET http://{site}{path} HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n"));
+    let held = |n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let listed = ok(&["held"]);
+            let lines = if listed == "nothing is held\n" { 0 } else { listed.lines().count() };
+            if lines == n {
+                return listed;
+            }
+            assert!(Instant::now() < deadline, "{n} were to be held:\n{listed}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+
+    // The rules: at the request unless said otherwise.
+    assert_eq!(ok(&["list"]), "no breakpoints\n");
+    assert_eq!(ok(&["add", &format!("{site}/pay/*")]), format!("breakpoints#0  on   {site}/pay/*  at the request\n"));
+    assert_eq!(ok(&["add", &format!("{site}/page"), "--response"]), format!("breakpoints#1  on   {site}/page  at the response\n"));
+    assert_eq!(ok(&["add", &format!("{site}/both"), "--request", "--response"]), format!("breakpoints#2  on   {site}/both  at the request and the response\n"));
+    assert_eq!(ok(&["list"]).lines().count(), 3);
+    assert_eq!(ok(&["remove", "2"]), format!("removed breakpoints#2  {site}/both  at the request and the response\n"));
+    assert_eq!(held(0), "nothing is held\n");
+
+    // A request is held: nothing reaches the site until it is resumed.
+    let paying = get("/pay/1?amount=5");
+    let listed = held(1);
+    assert!(listed.starts_with("1  request   #1  GET ") && listed.contains(&format!("http://{site}/pay/1?amount=5")) && listed.contains("breakpoints#0"), "{listed}");
+    assert!(kept.lock().unwrap().is_empty(), "the site saw a request that is held");
+    run.wait_for_line("breakpoint 1: exchange 1 is held at its request");
+    // As JSON: what an edit is made from.
+    let json: serde_json::Value = serde_json::from_str(&ok(&["held", "--json"])).unwrap();
+    assert_eq!(json[0]["head"]["method"], "GET");
+    let edit = tmp.path().join("edit.json");
+    std::fs::write(&edit, serde_json::json!({"url": format!("http://{site}/pay/1?amount=1"), "headers": [["Host", site.to_string()], ["X-Edited", "yes"]]}).to_string()).unwrap();
+    // An edit that cannot be made says so, and the exchange stays held.
+    let wrong = tmp.path().join("wrong.json");
+    std::fs::write(&wrong, r#"{"status": 500}"#).unwrap();
+    let out = breakpoint(&["resume", "1", "--edit", wrong.to_str().unwrap()]);
+    assert!(!out.status.success() && stderr(&out).contains("no status"), "{}", stderr(&out));
+    assert_eq!(held(1), listed);
+    assert_eq!(ok(&["resume", "1", "--edit", edit.to_str().unwrap()]), "resumed 1 with the edit\n");
+    assert!(paying.join().unwrap().ends_with("ok"));
+    assert_eq!(kept.lock().unwrap().last().map(String::as_str), Some(format!("GET /pay/1?amount=1 HTTP/1.1\r\nHost: {site}\r\nX-Edited: yes\r\n\r\n").as_str()));
+
+    // A response is held: the site has answered, the client has nothing; then it is aborted.
+    let page = get("/page");
+    let listed = held(1);
+    assert!(listed.starts_with("2  response  #2  200  GET ") && listed.contains("2 bytes"), "{listed}");
+    assert_eq!(kept.lock().unwrap().len(), 2);
+    assert_eq!(ok(&["abort", "2"]), "aborted 2\n");
+    assert_eq!(page.join().unwrap(), "", "an aborted exchange was answered");
+    // Resumed as it is; and what is not held cannot be resumed or aborted.
+    let paying = get("/pay/2");
+    held(1);
+    assert_eq!(ok(&["resume", "3"]), "resumed 3\n");
+    assert!(paying.join().unwrap().ends_with("ok"));
+    for args in [&["resume", "3"][..], &["abort", "9"][..]] {
+        let out = breakpoint(args);
+        assert!(!out.status.success() && stderr(&out).contains("nothing is held under id"), "{args:?}: {}", stderr(&out));
+    }
+
+    run.wait_for_line("breakpoint 1: exchange 1 went on, edited");
+    run.wait_for_line("breakpoint 2: exchange 2 was aborted");
+    run.wait_for_line("breakpoint 3: exchange 3 went on as it was");
+    let listed = stdout(&geist(&["show", run.session.to_str().unwrap()]));
+    assert_eq!(listed.lines().count(), 3, "a breakpoint's lines are not exchanges:\n{listed}");
+    assert!(listed.lines().next().unwrap().ends_with("  rules: breakpoints#0"), "{listed}");
+}
+
+#[test]
 fn map_rules_are_added_listed_and_removed() {
     let tmp = tempfile::tempdir().unwrap();
     let site = origin();

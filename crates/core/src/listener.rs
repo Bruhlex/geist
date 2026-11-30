@@ -27,6 +27,7 @@ use crate::connstore::{Closing, ConnRecord};
 use crate::http1::{self, BodyReader, Framing, HeadError, Header, RequestHead, ResponseHead};
 use crate::process::Process;
 use crate::rules::Where;
+use crate::rules::apply::HeldBody;
 use crate::rules::body::Buffered;
 use crate::session::{ExchangeMeta, ExchangeWriter, Outcome, Session};
 use crate::tls::AlpnCache;
@@ -76,6 +77,8 @@ pub(crate) struct Shared {
     pub rules_file: std::path::PathBuf,
     /// Held while rules are being set: the file and the set in force change together.
     pub rules_setting: Mutex<()>,
+    /// The exchanges that breakpoints hold ([`crate::rules::hold`]).
+    pub holds: crate::rules::Holds,
 }
 
 impl Shared {
@@ -822,6 +825,28 @@ where
             }
         }
     }
+    // A breakpoint holds the request here: nothing of it has left, no connection to the
+    // site has been asked for. The client is watched meanwhile, where that can be done
+    // without taking anything from it (once its body is through).
+    if let Some(ruled) = ruled.as_deref_mut() {
+        let too_large = read_ahead.is_some();
+        let body = match &whole_request {
+            Some(whole) => HeldBody::Whole(whole),
+            None if too_large => HeldBody::TooLarge,
+            None => HeldBody::None,
+        };
+        if let Some(holding) = crate::rules::apply::hold_request(ruled, &mut record, body) {
+            let decision = tokio::select! {
+                decision = shared.holds.hold_as(holding) => Some(decision),
+                _ = reader.peer_closed() => None,
+            };
+            // Ended here, the client gets no answer: its connection is closed.
+            if let Err(ended) = crate::rules::apply::request_released(shared, ruled, &mut record, decision, &mut whole_request, too_large) {
+                let _ = record.finish(ended.outcome());
+                return Next::Close;
+            }
+        }
+    }
     // What leaves: the client's request, or what the rules made of it.
     let (method, url, headers) = match &ruled {
         Some(ruled) => (ruled.out.method.clone(), ruled.out.url.clone(), ruled.out.headers.clone()),
@@ -944,9 +969,10 @@ where
     }
     let res_trailers = res.trailers;
     let mut body = res.body;
-    // A response body a rule wants to change is read whole before anything of the
-    // response is delivered. The client's connection is watched meanwhile, as below.
-    let mut whole_response = false;
+    // A response body a rule wants to change (or a breakpoint, to show) is read whole
+    // before anything of the response is delivered. The client's connection is watched
+    // meanwhile, as below.
+    let (mut whole, mut too_large) = (None, false);
     if answer.wants_body()
         && let Some(ruled) = ruled.as_deref()
     {
@@ -967,21 +993,51 @@ where
             Some(Buffered::Whole(all)) => {
                 let _ = record.response_body(&all);
                 record.response_done();
-                whole_response = true;
                 let changed = crate::rules::apply::response_body(ruled, &mut record, &mut answer, &all, false);
-                crate::upstream::body_from(changed.unwrap_or(all))
+                whole = Some(changed.unwrap_or(all));
+                crate::upstream::body_from(Bytes::new())
             }
             // It goes on as it came, and is recorded as it passes: what was read first,
             // then the rest.
             Some(Buffered::TooLarge { head, rest }) => {
+                too_large = true;
                 crate::rules::apply::body_too_large(ruled, &mut record, Where::Response);
                 Box::pin(futures_util::stream::iter([Ok(Bytes::from(head))]).chain(rest))
             }
             Some(Buffered::Broken { head, error }) => {
+                too_large = true;
                 crate::rules::apply::body_broke_off(ruled, &mut record, Where::Response);
                 Box::pin(futures_util::stream::iter([Ok(Bytes::from(head)), Err(error)]))
             }
         };
+    }
+    // A breakpoint holds the response here: the client has nothing of it, not a status
+    // line. Its request body goes on to the site meanwhile, and it is watched.
+    if let Some(ruled) = ruled.as_deref() {
+        let held_body = match &whole {
+            Some(whole) => HeldBody::Whole(whole),
+            None if too_large => HeldBody::TooLarge,
+            None => HeldBody::None,
+        };
+        if let Some(holding) = crate::rules::apply::hold_response(ruled, &mut record, &mut answer, held_body) {
+            let waiting = shared.holds.hold_as(holding);
+            tokio::pin!(waiting);
+            let decision = loop {
+                tokio::select! {
+                    decision = &mut waiting => break Some(decision),
+                    gone = upload.step(&mut record) => if gone { break None },
+                }
+            };
+            // Ended here, the client gets no answer: its connection is closed.
+            if let Err(ended) = crate::rules::apply::response_released(shared, &mut record, &mut answer, decision, &mut whole, too_large, false) {
+                let _ = record.finish(ended.outcome());
+                return Next::Close;
+            }
+        }
+    }
+    let whole_response = whole.is_some();
+    if let Some(whole) = whole {
+        body = crate::upstream::body_from(whole);
     }
     let (status, res_headers) = (answer.status, &answer.headers);
 

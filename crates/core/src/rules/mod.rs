@@ -10,8 +10,9 @@
 //! **Which rules there are:** the block list (answer 403, or drop the connection), Map
 //! Local and Map Remote ([`map`]), Rewrite ([`rewrite`], and [`body`] for the bodies it
 //! changes), No Caching and Block Cookies. A rewrite rule's regular expressions are
-//! compiled when the rules are set, under a size limit, never per request. Breakpoints are
-//! read, checked and kept, and applied by the task that follows.
+//! compiled when the rules are set, under a size limit, never per request. Breakpoints
+//! ([`hold`]) hold an exchange at its request, at its response or at both, last of all:
+//! what is held is the request as it would leave, the response as it would be delivered.
 //!
 //! **What a rule is matched against** is the request as the client asked for it: its
 //! method and its URL ([`Outgoing::asked_url`]), on the request side and on the response
@@ -34,11 +35,13 @@
 pub(crate) mod apply;
 pub mod body;
 pub mod file;
+pub mod hold;
 pub mod map;
 pub mod matcher;
 pub mod rewrite;
 
 pub use file::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Op, REGEX_SIZE_LIMIT, Rewrite, Rules, Step, Toggle, What, Where};
+pub use hold::{BREAKPOINT_TIMEOUT, Decision, Edit, Held, HeldHead, Holding, Holds, MAX_HELD, Phase};
 pub use matcher::{Match, Matcher, Url};
 
 use crate::http1::Header;
@@ -59,11 +62,14 @@ pub struct Outgoing {
     pub asked_url: String,
     /// What the exchange's record must say about what the rules did, beside their ids.
     pub notes: Vec<String>,
+    /// The method as the client asked: what rules are matched against, like `asked_url`.
+    /// `method` is this until an edit at a breakpoint changes it.
+    pub asked_method: String,
 }
 
 impl Outgoing {
     pub fn new(method: &str, url: &str, headers: Vec<Header>) -> Outgoing {
-        Outgoing { method: method.to_string(), url: url.to_string(), headers, applied: Vec::new(), asked_url: url.to_string(), notes: Vec::new() }
+        Outgoing { method: method.to_string(), url: url.to_string(), headers, applied: Vec::new(), asked_url: url.to_string(), notes: Vec::new(), asked_method: method.to_string() }
     }
 }
 
@@ -140,7 +146,8 @@ pub enum RequestVerdict {
     Answer(Canned),
     /// The client's connection is closed without an answer (HTTP/2: its stream is reset).
     Drop,
-    /// A breakpoint holds it (stage 4, task 4).
+    /// It goes to the site, once the breakpoint that holds it lets it
+    /// ([`Active::breakpoint`], [`hold`]).
     Hold,
 }
 
@@ -149,7 +156,7 @@ pub enum RequestVerdict {
 pub enum ResponseVerdict {
     /// It goes to the client, as [`Incoming`] now has it.
     Deliver,
-    /// A breakpoint holds it (stage 4, task 4).
+    /// It goes to the client, once the breakpoint that holds it lets it.
     Hold,
 }
 
@@ -415,7 +422,7 @@ impl Active {
         &self.rewrite
     }
 
-    /// The breakpoints that are on (applied from task 4 on).
+    /// The breakpoints that are on.
     pub fn breakpoint_rules(&self) -> &[CompiledBreakpoint] {
         &self.breakpoints
     }
@@ -430,7 +437,7 @@ impl Active {
     /// the rules that changed it (or answered it) are added to `req.applied`.
     pub fn on_request(&self, req: &mut Outgoing) -> RequestVerdict {
         let Some(asked) = Url::parse(&req.asked_url) else { return RequestVerdict::Forward };
-        let method = req.method.clone();
+        let method = req.asked_method.clone();
         if let Some(rule) = self.block.iter().find(|rule| rule.matcher.matches(&method, &asked)) {
             name(&mut req.applied, &rule.id);
             return match rule.action {
@@ -481,13 +488,26 @@ impl Active {
                 name(&mut req.applied, "block_cookies");
             }
         }
+        // Last: a breakpoint holds the request as it would leave.
+        if self.breakpoints.iter().any(|rule| rule.request && rule.matcher.matches(&method, &asked)) {
+            return RequestVerdict::Hold;
+        }
         RequestVerdict::Forward
+    }
+
+    /// The first breakpoint that holds this request's exchange at `phase`: its id.
+    pub fn breakpoint(&self, req: &Outgoing, phase: Phase) -> Option<&str> {
+        let asked = Url::parse(&req.asked_url)?;
+        self.breakpoints
+            .iter()
+            .find(|rule| (if phase == Phase::Request { rule.request } else { rule.response }) && rule.matcher.matches(&req.asked_method, &asked))
+            .map(|rule| rule.id.as_str())
     }
 
     /// What to do with a response before it is delivered. `req` is the request as it left.
     pub fn on_response(&self, req: &Outgoing, res: &mut Incoming) -> ResponseVerdict {
         let Some(asked) = Url::parse(&req.asked_url) else { return ResponseVerdict::Deliver };
-        for rule in self.rewrite.iter().filter(|rule| rule.matcher.matches(&req.method, &asked)) {
+        for rule in self.rewrite.iter().filter(|rule| rule.matcher.matches(&req.asked_method, &asked)) {
             let before = (res.status, res.headers.clone(), res.notes.len());
             rewrite::response_head(&rule.steps, res);
             for note in &mut res.notes[before.2..] {
@@ -497,19 +517,23 @@ impl Active {
                 name(&mut res.applied, &rule.id);
             }
         }
-        if switched(&self.no_caching, &req.method, &asked) {
+        if switched(&self.no_caching, &req.asked_method, &asked) {
             // What a cache could keep the answer by, or ask about it again with, goes.
             res.headers.retain(|h| !is_any(&h.name, &["etag", "last-modified", "expires"]));
             set_header(&mut res.headers, "cache-control", b"no-cache");
             res.headers.push(Header::new("expires", b"0"));
             name(&mut res.applied, "no_caching");
         }
-        if switched(&self.block_cookies, &req.method, &asked) {
+        if switched(&self.block_cookies, &req.asked_method, &asked) {
             let before = res.headers.len();
             res.headers.retain(|h| !is_any(&h.name, &["set-cookie", "set-cookie2"]));
             if res.headers.len() != before {
                 name(&mut res.applied, "block_cookies");
             }
+        }
+        // Last: a breakpoint holds the response as it would be delivered.
+        if self.breakpoint(req, Phase::Response).is_some() {
+            return ResponseVerdict::Hold;
         }
         ResponseVerdict::Deliver
     }
@@ -517,7 +541,7 @@ impl Active {
     /// The rewrite rules that match this request and have a step for the body `where_`.
     pub fn body_rules(&self, where_: Where, req: &Outgoing) -> Vec<&CompiledRewrite> {
         let Some(asked) = Url::parse(&req.asked_url) else { return Vec::new() };
-        self.rewrite.iter().filter(|rule| rewrite::has_body_step(&rule.steps, where_) && rule.matcher.matches(&req.method, &asked)).collect()
+        self.rewrite.iter().filter(|rule| rewrite::has_body_step(&rule.steps, where_) && rule.matcher.matches(&req.asked_method, &asked)).collect()
     }
 
     /// Whether a rule wants the request body in memory to change it: a rewrite rule that

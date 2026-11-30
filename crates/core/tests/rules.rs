@@ -22,7 +22,7 @@ async fn proxy_with(rules: Value, configure: impl FnOnce(&mut Config)) -> TestPr
     configure(&mut cfg);
     let file = tmp.path().join("rules.json");
     std::fs::write(&file, rules.to_string()).unwrap();
-    let running = Proxy::start_with_rules(cfg, RulesConfig { file: Some(file) }).await.unwrap();
+    let running = Proxy::start_with_rules(cfg, RulesConfig { file: Some(file), ..RulesConfig::default() }).await.unwrap();
     TestProxy { addr: running.http_addr(), running: Some(running), tmp }
 }
 
@@ -584,7 +584,7 @@ async fn a_bad_rule_file_stops_the_start_with_the_rule_id() {
         let file = if named { dir.join("my-rules.json") } else { cfg.ca_dir.join("rules.json") };
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, text).unwrap();
-        let rules = RulesConfig { file: named.then(|| file.clone()) };
+        let rules = RulesConfig { file: named.then(|| file.clone()), ..RulesConfig::default() };
         async move { (if named { Proxy::start_with_rules(cfg, rules).await } else { Proxy::start(cfg).await }, file) }
     };
     let bad = r#"{"version":1,"block":[{"match":{"host":"a.test"}},{"match":{"host":"a.test:8443"}}]}"#;
@@ -614,7 +614,7 @@ async fn a_bad_rule_file_stops_the_start_with_the_rule_id() {
 
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("later").join("rules.json");
-    let running = Proxy::start_with_rules(test_config(tmp.path()), RulesConfig { file: Some(file.clone()) }).await.unwrap();
+    let running = Proxy::start_with_rules(test_config(tmp.path()), RulesConfig { file: Some(file.clone()), ..RulesConfig::default() }).await.unwrap();
     let proxy = TestProxy { addr: running.http_addr(), running: Some(running), tmp };
     assert_eq!((proxy.running().rules(), file.exists()), (Rules::default(), false));
     assert_eq!(h1(&proxy, &get(&origin, "/ads/1", "")).await.status, 200);

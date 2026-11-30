@@ -53,6 +53,7 @@ use crate::connstore::{self, ClientFacts};
 use crate::http1::{self, Header};
 use crate::listener::{Shared, claim_identity, host_of, take_trailers};
 use crate::rules::Where;
+use crate::rules::apply::HeldBody;
 use crate::rules::body::EDIT_CAP;
 use crate::session::{ExchangeMeta, ExchangeWriter, Outcome, RawExchange, Session};
 use crate::upstream::{ClientIdentity, HttpVersion, UpstreamError, UpstreamRequest, body_from};
@@ -584,6 +585,28 @@ async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWrit
             body = Bytes::from(changed);
         }
     }
+    // A breakpoint holds what the proxy sends itself like a client's request. Nobody
+    // waits for its answer: there is no client to watch.
+    if let Some(ruled) = ruled.as_deref_mut() {
+        let too_large = body.len() > EDIT_CAP;
+        let mut whole = (!too_large && !body.is_empty()).then(|| body.to_vec());
+        let held_body = match &whole {
+            Some(whole) => HeldBody::Whole(whole),
+            None if too_large => HeldBody::TooLarge,
+            None => HeldBody::None,
+        };
+        if let Some(holding) = crate::rules::apply::hold_request(ruled, &mut record, held_body) {
+            let decision = shared.holds.hold_as(holding).await;
+            if let Err(ended) = crate::rules::apply::request_released(shared, ruled, &mut record, Some(decision), &mut whole, too_large) {
+                let _ = record.request_body(&prepared.body);
+                let _ = record.finish(ended.outcome());
+                return;
+            }
+            if !too_large {
+                body = Bytes::from(whole.unwrap_or_default());
+            }
+        }
+    }
     let (method, url, headers) = match &ruled {
         Some(ruled) => (ruled.out.method.clone(), ruled.out.url.clone(), ruled.out.headers.clone()),
         None => (prepared.method.clone(), prepared.url.clone(), prepared.sent.clone()),
@@ -681,9 +704,22 @@ async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWrit
             None => {
                 record.response_done();
                 record.response_trailers(take_trailers(&res.trailers));
-                // What a client would have been delivered, for the record.
-                if let (Some(all), Some(ruled)) = (&kept, ruled.as_deref()) {
-                    let _ = crate::rules::apply::response_body(ruled, &mut record, &mut answer, all, res.version == HttpVersion::H2);
+                // What a client would have been delivered, for the record: what the body
+                // steps make of it, and what a breakpoint that holds it is told to.
+                let Some(ruled) = ruled.as_deref() else { break Outcome::Complete };
+                let h2 = res.version == HttpVersion::H2;
+                let too_large = answer.wants_body() && kept.is_none();
+                let mut whole = kept.take().map(|all| crate::rules::apply::response_body(ruled, &mut record, &mut answer, &all, h2).unwrap_or(all));
+                let held_body = match &whole {
+                    Some(whole) => HeldBody::Whole(whole),
+                    None if too_large => HeldBody::TooLarge,
+                    None => HeldBody::None,
+                };
+                if let Some(holding) = crate::rules::apply::hold_response(ruled, &mut record, &mut answer, held_body) {
+                    let decision = shared.holds.hold_as(holding).await;
+                    if let Err(ended) = crate::rules::apply::response_released(shared, &mut record, &mut answer, Some(decision), &mut whole, too_large, h2) {
+                        break ended.outcome();
+                    }
                 }
                 break Outcome::Complete;
             }

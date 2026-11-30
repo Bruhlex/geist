@@ -138,6 +138,9 @@ pub struct RulesConfig {
     /// `None`: `rules.json` in the configuration directory ([`Config::ca_dir`]). A file
     /// that is not there is no rules; one that cannot be read as rules stops the start.
     pub file: Option<PathBuf>,
+    /// How long a breakpoint holds an exchange nobody answers before it goes on as it is.
+    /// `None`: [`rules::BREAKPOINT_TIMEOUT`].
+    pub breakpoint_timeout: Option<Duration>,
 }
 
 pub struct Proxy;
@@ -154,7 +157,7 @@ impl Proxy {
     pub async fn start_with_rules(cfg: Config, rules: RulesConfig) -> io::Result<RunningProxy> {
         // The rules first of all: with a rule that cannot be applied the proxy does not
         // start, rather than run without a rule somebody relies on.
-        let rules_file = rules.file.unwrap_or_else(|| cfg.ca_dir.join(rules::file::FILE_NAME));
+        let rules_file = rules.file.clone().unwrap_or_else(|| cfg.ca_dir.join(rules::file::FILE_NAME));
         let active = match rules::Rules::load(&rules_file) {
             Ok(found) => rules::Active::compile(found).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", rules_file.display()))),
             // No file is no rules; it is written when rules are set.
@@ -225,6 +228,7 @@ impl Proxy {
         };
 
         let alpn = upstream.alpn();
+        let holds = rules::Holds::new(session.clone(), rules.breakpoint_timeout.unwrap_or(rules::BREAKPOINT_TIMEOUT));
         let shared = Arc::new(Shared {
             session,
             upstream,
@@ -250,6 +254,7 @@ impl Proxy {
             rules: std::sync::RwLock::new(Arc::new(active)),
             rules_file,
             rules_setting: std::sync::Mutex::new(()),
+            holds,
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {
@@ -285,6 +290,10 @@ pub(crate) async fn shutdown_then(shared: &Arc<Shared>, last: impl Future<Output
     if *shared.stopped.borrow() {
         return last.await;
     }
+    // What breakpoints hold goes on as it is, and nothing is held from here on: said
+    // first, so that the index has the end of every hold. Nothing waits for a held
+    // exchange — the tasks are ended below, held or not.
+    shared.holds.release_all();
     shared.tasks.shutdown().await;
     let api = shared.api.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(api) = api {
@@ -362,6 +371,23 @@ impl RunningProxy {
     /// the rules it began with.
     pub fn set_rules(&self, rules: rules::Rules) -> Result<(), String> {
         self.shared.set_rules(rules)
+    }
+
+    /// The exchanges that breakpoints hold now, the one held longest first.
+    pub fn held(&self) -> Vec<rules::Held> {
+        self.shared.holds.list()
+    }
+
+    /// Lets held exchange `id` go on, with `edit` when one is given. The error says why
+    /// not: nothing is held under that id, or the edit cannot be made (the exchange then
+    /// stays held).
+    pub fn resume_held(&self, id: u64, edit: Option<rules::Edit>) -> Result<(), String> {
+        self.shared.holds.resume_checked(id, edit)
+    }
+
+    /// Ends held exchange `id`. False when nothing is held under that id.
+    pub fn abort_held(&self, id: u64) -> bool {
+        self.shared.holds.abort(id)
     }
 
     /// Where the rule set is kept.

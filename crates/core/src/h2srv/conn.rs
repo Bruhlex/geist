@@ -136,6 +136,12 @@ struct Stream {
     // What comes from the client.
     recv: VecDeque<Bytes>,
     recv_buffered: usize,
+    /// Nobody takes the body for now ([`RecvBody::park`]): what is buffered of it, and
+    /// what still comes, is not counted against the connection's window.
+    parked: bool,
+    /// How much of what is buffered has had its share of the connection's window given
+    /// back already (while the stream was parked).
+    conn_given: usize,
     /// What the client may still send.
     recv_window: i64,
     /// What was taken of the body and not yet given back as window.
@@ -273,9 +279,11 @@ impl State {
         s.closed = Some(why);
         let mut buffered = 0;
         if why != Closed::Done {
-            buffered = std::mem::take(&mut s.recv_buffered);
+            // Less what was given back to the connection already, while it was parked.
+            let held = std::mem::take(&mut s.recv_buffered);
+            buffered = held - std::mem::take(&mut s.conn_given);
             s.recv.clear();
-            s.recv_lost |= buffered > 0 || !s.remote_done;
+            s.recv_lost |= held > 0 || !s.remote_done;
             s.send_lost |= !s.send_q.is_empty();
         }
         s.send_q.clear();
@@ -337,8 +345,11 @@ impl RecvBody {
             let Some(s) = st.streams.get_mut(&self.id) else { return Poll::Ready(Some(Err(Closed::Gone.error()))) };
             if let Some(piece) = s.recv.pop_front() {
                 s.recv_buffered -= piece.len();
+                // What was given back to the connection while parked is not given twice.
+                let given = s.conn_given.min(piece.len());
+                s.conn_given -= given;
                 st.release_stream(self.id, piece.len());
-                st.release_conn(piece.len());
+                st.release_conn(piece.len() - given);
                 return Poll::Ready(Some(Ok(piece)));
             }
             if s.recv_lost {
@@ -351,6 +362,25 @@ impl RecvBody {
             Poll::Pending
         })
         .await
+    }
+
+    /// Says that nobody takes the body for a while (`true`: the exchange is held at a
+    /// breakpoint), or that it is taken again. While a body is parked, what is buffered
+    /// of it and what the client still sends for it — at most the stream's own window —
+    /// has its share of the connection's window given back at once: a stream that waits
+    /// does not stall the others of its connection. The stream's own window is given back
+    /// only as the body is taken, as ever, so that what waits here stays bounded.
+    pub(crate) fn park(&mut self, parked: bool) {
+        let mut st = lock(&self.shared);
+        let Some(s) = st.streams.get_mut(&self.id) else { return };
+        s.parked = parked;
+        if parked && s.closed.is_none() {
+            let owed = s.recv_buffered - s.conn_given;
+            s.conn_given = s.recv_buffered;
+            if !st.over {
+                st.release_conn(owed);
+            }
+        }
     }
 
     /// The fields the client sent after the body, once `data` has returned `None`.
@@ -377,6 +407,8 @@ impl Drop for RecvBody {
         s.body_alive = false;
         s.recv_waker = None;
         let buffered = std::mem::take(&mut s.recv_buffered);
+        let given = std::mem::take(&mut s.conn_given);
+        s.parked = false;
         s.recv.clear();
         let receiving = s.closed.is_none() && !s.remote_done;
         let answered = s.local_done;
@@ -388,7 +420,7 @@ impl Drop for RecvBody {
             st.release_stream(self.id, buffered);
         }
         if !st.over {
-            st.release_conn(buffered);
+            st.release_conn(buffered - given);
         }
         st.remove_if_unused(self.id);
     }
@@ -1098,6 +1130,9 @@ impl<IO: Io> Connection<IO> {
             s.recv_buffered += kept;
             s.recv.push_back(data);
         }
+        // A body nobody takes for now is not counted against the connection.
+        let parked = if s.parked { kept } else { 0 };
+        s.conn_given += parked;
         let local_done = s.local_done;
         if end_stream {
             s.remote_done = true;
@@ -1106,7 +1141,7 @@ impl<IO: Io> Connection<IO> {
             waker.wake();
         }
         st.release_stream(id, cost - kept);
-        st.release_conn(cost - kept);
+        st.release_conn(cost - kept + parked);
         if end_stream {
             self.remote_ended(st, id, local_done);
         }
@@ -1176,6 +1211,8 @@ impl<IO: Io> Connection<IO> {
             let stream = Stream {
                 recv: VecDeque::new(),
                 recv_buffered: 0,
+                parked: false,
+                conn_given: 0,
                 recv_window: i64::from(RECV_STREAM_WINDOW),
                 recv_unacked: 0,
                 trailers: None,

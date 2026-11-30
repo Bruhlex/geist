@@ -217,7 +217,7 @@ fn query_step(step: &CompiledStep, url: &str) -> Option<String> {
 }
 
 /// Whether `url` is one a request can go to.
-fn is_request_url(url: &str) -> bool {
+pub(crate) fn is_request_url(url: &str) -> bool {
     let scheme = url.split_once("://").map_or("", |(scheme, _)| scheme);
     (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) && !url.bytes().any(|b| b <= b' ' || b == 0x7f) && Url::parse(url).is_some()
 }
@@ -225,7 +225,7 @@ fn is_request_url(url: &str) -> bool {
 /// Makes `url` the request's URL, and has the lines that say what the URL says follow it:
 /// an HTTP/2 request's `:scheme` and `:path` where they now differ, `:authority` and the
 /// `Host` line when the URL names another host or port than before.
-fn retarget(out: &mut Outgoing, url: String) {
+pub(crate) fn retarget(out: &mut Outgoing, url: String) {
     let (Some(before), Some(after)) = (Url::parse(&out.url), Url::parse(&url)) else { return };
     out.url = url;
     let moved = before.host != after.host || before.port != after.port;

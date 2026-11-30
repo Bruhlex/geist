@@ -11,7 +11,7 @@ use geist_core::api;
 use geist_core::http1::Header;
 use geist_core::marks::{self, Mark, Marks};
 use geist_core::replay::{self, ComposeRequest};
-use geist_core::rules::{Block, BlockAction, MapLocal, MapRemote, Match, Op, Rewrite, Rules, Step, Toggle, What, Where};
+use geist_core::rules::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Match, Op, Rewrite, Rules, Step, Toggle, What, Where};
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
@@ -65,11 +65,17 @@ enum Command {
     /// written down in a file, or one made of flags alone; prints the new exchange's number
     Compose(ComposeArgs),
     /// The rules by which the proxy changes traffic: the block list, Map Local, Map
-    /// Remote, No Caching, Block Cookies. They are a running proxy's (set at once, and written to its rule file),
+    /// Remote, Rewrite, No Caching, Block Cookies (breakpoints: `breakpoint`). They are a running proxy's (set at once, and written to its rule file),
     /// or, with --file, a rule file's
     Rules {
         #[command(subcommand)]
         command: RulesCommand,
+    },
+    /// Breakpoints: hold what matches a pattern before it is sent, or before it is
+    /// delivered; look at what is held, change it, let it go on or end it
+    Breakpoint {
+        #[command(subcommand)]
+        command: BreakpointCommand,
     },
     /// Bookmark, highlight or strike through exchanges of a session (kept in its marks.json)
     Mark {
@@ -310,6 +316,65 @@ enum MapRemoteCommand {
 }
 
 #[derive(Subcommand)]
+enum BreakpointCommand {
+    /// Hold what matches a pattern (`[scheme://]host[:port][/path][?query]`, `*` any run
+    /// of characters): at the request unless said otherwise
+    Add {
+        #[arg(value_name = "PATTERN")]
+        pattern: String,
+        /// Hold the request before anything of it is sent to the site
+        #[arg(long)]
+        request: bool,
+        /// Hold the response before anything of it is delivered to the client
+        #[arg(long)]
+        response: bool,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the breakpoints, each with its id (`breakpoints#N`)
+    List {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Remove the breakpoint `breakpoints#N`. The ones after it move up by one
+    Remove {
+        #[arg(value_name = "N")]
+        n: usize,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the exchanges a running proxy holds now: `ID  phase  #SEQ  …`
+    Held {
+        /// As JSON, as the control socket answers: each with its `head` (what an edit can
+        /// change) and its body as `body_b64`
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
+    /// Let a held exchange go on: as it is, or changed
+    Resume {
+        /// As `breakpoint held` lists it
+        #[arg(value_name = "ID")]
+        id: u64,
+        /// A file with the changes (`-`: standard input), as JSON: any of "method",
+        /// "url" (at the request), "status" (at the response), "headers" ([["name",
+        /// "value"], …], all of them) and "body_b64" — the `head` of `held --json`, edited
+        #[arg(long, value_name = "FILE")]
+        edit: Option<PathBuf>,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
+    /// End a held exchange where it is: nothing more of it is sent anywhere
+    Abort {
+        #[arg(value_name = "ID")]
+        id: u64,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
+}
+
+#[derive(Subcommand)]
 enum RewriteCommand {
     /// Change what matches a pattern (`[scheme://]host[:port][/path][?query]`, `*` any run
     /// of characters) by one step: say where (--request or --response), what (--header,
@@ -546,6 +611,9 @@ struct RunArgs {
     /// written when rules are set [default: rules.json in the CA's directory]
     #[arg(long, value_name = "PATH")]
     rules: Option<PathBuf>,
+    /// How long a breakpoint holds an exchange nobody answers before it goes on as it is
+    #[arg(long, value_name = "SECONDS", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    breakpoint_timeout: u64,
     #[command(flatten)]
     ca: CaDir,
     /// Control socket [default: /tmp/geist-<http port>.sock]
@@ -692,6 +760,7 @@ fn main() -> ExitCode {
             done(compose(&args))
         }
         Some(Command::Rules { command }) => done(rules(command)),
+        Some(Command::Breakpoint { command }) => done(breakpoint(command)),
         Some(Command::Mark { session, seqs, bookmark, no_bookmark, highlight, no_highlight, strike, no_strike }) => {
             // `Some(true)` sets, `Some(false)` clears, `None` leaves as it is.
             let flag = |set: bool, clear: bool| if set { Some(true) } else if clear { Some(false) } else { None };
@@ -891,6 +960,99 @@ fn remove_rule<T>(rules: &mut Vec<T>, n: usize, list: &str, command: &str) -> io
         return Err(io::Error::other(format!("there is no {list}#{n}: `rules {command} list` shows the {} there are", rules.len())));
     }
     Ok(rules.remove(n))
+}
+
+/// One breakpoint as `breakpoint list` shows it: its pattern, and where it holds.
+fn breakpoint_line(rule: &Breakpoint) -> String {
+    let at = match (rule.request, rule.response) {
+        (true, true) => "at the request and the response",
+        (false, true) => "at the response",
+        _ => "at the request",
+    };
+    format!("{}  {at}", rule.r#match.describe())
+}
+
+/// One held exchange as `breakpoint held` lists it:
+/// `7  request   #12  POST https://…  (breakpoints#0, 5 bytes, since …)`.
+fn held_line(held: &serde_json::Value) -> String {
+    let text = |key: &str| held[key].as_str().unwrap_or("-");
+    let number = |key: &str| held[key].as_u64().unwrap_or(0);
+    let status = match held["head"]["status"].as_u64() {
+        Some(status) => format!("{status}  "),
+        None => String::new(),
+    };
+    let body = match (held["body_b64"].as_str(), held["body_too_large"].as_bool()) {
+        (_, Some(true)) => "a body too large to hold, which goes on as it came".to_string(),
+        (Some(encoded), _) => {
+            // How long what base64 stands for is: three bytes for four characters, less the padding.
+            let bytes = (encoded.len() / 4 * 3).saturating_sub(encoded.bytes().rev().take_while(|b| *b == b'=').count());
+            match held["body_decoded_from"].as_str() {
+                Some(coding) => format!("{bytes} bytes, decoded from {coding}"),
+                None => format!("{bytes} bytes"),
+            }
+        }
+        (None, _) => "no body".to_string(),
+    };
+    format!("{}  {:<8}  #{}  {status}{} {}  ({}, {body}, since {})", number("id"), text("phase"), number("seq"), text("method"), text("url"), text("rule"), text("since"))
+}
+
+fn breakpoint(command: BreakpointCommand) -> io::Result<()> {
+    match command {
+        BreakpointCommand::Add { pattern, request, response, at } => {
+            let matching = Match::from_pattern(&pattern).map_err(io::Error::other)?;
+            let mut rules = rules_get(&at)?;
+            // Neither said: at the request, as a rule in the file that says neither.
+            rules.breakpoints.push(Breakpoint { on: true, r#match: matching, request: request || !response, response });
+            rules_put(&at, &rules)?;
+            let n = rules.breakpoints.len() - 1;
+            print(&format!("breakpoints#{n}  on   {}\n", breakpoint_line(&rules.breakpoints[n])))
+        }
+        BreakpointCommand::List { at } => print(&rule_lines("breakpoints", rules_get(&at)?.breakpoints.iter().map(|rule| (rule.on, breakpoint_line(rule))), "no breakpoints")),
+        BreakpointCommand::Remove { n, at } => {
+            let mut rules = rules_get(&at)?;
+            if n >= rules.breakpoints.len() {
+                return Err(io::Error::other(format!("there is no breakpoints#{n}: `breakpoint list` shows the {} there are", rules.breakpoints.len())));
+            }
+            let removed = rules.breakpoints.remove(n);
+            rules_put(&at, &rules)?;
+            print(&format!("removed breakpoints#{n}  {}\n", breakpoint_line(&removed)))
+        }
+        BreakpointCommand::Held { json, control } => {
+            let reply = asked(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "list"}))?;
+            let held = reply["held"].as_array().cloned().unwrap_or_default();
+            if json {
+                let mut text = serde_json::to_string_pretty(&held).map_err(io::Error::other)?;
+                text.push('\n');
+                return print(&text);
+            }
+            match held.is_empty() {
+                true => print("nothing is held\n"),
+                false => print(&held.iter().map(|one| held_line(one) + "\n").collect::<String>()),
+            }
+        }
+        BreakpointCommand::Resume { id, edit, control } => {
+            let edit = match &edit {
+                None => serde_json::Value::Null,
+                Some(file) => {
+                    let (text, origin) = if file.as_os_str() == "-" {
+                        let mut text = String::new();
+                        io::Read::read_to_string(&mut io::stdin(), &mut text)?;
+                        (text, "standard input".to_string())
+                    } else {
+                        (std::fs::read_to_string(file).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.display())))?, file.display().to_string())
+                    };
+                    serde_json::from_str(&text).map_err(|e| io::Error::other(format!("{origin}: not JSON: {e}")))?
+                }
+            };
+            let edited = !edit.is_null();
+            asked(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "resume", "id": id, "edit": edit}))?;
+            print(&format!("resumed {id}{}\n", if edited { " with the edit" } else { "" }))
+        }
+        BreakpointCommand::Abort { id, control } => {
+            asked(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "abort", "id": id}))?;
+            print(&format!("aborted {id}\n"))
+        }
+    }
 }
 
 fn switch_line(name: &str, toggle: &Toggle) -> String {
@@ -1710,6 +1872,18 @@ fn exchange_line(index_line: &str) -> Option<String> {
     match text("kind").as_str() {
         "tunnel" => return Some(format!("{:>6}  tunnel  {}  {}  {} ms", number("seq"), text("host"), text("reason"), number("ms"))),
         "recording" => return Some(format!("        recording {}", if entry.get("on").and_then(|on| on.as_bool()) == Some(true) { "on" } else { "off: what begins from here on is not recorded" })),
+        // A hold is said when it begins, so that somebody answers it, and when it ends.
+        "breakpoint" => {
+            let (id, seq, phase) = (number("id"), number("seq"), text("phase"));
+            return Some(match text("event").as_str() {
+                "hit" => format!("        breakpoint {id}: exchange {seq} is held at its {phase} (`geist breakpoint held`, then `resume {id}` or `abort {id}`)"),
+                "resumed" => format!("        breakpoint {id}: exchange {seq} went on as it was"),
+                "edited" => format!("        breakpoint {id}: exchange {seq} went on, edited"),
+                "aborted" => format!("        breakpoint {id}: exchange {seq} was aborted at its {phase}"),
+                "timeout" => format!("        breakpoint {id}: exchange {seq} went on as it was: nobody answered in time"),
+                other => format!("        breakpoint {id}: exchange {seq}: {other}"),
+            });
+        }
         // An exchange is printed once, when it has ended; a connection is not an exchange.
         "begin" | "conn" | "ws" => return None,
         _ => {}
@@ -1773,7 +1947,7 @@ fn run(args: RunArgs) -> io::Result<()> {
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async {
-        let running = Proxy::start_with_rules(cfg, RulesConfig { file: args.rules.clone() }).await?;
+        let running = Proxy::start_with_rules(cfg, RulesConfig { file: args.rules.clone(), breakpoint_timeout: Some(Duration::from_secs(args.breakpoint_timeout)) }).await?;
         warn_about(running.ca());
         let mut lines = running.session().subscribe();
         println!("geist {}", env!("CARGO_PKG_VERSION"));
