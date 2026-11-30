@@ -24,9 +24,14 @@ mod feed;
 mod find;
 #[cfg(test)]
 mod find_tests;
+mod layout;
+mod layout_ui;
+#[cfg(test)]
+mod layout_tests;
 mod list;
 mod menu;
 mod model;
+mod parts;
 #[cfg(test)]
 mod model_tests;
 mod rules_ui;
@@ -201,6 +206,9 @@ fn setup(s: &mut WinState, waker: Waker) {
     // settings. The real `networksetup` is handed out here and nowhere else: to the window
     // a person sits at, which runs it when "System proxy" is pressed in the menu.
     s.config_dir = Some(default_config_dir());
+    // Where the dividers stood and which columns were shown when the window last closed.
+    s.layout = layout::Layout::load(&default_config_dir());
+    s.layout_dir = Some(default_config_dir());
     s.runners = Some(std::sync::Arc::new(actions::system_runner));
     s.refresh_status();
     // The proxy's rules, and what its breakpoints hold: asked on workers.

@@ -702,7 +702,12 @@ the window closes. It has no private way to a proxy: what it shows it reads from
 session's files, and what it asks for (`record`, `repeat`, `compose`) it asks over the
 control socket, as the command line does.
 
-The toolbar switches between the window's two tabs:
+The toolbar switches between the window's two tabs, and beside them says how the proxy
+stands, as chips: whether it records (a press pauses or resumes), the address it listens on
+(a press copies it), the system proxy while it points here, and the Chrome extension when
+the proxy has a bridge (a press opens "Chrome extension…"). At its right are the list's
+view and filter and, as icons with a tooltip each, Pause/Resume, Clear, where the detail
+pane is, and the menu.
 
 - **Traffic**: what passed through the proxy, as a list (in order, or by client and host)
   and, beside it, the selected exchange in full. A press selects; with ⌘ held a row joins
@@ -774,9 +779,44 @@ is searched as it was when the last key was typed.
   `http://geist.proxy/` for a device that uses the proxy, the path of `ca.pem` on this
   machine (Copy path, Reveal in Finder) and the command `geist ca install` to copy.
   The window installs nothing and trusts nothing itself.
+- **Detail pane under the list / beside the list** and **Reset layout**, see "Layout".
 - **Copy Data API address**, when the proxy has one.
 
 Menus that open at the pointer open where there is room and stay inside the window.
+
+### Layout
+
+What stands where in the window is yours to change, with the pointer:
+
+- **Dividers.** Between the list and the detail pane, between the list and Find's panel,
+  between Compose's three columns (saved and history, editor, answer), and under the body
+  of a held exchange. A divider is a hairline that widens and takes the accent when
+  pointed at, with a resize cursor: drag it and the panes follow; double-click it and its
+  pane has its default size again. Neither side can be dragged to nothing or off the
+  window: the list keeps 320 points and the detail pane 360 (96 and 180 of height when it
+  is under the list), Find 110 and the list above it 90, Compose's left column 200, its
+  answer 300 and the editor between them 420. When the window is resized a pane you have
+  sized keeps its share of the window, within the same minimums; one you have not touched
+  keeps its default.
+- **Columns.** Drag the edge of a column in the list's header to resize it (a column left
+  of the path by its right edge, one right of it by its left); double-click the edge for
+  its default width. The path takes the width the others leave. A right-click on the
+  header, or the button at its end, chooses the columns: number, start time, method, host,
+  status code, content type, duration, response size, request size, protocol, client or
+  process, identity. (The content type is read from each exchange's record the first time
+  its line is shown.) In a list too narrow for all that is switched on, the path keeps 96
+  points and columns are left out, the protocol first and the status code last; the menu
+  says "no room" beside one that is on and not shown. **Reset columns** is in that menu.
+- **Where the detail pane is.** The toolbar's button (and the menu) puts it beside the
+  list or under it, as Charles and a browser's developer tools offer. Each place has its
+  own divider and remembers its own size.
+
+All of it is remembered in `layout.json` in the proxy's configuration directory (beside
+`ca.pem`; `~/Library/Application Support/geist/` on macOS), written when a divider
+is let go or a menu changes something, to a file beside it that is then moved into its
+place. A `layout.json` that cannot be read as one is ignored and replaced by the defaults;
+numbers in it that are no sizes fall back to theirs. **Reset layout** in the menu puts
+everything back. A window opened on a scene (`--scene`) reads and writes no layout.
 
 ### The rules bar
 

@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rune::{Color, Cursor, El, TextEdit, Tx, col, el, row, text, text_input};
+
+use crate::parts;
 use geist_core::marks;
 use geist_core::replay::{REPEAT_CONCURRENCY_MAX, REPEAT_MAX};
 
 use crate::rules_ui::Preset;
-use crate::theme::{self, Ui, at_pointer, font, mono, tool_button};
+use crate::theme::{self, R_M, Ui, at_pointer, tool_button};
 use crate::window::{MarkChange, RepeatDialog, WinState};
 
 /// "Certificate…": where the proxy's certificate authority is to be had. The window only
@@ -125,10 +127,7 @@ impl WinState {
 }
 
 fn item(ui: &Ui, label: &str, keys: &str, enabled: bool) -> El {
-    let line = row().w_full().h(28.0).px(10.0).gap(16.0).center_y().radius(4.0)
-        .child(text(label).font(font(500.0, 12.5, 16.0)).color(if enabled { ui.text_primary } else { ui.text_muted.alpha(0.6) }).grow(1.0))
-        .child(text(keys).font(font(400.0, 11.5, 14.0)).color(ui.text_muted));
-    if enabled { line.hover(theme::ink().alpha(0.06)).cursor(Cursor::Pointer).role("menuitem").label(label) } else { line.disabled(true) }
+    parts::menu_item(ui, label, keys, enabled)
 }
 
 /// The colours of the menu, one round swatch each; the one every selected row has is
@@ -137,7 +136,7 @@ fn swatches(s: &WinState, ui: &Ui, selection: &[u64]) -> El {
     let entries = &s.model.marks().entries;
     let all_have = |colour: Option<&str>| selection.iter().all(|seq| entries.get(seq).and_then(|mark| mark.highlight.as_deref()) == colour);
     let mut line = row().w_full().h(30.0).px(10.0).gap(5.0).center_y()
-        .child(text("Highlight").font(font(500.0, 12.5, 16.0)).color(ui.text_primary).grow(1.0));
+        .child(text("Highlight").font(theme::label()).color(ui.text_primary).grow(1.0));
     for (n, colour) in marks::COLOURS.into_iter().enumerate() {
         let name = format!("{}{} ({})", colour[..1].to_ascii_uppercase(), &colour[1..], n + 1);
         line = line.child(el().key(format!("row-menu-{colour}")).size(18.0, 18.0).center().radius(9.0)
@@ -149,7 +148,7 @@ fn swatches(s: &WinState, ui: &Ui, selection: &[u64]) -> El {
     line.child(el().key("row-menu-no-colour").size(18.0, 18.0).center().radius(9.0)
         .hover(theme::ink().alpha(0.10)).cursor(Cursor::Pointer).role("menuitem").label("No highlight (0)").help("No highlight (0)")
         .on_press(|s: &mut WinState| s.mark(MarkChange::Highlight(None)))
-        .child(text("×").font(font(500.0, 13.0, 14.0)).color(ui.text_muted)))
+        .child(rune::icon(&parts::CLOSE, 11.0).color(ui.text_muted)))
 }
 
 /// The menu of the list's rows, where the pointer was and inside the window.
@@ -163,10 +162,8 @@ pub fn context_menu(s: &WinState, ui: &Rc<Ui>, at: rune::PointerPress) -> [El; 2
     let requests = selection.iter().filter(|seq| s.model.entry(**seq).is_some_and(|e| e.proto != "tunnel")).count();
     let one = s.selected.filter(|seq| s.model.entry(*seq).is_some_and(|e| e.proto != "tunnel"));
     let repeat = if many { format!("Repeat {requests} requests") } else { "Repeat".to_string() };
-    let mut menu = col().key("row-menu").w(304.0).padding(5.0).radius(6.0)
-        .fill(ui.bg_elevated).border(1.0, ui.border_subtle).hit()
-        .shadow(8.0, 24.0, Color::BLACK.alpha(0.35))
-        .role("menu").label("Exchange").transition(rune::Transition::none())
+    let mut menu = parts::menu_surface(ui, "row-menu", 304.0)
+        .role("menu").label("Exchange")
         .modal(true, |s: &mut WinState| s.context = None)
         .child(item(ui, &repeat, "⌘R", requests > 0).on_press(|s: &mut WinState| {
             s.context = None;
@@ -179,7 +176,7 @@ pub fn context_menu(s: &WinState, ui: &Rc<Ui>, at: rune::PointerPress) -> [El; 2
                 s.edit_in_compose(seq);
             }
         }))
-        .child(el().w_full().h(1.0).my(4.0).fill(ui.border));
+        .child(parts::menu_rule(ui));
     // A rule made from this exchange: its editor opens filled in, and nothing is set
     // until it is saved. A tunnel was not read: it can be blocked by its host, no more.
     let chosen = s.selected.and_then(|seq| s.model.entry(seq));
@@ -193,7 +190,7 @@ pub fn context_menu(s: &WinState, ui: &Rc<Ui>, at: rune::PointerPress) -> [El; 2
         }));
     }
     menu = menu
-        .child(el().w_full().h(1.0).my(4.0).fill(ui.border))
+        .child(parts::menu_rule(ui))
         .child(item(ui, "Copy as cURL", "", one.is_some()).on_press_tx(move |s: &mut WinState, tx: &mut Tx| {
             s.context = None;
             match one.map(|seq| s.curl_noted_of(seq)) {
@@ -214,7 +211,7 @@ pub fn context_menu(s: &WinState, ui: &Rc<Ui>, at: rune::PointerPress) -> [El; 2
     }
     // What is said about the rows: in `marks.json`, for the command line and the Data API too.
     menu = menu
-        .child(el().w_full().h(1.0).my(4.0).fill(ui.border))
+        .child(parts::menu_rule(ui))
         .child(item(ui, if bookmarked { "Remove bookmark" } else { "Bookmark" }, "B", true).on_press(|s: &mut WinState| s.mark(MarkChange::Bookmark)))
         .child(swatches(s, ui, &selection))
         .child(item(ui, if struck { "Remove strikethrough" } else { "Strike through" }, "S", true).on_press(|s: &mut WinState| s.mark(MarkChange::Strike)));
@@ -223,14 +220,14 @@ pub fn context_menu(s: &WinState, ui: &Rc<Ui>, at: rune::PointerPress) -> [El; 2
 
 /// "Certificate…": where the certificate authority is to be had, over the dimmed window.
 pub fn certificate_panel(ui: &Rc<Ui>, panel: &Certificate) -> El {
-    let small = |t: &str| text(t).font(font(400.0, 11.5, 16.0)).color(ui.text_muted).wrap();
+    let small = |t: &str| text(t).font(theme::small()).color(ui.text_muted).wrap();
     // A thing to copy: what it is, the thing itself, and what can be done with it.
     let part = |title: &str, value: String, note: &str, buttons: El| {
         col().w_full().gap(6.0)
-            .child(text(title).font(font(600.0, 12.5, 18.0)).color(ui.text_primary))
+            .child(text(title).font(theme::heading()).color(ui.text_primary))
             .child(row().w_full().gap(8.0).center_y()
-                .child(row().grow(1.0).min_w(0.0).min_h(30.0).px(10.0).py(6.0).center_y().radius(5.0).fill(ui.bg_primary).border(1.0, ui.border)
-                    .child(text(value).font(mono(12.0)).color(theme::ink()).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0)))
+                .child(row().grow(1.0).min_w(0.0).min_h(30.0).px(10.0).py(6.0).center_y().radius(R_M).fill(ui.bg_primary).border(1.0, ui.border)
+                    .child(text(value).font(theme::data()).color(theme::ink()).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0)))
                 .child(buttons))
             .child(small(note))
     };
@@ -261,10 +258,6 @@ pub fn certificate_panel(ui: &Rc<Ui>, panel: &Certificate) -> El {
         None => part("The certificate on this Mac", "ca.pem in the proxy's config directory".into(), "`geist ca export` writes a copy wherever you say.", row()),
     };
     let body = col().w_full().gap(18.0)
-        .child(col().w_full().gap(6.0)
-            .child(text("Certificate").font(font(600.0, 15.0, 22.0)).color(theme::ink()))
-            .child(text("The proxy reads TLS by answering with certificates of its own authority, so a client has to trust that authority. Here is where to get it. This window installs nothing and trusts nothing by itself.")
-                .font(font(400.0, 12.5, 19.0)).color(ui.text_muted).wrap()))
         .child(part(
             "On a phone or another device",
             panel.address.clone(),
@@ -278,27 +271,22 @@ pub fn certificate_panel(ui: &Rc<Ui>, panel: &Certificate) -> El {
             "Run it in a terminal. macOS asks you to confirm; `geist ca uninstall` takes the trust back.",
             copy("Copy", "certificate-copy-install", panel.install.clone()),
         ))
-        .child(row().w_full().justify_end().pt(2.0)
-            .child(tool_button(ui, "Done", false).key("certificate-done").h(30.0).on_press(|s: &mut WinState| s.certificate = None)));
-    let sheet = col().key("certificate-dialog").w(580.0).padding(22.0).radius(8.0)
-        .fill(ui.bg_secondary).border(1.0, ui.border_subtle).hit()
-        .shadow(12.0, 40.0, Color::BLACK.alpha(0.5))
-        .role("dialog").label("Certificate")
+        .child(parts::sheet_foot()
+            .child(tool_button(ui, "Done", false).key("certificate-done").h(30.0).px(14.0).on_press(|s: &mut WinState| s.certificate = None)));
+    let sheet = parts::sheet(ui, "certificate-dialog", 580.0, "Certificate", "The proxy reads TLS by answering with certificates of its own authority, so a client has to trust that authority. Here is where to get it. This window installs nothing and trusts nothing by itself.")
         .modal(true, |s: &mut WinState| s.certificate = None)
         .child(body);
-    el().key("certificate-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
-        .fill(Color::BLACK.alpha(0.55)).no_window_drag()
-        .child(sheet)
+    parts::backdrop("certificate-backdrop", sheet)
 }
 
 /// "Chrome extension…": where the bridge is, whether an extension is connected, the token
 /// (copied, never shown) and how the extension gets into Chrome. Over the dimmed window.
 pub fn extension_panel(ui: &Rc<Ui>, panel: &Extension, s: &WinState) -> El {
-    let small = |t: &str| text(t).font(font(400.0, 11.5, 16.0)).color(ui.text_muted).wrap();
-    let heading = |t: &str| text(t).font(font(600.0, 12.5, 18.0)).color(ui.text_primary);
+    let small = |t: &str| text(t).font(theme::small()).color(ui.text_muted).wrap();
+    let heading = |t: &str| text(t).font(theme::heading()).color(ui.text_primary);
     let boxed = |value: String| {
-        row().grow(1.0).min_w(0.0).min_h(30.0).px(10.0).py(6.0).center_y().radius(5.0).fill(ui.bg_primary).border(1.0, ui.border)
-            .child(text(value).font(mono(12.0)).color(theme::ink()).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0))
+        row().grow(1.0).min_w(0.0).min_h(30.0).px(10.0).py(6.0).center_y().radius(R_M).fill(ui.bg_primary).border(1.0, ui.border)
+            .child(text(value).font(theme::data()).color(theme::ink()).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0))
     };
     // How it stands, in one line with a light.
     let (light, stands) = match (&s.status.bridge, s.proxy().is_some()) {
@@ -312,7 +300,7 @@ pub fn extension_panel(ui: &Rc<Ui>, panel: &Extension, s: &WinState) -> El {
         .child(heading("The bridge"))
         .child(row().w_full().gap(8.0).center_y()
             .child(boxed(address))
-            .child(row().gap(7.0).center_y().child(el().size(8.0, 8.0).radius(4.0).fill(light)).child(text(stands).font(font(500.0, 12.0, 16.0)).color(theme::ink()).wrap()).grow(1.2).min_w(0.0)))
+            .child(row().gap(7.0).center_y().child(el().size(7.0, 7.0).radius(3.5).fill(light)).child(text(stands).font(theme::label()).color(ui.text_primary).wrap().grow(1.0).min_w(0.0)).grow(1.2).min_w(0.0)))
         .child(small("A WebSocket on this machine only. It lets in nothing but a Chrome extension that proves the token below; what the extension can be asked, only this window and the command line can ask."));
 
     let token_dir = panel.config_dir.clone();
@@ -358,36 +346,27 @@ pub fn extension_panel(ui: &Rc<Ui>, panel: &Extension, s: &WinState) -> El {
     ];
     let mut load = col().w_full().gap(6.0).child(heading("Load it into Chrome")).child(folder);
     for step in steps {
-        load = load.child(text(step).font(font(400.0, 12.0, 17.0)).color(ui.text_primary).wrap());
+        load = load.child(text(step).font(theme::body()).color(ui.text_primary).wrap());
     }
     load = load.child(small("This window does not install it and does not start Chrome. Reading cookies and sending requests need access to the sites, which the extension asks you for in its popup."));
 
     let body = col().w_full().gap(18.0)
-        .child(col().w_full().gap(6.0)
-            .child(text("Chrome extension").font(font(600.0, 15.0, 22.0)).color(theme::ink()))
-            .child(text("With the extension, Chrome is a client the proxy can drive: one click in Chrome sends it through the proxy, and Compose can use the cookies Chrome holds and send a request through Chrome itself.")
-                .font(font(400.0, 12.5, 19.0)).color(ui.text_muted).wrap()))
         .child(state)
         .child(token)
         .child(load)
-        .child(row().w_full().justify_end().pt(2.0)
-            .child(tool_button(ui, "Done", false).key("extension-done").h(30.0).on_press(|s: &mut WinState| s.extension = None)));
-    let sheet = col().key("extension-dialog").w(640.0).padding(22.0).radius(8.0)
-        .fill(ui.bg_secondary).border(1.0, ui.border_subtle).hit()
-        .shadow(12.0, 40.0, Color::BLACK.alpha(0.5))
-        .role("dialog").label("Chrome extension")
+        .child(parts::sheet_foot()
+            .child(tool_button(ui, "Done", false).key("extension-done").h(30.0).px(14.0).on_press(|s: &mut WinState| s.extension = None)));
+    let sheet = parts::sheet(ui, "extension-dialog", 640.0, "Chrome extension", "With the extension, Chrome is a client the proxy can drive: one click in Chrome sends it through the proxy, and Compose can use the cookies Chrome holds and send a request through Chrome itself.")
         .modal(true, |s: &mut WinState| s.extension = None)
         .child(body);
-    el().key("extension-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
-        .fill(Color::BLACK.alpha(0.55)).no_window_drag()
-        .child(sheet)
+    parts::backdrop("extension-backdrop", sheet)
 }
 
 /// "Repeat…": the three numbers, over the dimmed window.
 pub fn repeat_dialog(ui: &Rc<Ui>, dialog: &RepeatDialog) -> El {
     type Access = fn(&mut RepeatDialog) -> &mut TextEdit;
     let number = |label: &str, hint: &str, edit: &TextEdit, key: &str, access: Access, first: bool| {
-        let mut input = text_input(edit, font(400.0, 13.0, 18.0)).single_line().key(key.to_string())
+        let mut input = text_input(edit, theme::body()).single_line().key(key.to_string())
             .cursor(Cursor::Text).color(theme::ink()).label(label).grow(1.0).min_w(0.0).h(18.0)
             .on_edit(move |s: &mut WinState| match &mut s.repeat_dialog {
                 Some(dialog) => access(dialog),
@@ -398,37 +377,27 @@ pub fn repeat_dialog(ui: &Rc<Ui>, dialog: &RepeatDialog) -> El {
             input = input.autofocus();
         }
         row().w_full().gap(12.0).center_y()
-            .child(el().w(74.0).child(text(label).font(font(500.0, 12.5, 18.0)).color(ui.text_primary)))
-            .child(row().w(90.0).h(30.0).px(10.0).center_y().radius(5.0).fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue).child(input))
-            .child(text(hint).font(font(400.0, 11.5, 16.0)).color(ui.text_muted).grow(1.0).min_w(0.0).wrap())
+            .child(el().w(74.0).child(text(label).font(theme::body_strong()).color(ui.text_primary)))
+            .child(parts::field_box(ui, input).w(90.0).h(30.0))
+            .child(text(hint).font(theme::small()).color(ui.text_muted).grow(1.0).min_w(0.0).wrap())
     };
     let what = match dialog.seqs.as_slice() {
         [seq] => format!("Exchange {seq} is sent again, as the client that sent it."),
         seqs => format!("{} exchanges are sent again, each as the client that sent it, in the order they were recorded in.", seqs.len()),
     };
     let mut body = col().w_full().gap(12.0)
-        .child(text("Repeat").font(font(600.0, 15.0, 22.0)).color(theme::ink()))
-        .child(text(what).font(font(400.0, 12.5, 19.0)).color(ui.text_muted).wrap())
         .child(number("Count", &format!("times each, at most {REPEAT_MAX}"), &dialog.count, "repeat-count", |d| &mut d.count, true))
         .child(number("At once", &format!("in flight together, at most {REPEAT_CONCURRENCY_MAX}"), &dialog.concurrency, "repeat-concurrency", |d| &mut d.concurrency, false))
         .child(number("Delay", "milliseconds between one start and the next", &dialog.delay, "repeat-delay", |d| &mut d.delay, false));
     if !dialog.error.is_empty() {
-        body = body.child(text(dialog.error.clone()).font(font(500.0, 12.0, 16.0)).color(ui.accent_red).wrap());
+        body = body.child(parts::banner(ui.accent_red).child(text(dialog.error.clone()).font(theme::label()).color(ui.accent_red).wrap().grow(1.0).min_w(0.0)));
     }
-    let send = el().h(30.0).px(16.0).center().radius(5.0).fill(ui.accent_blue).hover(theme::ink().alpha(0.10))
-        .cursor(Cursor::Pointer).role("button").label("Repeat").key("repeat-confirm")
-        .on_press(|s: &mut WinState| s.confirm_repeat())
-        .child(text("Repeat").font(font(600.0, 12.5, 16.0)).color(Color::WHITE));
-    body = body.child(row().w_full().gap(8.0).justify_end().pt(6.0)
-        .child(tool_button(ui, "Cancel", false).h(30.0).on_press(|s: &mut WinState| s.repeat_dialog = None))
+    let send = parts::primary(ui, "Repeat", "↵").key("repeat-confirm").on_press(|s: &mut WinState| s.confirm_repeat());
+    body = body.child(parts::sheet_foot()
+        .child(tool_button(ui, "Cancel", false).h(30.0).px(14.0).on_press(|s: &mut WinState| s.repeat_dialog = None))
         .child(send));
-    let sheet = col().key("repeat-dialog").w(460.0).padding(22.0).radius(8.0)
-        .fill(ui.bg_secondary).border(1.0, ui.border_subtle).hit()
-        .shadow(12.0, 40.0, Color::BLACK.alpha(0.5))
-        .role("dialog").label("Repeat")
+    let sheet = parts::sheet(ui, "repeat-dialog", 460.0, "Repeat", &what)
         .modal(true, |s: &mut WinState| s.repeat_dialog = None)
         .child(body);
-    el().key("repeat-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
-        .fill(Color::BLACK.alpha(0.55)).no_window_drag()
-        .child(sheet)
+    parts::backdrop("repeat-backdrop", sheet)
 }
