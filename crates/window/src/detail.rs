@@ -337,7 +337,7 @@ pub fn tab_body(ui: &Rc<Ui>, pane: &Pane, name: &str, dir: &Path, seq: u64, conn
     let mut notes = page.notes.clone();
     // Which version anybody else saw is not a footnote: it is said in the rules' colour.
     if page.changed.is_some() && !notes.is_empty() {
-        top = top.child(text(notes.remove(0)).font(theme::small_strong()).color(ui.accent_purple).wrap().selectable(true));
+        top = top.child(text(notes.remove(0)).font(theme::small_strong()).color(ui.accent_light).wrap().selectable(true));
     }
     let content = match &page.content {
         Content::Nothing(why) => centred(ui, why.clone()),
@@ -405,7 +405,7 @@ const JSON_SPANS: usize = 6000;
 fn json_spans(ui: &Ui, body: &str) -> Vec<Span> {
     // Restrained: each ink a step towards the text's own.
     let soft = |ink: Color| ink.mix(ui.text_primary, 0.38);
-    let (name, string, number, word) = (soft(ui.accent_blue), soft(ui.accent_green), soft(ui.accent_amber), soft(ui.accent_purple));
+    let (name, string, number, word) = (soft(ui.accent_purple), soft(ui.accent_green), soft(ui.accent_amber), soft(ui.accent_light));
     let bytes = body.as_bytes();
     let end = bytes.len().min(JSON_COLOURED);
     let mut spans = Vec::new();
@@ -517,7 +517,7 @@ const MESSAGE_H: f32 = 26.0;
 
 /// One line of the message list.
 fn message_line(ui: &Ui, m: &WsMessage, selected: bool, at: usize, lens: Lens) -> El {
-    let (ink, who) = if m.from_client { (ui.accent_blue, "from the client") } else { (ui.accent_green, "from the site") };
+    let (ink, who) = if m.from_client { (ui.accent_purple, "from the client") } else { (ui.accent_green, "from the site") };
     row().w_full().h(MESSAGE_H).px(PAD).gap(10.0).center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], ui.border.alpha(0.6))
         .fill(if selected { ui.selected() } else { Color::TRANSPARENT })
@@ -582,10 +582,10 @@ fn messages_view(ui: &Rc<Ui>, pane: &Pane, key: &str, page: &Arc<Page>, messages
 fn timing(ui: &Ui, phases: &[Phase], total: f64, facts: &[[String; 3]]) -> El {
     let ink = |name: &str| match name {
         "Blocked" => ui.text_muted,
-        "Send" => ui.accent_blue,
+        "Send" => ui.accent_purple,
         "Wait" => ui.accent_amber,
         "Receive" => ui.accent_green,
-        _ => ui.accent_purple,
+        _ => ui.accent_light,
     };
     let mut bars = col().w_full().gap(2.0);
     for phase in phases {

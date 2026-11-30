@@ -276,7 +276,7 @@ pub fn certificate_panel(ui: &Rc<Ui>, panel: &Certificate) -> El {
     let sheet = parts::sheet(ui, "certificate-dialog", 580.0, "Certificate", "The proxy reads TLS by answering with certificates of its own authority, so a client has to trust that authority. Here is where to get it. This window installs nothing and trusts nothing by itself.")
         .modal(true, |s: &mut WinState| s.certificate = None)
         .child(body);
-    parts::backdrop("certificate-backdrop", sheet)
+    parts::backdrop(ui, "certificate-backdrop", sheet)
 }
 
 /// "Chrome extension…": where the bridge is, whether an extension is connected, the token
@@ -359,7 +359,7 @@ pub fn extension_panel(ui: &Rc<Ui>, panel: &Extension, s: &WinState) -> El {
     let sheet = parts::sheet(ui, "extension-dialog", 640.0, "Chrome extension", "With the extension, Chrome is a client the proxy can drive: one click in Chrome sends it through the proxy, and Compose can use the cookies Chrome holds and send a request through Chrome itself.")
         .modal(true, |s: &mut WinState| s.extension = None)
         .child(body);
-    parts::backdrop("extension-backdrop", sheet)
+    parts::backdrop(ui, "extension-backdrop", sheet)
 }
 
 /// "Repeat…": the three numbers, over the dimmed window.
@@ -399,5 +399,5 @@ pub fn repeat_dialog(ui: &Rc<Ui>, dialog: &RepeatDialog) -> El {
     let sheet = parts::sheet(ui, "repeat-dialog", 460.0, "Repeat", &what)
         .modal(true, |s: &mut WinState| s.repeat_dialog = None)
         .child(body);
-    parts::backdrop("repeat-backdrop", sheet)
+    parts::backdrop(ui, "repeat-backdrop", sheet)
 }

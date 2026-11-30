@@ -54,11 +54,11 @@ line_icon!(DEVICE, "device", r#"<rect x="4.400" y="1.900" width="7.200" height="
 /// Save). `shortcut` is said beside its word, when it has one.
 pub fn primary(ui: &Ui, label: &str, shortcut: &str) -> El {
     let mut b = row().h(30.0).px(14.0).gap(8.0).center().radius(R_M)
-        .fill(ui.accent_fill).hover(ink().alpha(0.10)).press(Color::BLACK.alpha(0.14))
+        .fill(ui.accent).hover(ink().alpha(0.10)).press(ui.shadow.alpha(0.14))
         .cursor(Cursor::Pointer).role("button").label(label).no_window_drag()
-        .child(text(label).font(theme::label_strong()).color(Color::WHITE));
+        .child(text(label).font(theme::label_strong()).color(ui.on_accent));
     if !shortcut.is_empty() {
-        b = b.child(text(shortcut).font(theme::small_strong()).color(Color::WHITE.alpha(0.78)));
+        b = b.child(text(shortcut).font(theme::small_strong()).color(ui.on_accent.alpha(0.78)));
     }
     b
 }
@@ -67,7 +67,7 @@ pub fn primary(ui: &Ui, label: &str, shortcut: &str) -> El {
 /// never mistaken for the primary one.
 pub fn danger(ui: &Ui, label: &str) -> El {
     el().h(30.0).px(14.0).center().radius(R_M)
-        .fill(ui.accent_red.alpha(0.08)).border(1.0, ui.accent_red.alpha(0.55)).hover(ui.accent_red.alpha(0.14)).press(Color::BLACK.alpha(0.14))
+        .fill(ui.accent_red.alpha(0.08)).border(1.0, ui.accent_red.alpha(0.55)).hover(ui.accent_red.alpha(0.14)).press(ui.shadow.alpha(0.14))
         .cursor(Cursor::Pointer).role("button").label(label).no_window_drag()
         .child(text(label).font(theme::label_strong()).color(ui.accent_red))
 }
@@ -83,7 +83,7 @@ pub fn icon_button(ui: &Ui, glyph: &'static Icon, tip: &str) -> El {
 pub fn tool_icon(ui: &Ui, glyph: &'static Icon, tip: &str, active: bool) -> El {
     el().size(CONTROL_H, CONTROL_H).center().radius(R_M)
         .fill(if active { ui.selected() } else { ui.bg_tertiary })
-        .border(1.0, if active { ui.accent_blue.alpha(0.55) } else { ui.border_subtle.alpha(0.7) })
+        .border(1.0, if active { ui.accent.alpha(0.55) } else { ui.border_subtle.alpha(0.7) })
         .hover(ink().alpha(0.06)).press(ink().alpha(0.03))
         .cursor(Cursor::Pointer).role("button").label(tip).help(tip).no_window_drag()
         .child(icon(glyph, 14.0).color(if active { ink() } else { ui.text_secondary }))
@@ -113,7 +113,7 @@ pub fn tab(ui: &Ui, label: &str, active: bool) -> El {
         .hover(ink().alpha(0.05)).cursor(Cursor::Pointer).role("tab").label(label).no_window_drag()
         .child(text(label).font(theme::label()).color(if active { ink() } else { ui.text_muted }));
     if active {
-        t = t.child(el().pin(Some(8.0), None, Some(8.0), Some(0.0)).h(2.0).radius(1.0).fill(ui.accent_blue));
+        t = t.child(el().pin(Some(8.0), None, Some(8.0), Some(0.0)).h(2.0).radius(1.0).fill(ui.accent));
     }
     t
 }
@@ -127,7 +127,7 @@ pub fn track(ui: &Ui) -> El {
 /// holds (a view of the list, a viewer of a body, a kind of body).
 pub fn segment(ui: &Ui, label: &str, active: bool) -> El {
     el().h(24.0).px(10.0).center().radius(R_S)
-        .fill(if active { ui.accent_blue.alpha(0.22) } else { Color::TRANSPARENT })
+        .fill(if active { ui.chosen() } else { Color::TRANSPARENT })
         .hover(ink().alpha(0.06)).cursor(Cursor::Pointer).role("tab").label(label).no_window_drag()
         .child(text(label).font(theme::small_strong()).color(if active { ink() } else { ui.text_muted }))
 }
@@ -135,8 +135,8 @@ pub fn segment(ui: &Ui, label: &str, active: bool) -> El {
 /// A chip that stands alone: something offered to be taken (a profile, a connection).
 pub fn chip(ui: &Ui, label: &str, active: bool) -> El {
     el().h(24.0).px(10.0).center().radius(12.0)
-        .fill(if active { ui.accent_blue.alpha(0.22) } else { ink().alpha(0.04) })
-        .border(1.0, if active { ui.accent_blue.alpha(0.6) } else { ui.border_subtle.alpha(0.7) })
+        .fill(if active { ui.chosen() } else { ink().alpha(0.04) })
+        .border(1.0, if active { ui.accent.alpha(0.6) } else { ui.border_subtle.alpha(0.7) })
         .hover(ink().alpha(0.06)).cursor(Cursor::Pointer).role("tab").label(label)
         .child(text(label).font(theme::small_strong()).color(if active { ink() } else { ui.text_secondary }))
 }
@@ -173,9 +173,9 @@ pub fn method_ink(ui: &Ui, method: &str) -> Color {
         "GET" => ui.accent_green,
         "HEAD" | "OPTIONS" | "CONNECT" => ui.text_muted,
         "POST" => ui.accent_amber,
-        "PUT" | "PATCH" => ui.accent_blue,
+        "PUT" | "PATCH" => ui.accent_purple,
         "DELETE" => ui.accent_red,
-        _ => ui.accent_purple,
+        _ => ui.accent_light,
     }
 }
 
@@ -196,9 +196,9 @@ pub fn status_ink(ui: &Ui, status: u16) -> Color {
     match status {
         500.. => ui.accent_red,
         400.. => ui.accent_amber,
-        300.. => ui.accent_blue,
+        300.. => ui.accent_purple,
         200.. => ui.accent_green,
-        _ => ui.accent_purple,
+        _ => ui.accent_light,
     }
 }
 
@@ -214,7 +214,7 @@ pub fn status_tag(word: &str, tone: Color, loud: bool) -> El {
 /// The box a field stands in.
 pub fn field_box(ui: &Ui, inner: El) -> El {
     row().h(FIELD_H).px(9.0).center_y().radius(R_M).no_window_drag()
-        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue.alpha(0.7))
+        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent.alpha(0.7))
         .child(inner)
 }
 
@@ -226,11 +226,11 @@ pub fn section_title(ui: &Ui, t: &str) -> El {
 /// A box that is ticked or not.
 pub fn checkbox(ui: &Ui, on: bool) -> El {
     let mut b = el().size(16.0, 16.0).center().radius(R_S)
-        .fill(if on { ui.accent_fill } else { Color::TRANSPARENT })
-        .border(1.5, if on { ui.accent_fill } else { ui.border_subtle })
+        .fill(if on { ui.accent } else { Color::TRANSPARENT })
+        .border(1.5, if on { ui.accent } else { ui.border_subtle })
         .cursor(Cursor::Pointer).role("checkbox").checked(on);
     if on {
-        b = b.child(icon(&TICK, 12.0).color(Color::WHITE));
+        b = b.child(icon(&TICK, 12.0).color(ui.on_accent));
     }
     b
 }
@@ -279,7 +279,7 @@ pub fn banner(tone: Color) -> El {
 pub fn menu_surface(ui: &Ui, key: &str, width: f32) -> El {
     col().key(key.to_string()).w(width).padding(theme::S1).radius(R_L)
         .fill(ui.bg_elevated).border(1.0, ui.border_subtle).hit()
-        .shadow(10.0, 28.0, Color::BLACK.alpha(0.45))
+        .shadow(10.0, 28.0, ui.shadow.alpha(0.45))
         .transition(rune::Transition::none())
 }
 
@@ -302,7 +302,7 @@ pub fn menu_danger(ui: &Ui, label: &str) -> El {
 
 /// A line of a menu that is on or off: ticked when it is on. `note` stands at its end.
 pub fn menu_check(ui: &Ui, label: &str, on: bool, note: &str) -> El {
-    let tick = if on { icon(&TICK, 12.0).color(ui.accent_blue) } else { el().size(12.0, 12.0) };
+    let tick = if on { icon(&TICK, 12.0).color(ui.accent) } else { el().size(12.0, 12.0) };
     let mut item = row().w_full().h(28.0).px(10.0).gap(8.0).center_y().radius(R_S)
         .hover(ink().alpha(0.07)).cursor(Cursor::Pointer).role("menuitemcheckbox").checked(on).label(label)
         .child(tick)
@@ -328,15 +328,15 @@ pub fn sheet(ui: &Ui, key: &str, width: f32, title: &str, says: &str) -> El {
     }
     col().key(key.to_string()).w(width).padding(20.0).gap(16.0).radius(R_XL)
         .fill(ui.bg_secondary).border(1.0, ui.border_subtle).hit()
-        .shadow(16.0, 48.0, Color::BLACK.alpha(0.55))
+        .shadow(16.0, 48.0, ui.shadow.alpha(0.55))
         .role("dialog").label(title)
         .child(head)
 }
 
 /// A dialog over the dimmed window.
-pub fn backdrop(key: &str, sheet: El) -> El {
+pub fn backdrop(ui: &Ui, key: &str, sheet: El) -> El {
     el().key(key.to_string()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
-        .fill(Color::BLACK.alpha(0.58)).no_window_drag()
+        .fill(ui.shadow.alpha(0.58)).no_window_drag()
         .child(sheet)
 }
 
@@ -363,9 +363,9 @@ pub const GRIP: f32 = 7.0;
 /// own): a hairline that widens and takes the accent when pointed at, and keeps it while
 /// it is `held`. The caller pins it and gives it its drag.
 pub fn divider(ui: &Ui, axis: Axis, held: bool, label: &str) -> El {
-    let line = if held { ui.accent_blue } else { ui.border };
+    let line = if held { ui.accent } else { ui.border };
     let grip = el().center().hit()
-        .fill(if held { ui.accent_blue.alpha(0.32) } else { Color::TRANSPARENT }).hover_fill(ui.accent_blue.alpha(0.32))
+        .fill(if held { ui.accent.alpha(0.32) } else { Color::TRANSPARENT }).hover_fill(ui.accent.alpha(0.32))
         .role("separator").label(label).focusable(false).no_window_drag()
         .transition(rune::Transition::none());
     match axis {

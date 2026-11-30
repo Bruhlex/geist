@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use rune::shape::Shape;
-use rune::{Color, Cursor, El, FileDialogOptions, FileDialogResult, TextEdit, Tx, canvas, col, el, icon, row, text, text_input};
+use rune::{Cursor, El, FileDialogOptions, FileDialogResult, TextEdit, Tx, canvas, col, el, icon, row, text, text_input};
 
 use crate::devices_ui::{self, Device, HOST_KEY, NAME_KEY, Page, Profile, WgState};
 use crate::parts;
@@ -46,12 +46,12 @@ pub fn qr_rects(side: usize, dark: &[bool], module: f32) -> Vec<[f32; 4]> {
 
 /// The code, black on white, the quiet zone included, in a white card that stands out on
 /// the dark window: what a phone's camera expects to find.
-fn qr_card(profile: &Profile) -> El {
+fn qr_card(ui: &Ui, profile: &Profile) -> El {
     let (side, dark) = profile.modules();
     let module = module_size(side);
     let span = side as f32 * module;
-    let shape = qr_rects(side, dark, module).into_iter().fold(Shape::new(), |shape, [x, y, w, h]| shape.fill(vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]], Color::BLACK));
-    el().key("device-qr").size(span, span).radius(R_L).fill(Color::WHITE).role("image").label("The device's QR code")
+    let shape = qr_rects(side, dark, module).into_iter().fold(Shape::new(), |shape, [x, y, w, h]| shape.fill(vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]], ui.qr_dark));
+    el().key("device-qr").size(span, span).radius(R_L).fill(ui.qr_light).role("image").label("The device's QR code")
         .child(canvas(shape).size(span, span))
 }
 
@@ -64,7 +64,7 @@ pub fn panel(s: &WinState, ui: &Rc<Ui>, page: &Page) -> El {
         Page::Remove { name, error, busy } => ("devices-remove", remove(ui, name, error, *busy)),
         Page::Warn { text } => ("devices-warn", warn(s, ui, text)),
     };
-    parts::backdrop("devices-backdrop", theme::swapped(key, sheet))
+    parts::backdrop(ui, "devices-backdrop", theme::swapped(key, sheet))
 }
 
 fn small(ui: &Ui, t: impl Into<String>) -> El {
@@ -216,7 +216,7 @@ fn add(ui: &Rc<Ui>, name: &TextEdit, error: &str, busy: bool) -> El {
 /// One device's code: the QR code, what to do with it, and what it is.
 fn code(ui: &Rc<Ui>, name: &str, profile: Option<&Profile>, error: &str) -> El {
     let card = match profile {
-        Some(profile) => qr_card(profile),
+        Some(profile) => qr_card(ui, profile),
         None => {
             let span = QR_SPAN;
             let says = if error.is_empty() { "Asking the proxy for the code…" } else { "No code." };
@@ -226,7 +226,7 @@ fn code(ui: &Rc<Ui>, name: &str, profile: Option<&Profile>, error: &str) -> El {
     };
     let step = |n: &str, says: String| {
         row().w_full().gap(10.0).items_start()
-            .child(el().size(22.0, 22.0).center().radius(11.0).fill(ui.accent_blue.alpha(0.16)).child(text(n.to_string()).font(theme::small_strong()).color(ui.accent_blue)))
+            .child(el().size(22.0, 22.0).center().radius(11.0).fill(ui.accent_deep.alpha(0.16)).child(text(n.to_string()).font(theme::small_strong()).color(ui.accent_light)))
             .child(text(says).font(theme::body()).color(ui.text_primary).wrap().grow(1.0).min_w(0.0).pt(2.0))
     };
     let reached = profile.and_then(Profile::endpoint).map(str::to_string);

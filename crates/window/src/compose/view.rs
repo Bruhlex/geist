@@ -151,7 +151,7 @@ fn sidebar(s: &WinState, ui: &Rc<Ui>, width: f32) -> El {
     let open_id = c.current().map(|open| open.draft.id);
 
     let search = row().w_full().h(44.0).px(10.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
-        .child(row().w_full().h(theme::FIELD_H).px(9.0).gap(7.0).center_y().radius(R_M).fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue.alpha(0.7))
+        .child(row().w_full().h(theme::FIELD_H).px(9.0).gap(7.0).center_y().radius(R_M).fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent.alpha(0.7))
             .child(icon(&parts::SEARCH, 13.0).color(ui.text_muted))
             .child(text_input(&c.search, theme::body()).single_line().key("compose-search")
                 .cursor(Cursor::Text).color(theme::ink()).placeholder("Search saved and sent", ui.text_faint).label("Search")
@@ -332,7 +332,7 @@ fn url_line(s: &WinState, ui: &Ui, open: &OpenDraft, layer: &mut Vec<El>) -> El 
         layer.push(method_list(ui, open));
     }
     let url = row().h(36.0).grow(1.0).min_w(0.0).px(12.0).center_y().ml(-1.0).corners([0.0, R_M, R_M, 0.0])
-        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue.alpha(0.7))
+        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent.alpha(0.7))
         .child(field(ui, &open.edits.url, Slot::Url, "https://example.com/path?name=value", false).key(URL_KEY)
             .on_submit(|s: &mut WinState, _: &mut Tx| s.send_draft())
             // A cURL command pasted into the empty field is offered as what it is.
@@ -378,7 +378,7 @@ fn method_list(ui: &Ui, open: &OpenDraft) -> El {
 /// The offer made when a cURL command was pasted into the empty URL field.
 fn paste_offer(ui: &Ui, command: &str) -> El {
     let first: String = command.split_whitespace().take(4).collect::<Vec<_>>().join(" ");
-    parts::banner(ui.accent_blue)
+    parts::banner(ui.accent)
         .child(col().grow(1.0).min_w(0.0)
             .child(text("The clipboard holds a cURL command.").font(theme::label()).color(ui.text_primary))
             .child(text(format!("{first} …")).font(theme::data_small()).color(ui.text_muted).truncate()))
@@ -459,7 +459,7 @@ pub fn rows(ui: &Ui, lens: Rows, fields: &[Field], edits: &[RowEdit], hints: (&s
             .child(el().w(CONTROLS_W)));
     }
     for (at, (f, row_edit)) in fields.iter().zip(edits).enumerate() {
-        let cell = |inner: El| row().h(26.0).px(8.0).center_y().radius(R_S).fill(ui.bg_primary).border(1.0, ui.border).hover_border(ui.accent_blue.alpha(0.7)).opacity(if f.on { 1.0 } else { 0.45 }).child(inner);
+        let cell = |inner: El| row().h(26.0).px(8.0).center_y().radius(R_S).fill(ui.bg_primary).border(1.0, ui.border).hover_border(ui.accent.alpha(0.7)).opacity(if f.on { 1.0 } else { 0.45 }).child(inner);
         let last = at + 1 == fields.len();
         // What moves and removes a line is faint until the line is pointed at, or a key has
         // come to it: a list of twenty lines reads as twenty lines, not as sixty buttons.
@@ -608,8 +608,8 @@ fn body(ui: &Ui, open: &OpenDraft) -> El {
 
 /// One way of being someone: a round mark, what it is called, what it means.
 fn way(ui: &Ui, on: bool, name: &str, means: String, extra: Option<El>) -> El {
-    let mark = el().size(16.0, 16.0).center().radius(8.0).border(1.5, if on { ui.accent_blue } else { ui.border_subtle }).mt(1.0)
-        .child(el().size(8.0, 8.0).radius(4.0).fill(if on { ui.accent_blue } else { Color::TRANSPARENT }));
+    let mark = el().size(16.0, 16.0).center().radius(8.0).border(1.5, if on { ui.accent } else { ui.border_subtle }).mt(1.0)
+        .child(el().size(8.0, 8.0).radius(4.0).fill(if on { ui.accent } else { Color::TRANSPARENT }));
     let mut said = col().grow(1.0).min_w(0.0).gap(3.0)
         .child(text(name).font(theme::body_strong()).color(if on { theme::ink() } else { ui.text_primary }))
         .child(small(ui, means).wrap());
@@ -617,8 +617,8 @@ fn way(ui: &Ui, on: bool, name: &str, means: String, extra: Option<El>) -> El {
         said = said.child(extra.mt(4.0));
     }
     row().w_full().px(12.0).py(10.0).gap(12.0).items_start().radius(theme::R_L)
-        .fill(if on { ui.accent_blue.alpha(0.07) } else { Color::TRANSPARENT })
-        .border(1.0, if on { ui.accent_blue.alpha(0.5) } else { ui.border })
+        .fill(if on { ui.accent_deep.alpha(0.07) } else { Color::TRANSPARENT })
+        .border(1.0, if on { ui.accent.alpha(0.5) } else { ui.border })
         .hover(theme::ink().alpha(0.03)).cursor(Cursor::Pointer).role("radio").checked(on).label(name)
         .child(mark).child(said)
 }
@@ -802,7 +802,7 @@ fn direct_answer(ui: &Ui, direct: &DirectAnswer, draft: u64) -> El {
     }
     for (name, value) in &direct.headers {
         lines = lines.child(row().w_full().gap(8.0).items_start()
-            .child(text(format!("{name}:")).font(theme::data_small()).color(ui.accent_blue))
+            .child(text(format!("{name}:")).font(theme::data_small()).color(ui.accent_purple))
             .child(text(value.clone()).font(theme::data_small()).color(ui.text_primary).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0)));
     }
     lines = lines.child(small(ui, "As fetch shows a response to an extension: names in lower case, and never Set-Cookie.").wrap().pt(4.0));

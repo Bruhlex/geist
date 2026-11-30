@@ -22,7 +22,7 @@ pub fn pause_mark(ui: &Ui) -> El {
 
 /// The mark of an exchange a rule touched: a small lozenge in the rules' colour.
 pub fn rule_mark(ui: &Ui) -> El {
-    el().size(6.0, 6.0).radius(1.5).fill(ui.accent_purple)
+    el().size(6.0, 6.0).radius(1.5).fill(ui.accent_light)
 }
 
 /// A box that is ticked or not, with what it switches said to whoever asks.
@@ -55,7 +55,7 @@ fn bar_switch(s: &WinState, ui: &Ui, switch: Switch) -> El {
     // A switch in small: a track, and a knob that is at its end when it is on.
     let light = row().w(22.0).h(12.0).padding(2.0).radius(6.0).center_y()
         .fill(if on == Some(true) { ui.accent_green.alpha(0.85) } else { theme::ink().alpha(0.12) })
-        .child(el().size(8.0, 8.0).radius(4.0).ml(if on == Some(true) { 10.0 } else { 0.0 }).fill(if on == Some(true) { Color::WHITE } else { ui.text_muted }));
+        .child(el().size(8.0, 8.0).radius(4.0).ml(if on == Some(true) { 10.0 } else { 0.0 }).fill(if on == Some(true) { theme::ink() } else { ui.text_muted }));
     let mut item = row().key(format!("rules-bar-{}", switch.name())).h(24.0).px(8.0).gap(7.0).center_y().radius(R_S)
         .role("switch").checked(on == Some(true)).label(switch.title())
         .help(format!("{}. {}", switch.says(), if on == Some(true) { "On: press to switch it off" } else { "Off: press to switch it on" }))
@@ -380,5 +380,5 @@ pub fn panel(s: &WinState, ui: &Rc<Ui>, panel: &Panel) -> El {
     let sheet = parts::sheet(ui, "rules-dialog", 820.0, kind.title(), kind.says())
         .modal(true, |s: &mut WinState| s.close_rules())
         .child(body);
-    parts::backdrop("rules-backdrop", sheet)
+    parts::backdrop(ui, "rules-backdrop", sheet)
 }

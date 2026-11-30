@@ -184,11 +184,11 @@ fn hit_line(s: &WinState, ui: &Ui, at: usize) -> El {
     let Some((find, hit)) = s.find.as_ref().and_then(|find| find.hits.get(at).map(|hit| (find, hit))) else { return el() };
     let (tag, ink) = match hit.place {
         Place::Url => ("URL", ui.text_secondary),
-        Place::RequestHeader => ("REQ HEAD", ui.accent_blue),
-        Place::RequestBody => ("REQ BODY", ui.accent_blue),
+        Place::RequestHeader => ("REQ HEAD", ui.accent_purple),
+        Place::RequestBody => ("REQ BODY", ui.accent_purple),
         Place::ResponseHeader => ("RES HEAD", ui.accent_green),
         Place::ResponseBody => ("RES BODY", ui.accent_green),
-        Place::WebSocket => ("WS", ui.accent_purple),
+        Place::WebSocket => ("WS", ui.accent_light),
     };
     let of = s.model.entry(hit.seq).map_or_else(|| format!("exchange {}", hit.seq), |e| format!("exchange {} · {} {}", hit.seq, e.method, e.url));
     row().w_full().h(HIT_H).pl(12.0).pr(TAIL_W).gap(8.0).center_y()
@@ -207,7 +207,7 @@ fn hit_line(s: &WinState, ui: &Ui, at: usize) -> El {
 /// The caller gives it its height.
 pub fn find_panel(ui: &Rc<Ui>, find: &Find) -> El {
     let field = row().key("find").h(theme::FIELD_H).grow(1.0).min_w(0.0).px(9.0).gap(7.0).center_y().radius(R_M).no_window_drag()
-        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue.alpha(0.7))
+        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent.alpha(0.7))
         .child(icon(&parts::SEARCH, 13.0).color(ui.text_muted))
         .child(text_input(&find.query, theme::body()).single_line().key(FIND_KEY).grow(1.0).min_w(0.0).h(18.0)
             .cursor(Cursor::Text).color(theme::ink())
@@ -382,11 +382,12 @@ fn exchange(s: &WinState, ui: &Ui, e: &Entry, depth: u8, shown: &[(Col, f32)]) -
     }
 
     // Flat lines with a hairline between them, as the app's lists: no boxes. A highlight is
-    // an edge at the line's start and a wash over it; the selection is the accent's wash,
-    // and keeps the edge, so the two are told apart on one line.
+    // an edge at the line's start and a faint wash over it; the selection is the accent's
+    // wash, more than twice as strong, and has no edge of its own: it keeps the highlight's. So
+    // the two are told apart on one line, the pink highlight from the pink selection too.
     let fill = match (selected, highlight) {
         (true, _) => ui.selected(),
-        (false, Some(colour)) => colour.alpha(0.09),
+        (false, Some(colour)) => colour.alpha(theme::HIGHLIGHT_WASH),
         (false, None) => Color::TRANSPARENT,
     };
     let mut line = row().w_full().h(ROW_H).pl(indent(depth)).pr(TAIL_W).center_y()

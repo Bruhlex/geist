@@ -1158,7 +1158,7 @@ pub fn outcome_ink(ui: &Ui, e: &Entry) -> Color {
         _ if e.outcome.starts_with("failed") => ui.accent_red,
         Some(status) if status >= 500 => ui.accent_red,
         Some(status) if status >= 400 => ui.accent_amber,
-        Some(status) if status >= 300 => ui.accent_blue,
+        Some(status) if status >= 300 => ui.accent_purple,
         Some(_) => ui.accent_green,
         None => ui.text_muted,
     }
@@ -1263,8 +1263,11 @@ pub fn on_key(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-pub fn view(s: &WinState, _: &mut Cx<WinState>) -> El {
+pub fn view(s: &WinState, cx: &mut Cx<WinState>) -> El {
     let ui = Rc::new(Ui::new());
+    // The keyboard's focus in the accent, where AppKit would draw it in the system's: as
+    // wide, and as translucent.
+    cx.focus_ring(3.0, 0.0, ui.accent.alpha(0.5));
     let mut layer = Vec::new();
     // How much there is to divide, for the dividers: measured, and drawn again when it changes.
     let measured = |page: El| page.on_layout(|s: &mut WinState, rect: [f32; 4]| s.sizes.panes = [rect[2], rect[3]]);
@@ -1339,7 +1342,7 @@ fn screen_tab(ui: &Ui, label: &str, screen: Screen, active: bool) -> El {
         .on_press(move |s: &mut WinState| s.screen = screen)
         .child(text(label).font(theme::heading()).color(if active { theme::ink() } else { ui.text_muted }));
     if active {
-        tab = tab.child(el().pin(Some(10.0), None, Some(10.0), Some(0.0)).h(2.0).radius(1.0).fill(ui.accent_blue));
+        tab = tab.child(el().pin(Some(10.0), None, Some(10.0), Some(0.0)).h(2.0).radius(1.0).fill(ui.accent));
     }
     tab
 }
@@ -1421,7 +1424,7 @@ fn toolbar(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
         .child(segment(ui, "Sequence", View::Sequence, s.view == View::Sequence));
 
     let filter = row().key("filter").w(300.0).shrink().min_w(150.0).h(theme::FIELD_H).px(9.0).gap(7.0).center_y().radius(R_M).no_window_drag()
-        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue.alpha(0.7))
+        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent.alpha(0.7))
         .child(icon(&parts::FILTER, 13.0).color(ui.text_muted))
         .child(text_input(&s.filter, theme::body()).single_line().grow(1.0).min_w(0.0).h(18.0)
             .cursor(Cursor::Text)
@@ -1588,7 +1591,7 @@ pub fn summary_chips(ui: &Ui, e: &Entry, stopped: bool) -> El {
     let mut chips = row().w_full().gap(6.0).center_y().flex_wrap();
     chips = match e.status {
         _ if e.in_flight && stopped => chips.child(parts::fact(ui, "unfinished: the proxy stopped first", Some(ui.accent_amber))),
-        _ if e.in_flight => chips.child(parts::fact(ui, "in flight", Some(ui.accent_blue))),
+        _ if e.in_flight => chips.child(parts::fact(ui, "in flight", Some(ui.accent_purple))),
         Some(status) if !failed => chips.child(parts::fact(ui, status.to_string(), Some(parts::status_ink(ui, status)))),
         Some(status) => chips.child(parts::fact(ui, status.to_string(), Some(ui.accent_red))).child(parts::fact(ui, e.outcome.clone(), Some(ui.accent_red))),
         None => chips.child(parts::fact(ui, e.outcome.clone(), failed.then_some(ui.accent_red))),
@@ -1609,7 +1612,7 @@ pub fn summary_chips(ui: &Ui, e: &Entry, stopped: bool) -> El {
         chips = chips.child(parts::fact(ui, "incomplete", Some(ui.accent_amber)));
     }
     if e.ws {
-        chips = chips.child(parts::fact(ui, "WebSocket", Some(ui.accent_purple)));
+        chips = chips.child(parts::fact(ui, "WebSocket", Some(ui.accent_light)));
     }
     chips
 }

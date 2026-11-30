@@ -1,4 +1,4 @@
-//! The colours, type and spacing the window draws with, in a blue-black scheme: the
+//! The colours, type and spacing the window draws with, in a navy and pink scheme: the
 //! surfaces and inks, the scale every size and every gap is a step of, and the type scale
 //! by name. The controls built from them are in `parts`.
 
@@ -12,30 +12,48 @@ pub const FAMILIES: (&str, &str) = ("Inter", "ui-monospace");
 /// Lists and panels reflowing: quicker than Rune's default, which is made for documents.
 pub const LAYOUT: rune::Spring = rune::tok::motion::SNAPPY;
 
-// The surfaces of the blue-black scheme ("abyss"): a near-black with a blue cast,
-// slate text, and one restrained accent. Set by hand, a step apart each, so that a bar, a
-// control and a menu are told from the content they stand on without a heavy border.
-const BG_PRIMARY: &str = "#070b16";
-const BG_SECONDARY: &str = "#0b1020";
-const BG_TERTIARY: &str = "#121930";
-const BG_ELEVATED: &str = "#182039";
-const BORDER: &str = "#1a2238";
-const BORDER_SUBTLE: &str = "#2b3654";
-const TEXT_PRIMARY: &str = "#e7ecf6";
-const TEXT_SECONDARY: &str = "#b3bdd1";
-// 6.3:1 on the content surface, 5.9:1 on a bar: small text stays readable.
-const TEXT_MUTED: &str = "#8693ad";
+// The navy scheme: a dark navy with pink for the accent. The surfaces keep one hue (a blue
+// violet, Oklab chroma held to 0.022, so it reads as navy and not as blue) and step up in
+// lightness, 0.151, 0.183, 0.213, 0.243 for the four surfaces and 0.256 and 0.316 for the
+// two kinds of line, so that a bar, a control and a menu are told from the content they
+// stand on without a heavy border. Text carries less of the hue the lighter it is.
+const BG_PRIMARY: &str = "#080b15";
+const BG_SECONDARY: &str = "#0f121c";
+const BG_TERTIARY: &str = "#151823";
+const BG_ELEVATED: &str = "#1c1f2b";
+const BORDER: &str = "#1f232e";
+const BORDER_SUBTLE: &str = "#2e313d";
+// 17:1 on the content surface, 14:1 on a menu and on a selected line.
+const TEXT_PRIMARY: &str = "#eef0f5";
+// 11:1 on the content surface, 9.3:1 on a menu: still running text.
+const TEXT_SECONDARY: &str = "#c2c4cb";
+// 6.8:1 on the content surface, 5.7:1 on a menu and on a selected line, 5.2:1 on a chosen
+// segment: small text stays readable.
+const TEXT_MUTED: &str = "#9598a1";
 // Placeholders and what is switched off: not text anybody must read.
-const TEXT_FAINT: &str = "#5c6883";
-// The accent as ink and line (8:1 on the content surface) and as the fill of the one
-// button that is not quiet (white on it is 4.9:1).
-const ACCENT_BLUE: &str = "#6ea8fb";
-const ACCENT_FILL: &str = "#2f6fdb";
-const ACCENT_PURPLE: &str = "#a992ff";
-const ACCENT_GREEN: &str = "#45c486";
-const ACCENT_RED: &str = "#f4656f";
-const ACCENT_AMBER: &str = "#eea43c";
-const SCROLLBAR: &str = "#3a4768";
+const TEXT_FAINT: &str = "#686b76";
+// The accent, pink: as line and as the fill of the one button that is not quiet (navy on
+// it is 7.1:1), and in its deep form for washes, under which every ink keeps its contrast.
+const ACCENT: &str = "#ed73a6";
+const ACCENT_DEEP: &str = "#e91e8c";
+// The accent as ink: links, notes in the accent, the rules' colour (8.5:1).
+const ACCENT_LIGHT: &str = "#f687b3";
+// The second hue, where two things are told apart (a request from its response): 6:1.
+const ACCENT_PURPLE: &str = "#9f7aea";
+const ACCENT_GREEN: &str = "#48bb78";
+const ACCENT_RED: &str = "#fc8181";
+const ACCENT_AMBER: &str = "#f6ad55";
+const SCROLLBAR: &str = "#f050aa";
+// What is under the window's surfaces: shadows, the dimming behind a dialog.
+const SHADOW: &str = "#000000";
+// The colours of a highlight (`marks.json`) that are no accent of the scheme.
+const MARK_ORANGE: &str = "#ed8936";
+const MARK_YELLOW: &str = "#ecc94b";
+const MARK_BLUE: &str = "#63b3ed";
+const MARK_GRAY: &str = "#a0a4ad";
+// A QR code is black on white whatever the window looks like: what a camera expects.
+const QR_LIGHT: &str = "#ffffff";
+const QR_DARK: &str = "#000000";
 
 // ── Spacing, sizes, corners ─────────────────────────────────────────────────────────────────
 
@@ -87,21 +105,33 @@ pub struct Ui {
     pub text_muted: Color,
     /// Placeholders and what is switched off.
     pub text_faint: Color,
-    pub accent_blue: Color,
-    /// The fill of a primary button.
-    pub accent_fill: Color,
+    /// The accent: the open tab, the keyboard's focus, what is switched on, the fill of the
+    /// primary button.
+    pub accent: Color,
+    /// The accent under a wash: what is selected, the choice that is made.
+    pub accent_deep: Color,
+    /// The accent as ink: links, notes said in the accent, the rules' colour.
+    pub accent_light: Color,
+    /// The second hue: the request beside the response, a redirect, a PUT.
     pub accent_purple: Color,
     pub accent_green: Color,
     pub accent_red: Color,
     pub accent_amber: Color,
+    /// What is written and drawn on the accent's fill: the primary button's word, a tick.
+    pub on_accent: Color,
     pub scrollbar: Color,
+    /// Shadows, the press of a coloured button, the dimming behind a dialog.
+    pub shadow: Color,
+    /// The ground and the modules of a QR code.
+    pub qr_light: Color,
+    pub qr_dark: Color,
 }
 
 impl Ui {
     pub fn new() -> Ui {
-        let (bg_secondary, text_primary) = (hex(BG_SECONDARY), hex(TEXT_PRIMARY));
-        let mut k = Kit::from_palette(PaletteSeed { bg: bg_secondary, fg: text_primary, accent: hex(ACCENT_BLUE) });
-        k.c.border_focus = hex(ACCENT_BLUE);
+        let (bg_secondary, text_primary, accent) = (hex(BG_SECONDARY), hex(TEXT_PRIMARY), hex(ACCENT));
+        let mut k = Kit::from_palette(PaletteSeed { bg: bg_secondary, fg: text_primary, accent });
+        k.c.border_focus = accent;
         Ui {
             k,
             bg_primary: hex(BG_PRIMARY),
@@ -114,35 +144,50 @@ impl Ui {
             text_secondary: hex(TEXT_SECONDARY),
             text_muted: hex(TEXT_MUTED),
             text_faint: hex(TEXT_FAINT),
-            accent_blue: hex(ACCENT_BLUE),
-            accent_fill: hex(ACCENT_FILL),
+            accent,
+            accent_deep: hex(ACCENT_DEEP),
+            accent_light: hex(ACCENT_LIGHT),
             accent_purple: hex(ACCENT_PURPLE),
             accent_green: hex(ACCENT_GREEN),
             accent_red: hex(ACCENT_RED),
             accent_amber: hex(ACCENT_AMBER),
+            on_accent: hex(BG_PRIMARY),
             scrollbar: hex(SCROLLBAR),
+            shadow: hex(SHADOW),
+            qr_light: hex(QR_LIGHT),
+            qr_dark: hex(QR_DARK),
         }
     }
 
-    /// The fill of a line that is selected, and of a choice that is made.
+    /// The fill of a line that is selected, and of a choice that is made: the accent's wash,
+    /// more than twice as strong as a highlight's (see [`Ui::highlight`]).
     pub fn selected(&self) -> Color {
-        self.accent_blue.alpha(0.16)
+        self.accent_deep.alpha(0.22)
     }
 
-    /// The colour a highlight of `marks.json` is drawn in (`red` … `gray`).
+    /// The fill of the choice of a switch or of a chip that is made: a deeper wash.
+    pub fn chosen(&self) -> Color {
+        self.accent_deep.alpha(0.24)
+    }
+
+    /// The colour a highlight of `marks.json` is drawn in (`red` … `gray`): an edge at the
+    /// start of the line, and a wash of [`HIGHLIGHT_WASH`] over it.
     pub fn highlight(&self, colour: &str) -> Color {
         match colour {
             "red" => self.accent_red,
-            "orange" => hex("#f58a3c"),
-            "yellow" => hex("#f2c94c"),
+            "orange" => hex(MARK_ORANGE),
+            "yellow" => hex(MARK_YELLOW),
             "green" => self.accent_green,
-            "blue" => self.accent_blue,
+            "blue" => hex(MARK_BLUE),
             "purple" => self.accent_purple,
-            "pink" => hex("#f472b6"),
-            _ => hex("#8b8f98"),
+            "pink" => self.accent_light,
+            _ => hex(MARK_GRAY),
         }
     }
 }
+
+/// How strong the wash of a highlight is: under half the selection's, which has no edge.
+pub const HIGHLIGHT_WASH: f32 = 0.09;
 
 /// The colour of text and of the faint washes laid over surfaces (hover, rules).
 pub fn ink() -> Color {
@@ -242,8 +287,64 @@ pub fn at_pointer(menu: El, key: &str, at: PointerPress) -> [El; 2] {
 pub fn tool_button(ui: &Ui, label: &str, active: bool) -> El {
     el().h(CONTROL_H).px(10.0).center().radius(R_M)
         .fill(if active { ui.selected() } else { ui.bg_tertiary })
-        .border(1.0, if active { ui.accent_blue.alpha(0.55) } else { ui.border_subtle.alpha(0.7) })
+        .border(1.0, if active { ui.accent.alpha(0.55) } else { ui.border_subtle.alpha(0.7) })
         .hover(ink().alpha(0.06)).press(ink().alpha(0.03))
         .cursor(Cursor::Pointer).role("button").label(label).no_window_drag()
         .child(text(label).font(self::label()).color(if active { ink() } else { ui.text_primary }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::color::{srgb_decode, srgb_encode};
+
+    /// `top` at `alpha` over the opaque `under`, blended in sRGB as the window blends.
+    fn over(top: Color, alpha: f32, under: Color) -> Color {
+        let mix = |t: f32, u: f32| srgb_decode(srgb_encode(t) * alpha + srgb_encode(u) * (1.0 - alpha));
+        Color { r: mix(top.r, under.r), g: mix(top.g, under.g), b: mix(top.b, under.b), a: 1.0 }
+    }
+
+    /// The WCAG contrast of two opaque colours.
+    fn contrast(a: Color, b: Color) -> f32 {
+        let (a, b) = (a.luminance() + 0.05, b.luminance() + 0.05);
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn text_keeps_its_contrast_on_every_surface_it_stands_on() {
+        let ui = Ui::new();
+        let mut grounds = vec![ui.bg_primary, ui.bg_secondary, ui.bg_tertiary, ui.bg_elevated];
+        // A selected line on the content, a chosen segment on a bar.
+        grounds.push(over(ui.accent_deep, ui.selected().a, ui.bg_primary));
+        grounds.push(over(ui.accent_deep, ui.chosen().a, ui.bg_secondary));
+        for ground in grounds {
+            for (name, ink, least) in [("primary", ui.text_primary, 7.0), ("secondary", ui.text_secondary, 7.0), ("muted", ui.text_muted, 4.5)] {
+                let have = contrast(ink, ground);
+                assert!(have >= least, "{name} text on {}: {have:.2}", ground.hex());
+            }
+            for (name, ink) in [("light", ui.accent_light), ("purple", ui.accent_purple), ("green", ui.accent_green), ("red", ui.accent_red), ("amber", ui.accent_amber)] {
+                let have = contrast(ink, ground);
+                assert!(have >= 4.5, "{name} on {}: {have:.2}", ground.hex());
+            }
+        }
+        assert!(contrast(ui.on_accent, ui.accent) >= 7.0, "the primary button's word");
+    }
+
+    #[test]
+    fn the_pink_highlight_is_not_the_selection() {
+        let ui = Ui::new();
+        // The selection has no edge and a wash more than twice as strong as a highlight's.
+        assert!(ui.selected().a >= 2.0 * HIGHLIGHT_WASH);
+        let (pink, selected) = (over(ui.highlight("pink"), HIGHLIGHT_WASH, ui.bg_primary), over(ui.accent_deep, ui.selected().a, ui.bg_primary));
+        // Apart in Oklab by well over twice what is just seen (0.02): the selection is the
+        // stronger and the redder.
+        let ([l1, a1, b1, _], [l2, a2, b2, _]) = (pink.to_oklab(), selected.to_oklab());
+        let apart = ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt();
+        assert!(apart >= 0.05, "{} and {}: {apart:.3}", pink.hex(), selected.hex());
+        // Every highlight's edge stands out from the content and from the selection.
+        for colour in ["red", "orange", "yellow", "green", "blue", "purple", "pink", "gray"] {
+            assert!(contrast(ui.highlight(colour), ui.bg_primary) >= 4.5, "{colour}");
+            assert!(contrast(ui.highlight(colour), selected) >= 4.5, "{colour} on the selection");
+        }
+    }
 }
