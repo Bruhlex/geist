@@ -255,6 +255,61 @@ proxy first, as the plan for stage 3 lets the window do, and says so.
 Not in this task: environments and `{{variables}}`, pre-request scripts, OAuth helpers,
 collection import from Postman or Insomnia files.
 
+### Task 8: The Chrome extension (Chrome as a client the proxy can drive)
+
+Asked for by the user on 2026-11-30: "so eine Chrome Extension, damit man es über Chrome
+laufen kann für Cookies etc". Built after Task 7. Read as three things; the user can
+strike any of them:
+
+1. **Proxy switch.** One click sends this Chrome profile through Geist
+   (`chrome.proxy`, fixed server = the proxy's HTTP port, loopback bypass off for the
+   chosen hosts) and one click undoes it — for all sites or only for a list of hosts. No
+   system proxy needed. The popup shows whether the proxy answers and whether its
+   certificate is trusted (a test request to `https://geist.proxy/` once Task 4 of stage 3
+   serves it; until then to the proxy's status).
+2. **Chrome's cookies in Compose.** Compose gets "Use Chrome's cookies": the extension
+   returns the cookies Chrome would send for the draft's URL (`chrome.cookies.getAll`,
+   incl. HttpOnly, partition and SameSite shown), and the draft's `Cookie` header is filled
+   from them. Cookies never leave the machine and are not written to the saved-requests
+   file unless the user saves the draft with the header in it.
+3. **Send through Chrome.** A fourth identity in Compose, `Chrome (extension)`: the
+   extension makes the request itself with `fetch` (`credentials: "include"`), so it
+   carries Chrome's own cookies, TLS and HTTP/2 stack; with the proxy switch on it passes
+   through the proxy and is recorded like any other exchange. What Chrome does not let an
+   extension set (`Cookie`, `User-Agent`, `Host`, `Sec-*`, header order, HTTP version) is
+   listed next to the draft before sending, not silently dropped; `declarativeNetRequest`
+   session rules are used to set `Origin`, `Referer` and other headers `fetch` refuses,
+   scoped to that one request and removed after it.
+
+**The bridge.** The extension talks to the proxy over a WebSocket on a loopback port of
+its own (`run --bridge [PORT]`, default 7778; the window switches it on). The proxy
+accepts a bridge connection only with `Origin: chrome-extension://…` **and** a pairing
+token: 32 random bytes made on first use, kept in `<config dir>/bridge-token` (mode 0600),
+shown in the window and pasted into the extension's options once. Without the right token
+the upgrade is refused with 403 and nothing is said about why. Messages are JSON, one per
+frame: from the proxy `{"id","cmd":"cookies","url"}`, `{"id","cmd":"fetch","request":{…}}`,
+`{"id","cmd":"proxy","on":bool,"hosts":[…]}`, `{"id","cmd":"hello"}`; from the extension
+`{"id","ok":true,…}` / `{"id","ok":false,"error"}` and `{"event":"state",…}`. Control
+socket: `{"cmd":"bridge","op":"status"|"cookies"|"fetch"|"proxy",…}` relays to the
+connected extension and answers `{"ok":false,"error":"no Chrome extension is connected"}`
+when there is none. At most one extension connection per browser profile id; a second
+replaces the first.
+
+**Files:**
+- Create: `extension/` (Manifest V3: `manifest.json`, `service_worker.js`, `popup.html/.js`, `options.html/.js`, icons drawn as SVG→PNG, `README.md` with "Load unpacked" steps), `crates/core/src/bridge.rs`, `crates/core/tests/bridge.rs`, `extension/test/*.mjs` (unit tests of the message handlers with Node's test runner and a fake `chrome` object)
+- Modify: `crates/core/src/{lib,control,listener}.rs`, `crates/cli/src/main.rs`, `crates/window/src/compose/*`, `crates/window/src/menu.rs`, `README.md`
+
+Permissions asked for and nothing more: `proxy`, `cookies`, `storage`,
+`declarativeNetRequestWithHostAccess`, host permission `<all_urls>` (needed for cookies and
+fetch on any site; the options page can narrow it to a host list). No content scripts, no
+remote code, no analytics. The extension is loaded unpacked by the team; it is not for the
+Chrome Web Store.
+
+- [ ] **Step 1: Failing tests** (`tests/bridge.rs`, with a test WebSocket client standing in for the extension): `a_connection_without_the_token_is_refused`, `a_connection_from_a_web_origin_is_refused_even_with_the_token`, `the_token_file_is_private_and_stable_across_runs`, `cookies_are_relayed_and_answered`, `a_fetch_is_relayed_and_its_exchange_is_linked` (the reply names the seq of the exchange the proxy recorded for it, matched by a one-time marker header the proxy strips before forwarding), `no_extension_is_a_clear_error`, `a_silent_extension_times_out_after_30_s` (shortened in the test), `a_second_connection_replaces_the_first`, `the_bridge_binds_loopback_only`; (`extension/test`): `proxy_on_sets_a_fixed_server_and_off_restores_what_was_there`, `forbidden_headers_are_reported_not_dropped`, `dnr_rules_are_removed_after_the_request_even_when_it_fails`, `cookies_for_a_url_include_httponly_and_partitioned_ones`.
+- [ ] **Step 2:** Run — Expected: FAIL.
+- [ ] **Step 3:** Implement bridge, extension, then the Compose and menu parts in the window.
+- [ ] **Step 4:** Workspace tests and extension tests green, build 0 warnings. The extension is **not** installed into anyone's Chrome by an agent; its README says how, and the report says plainly that it was only tested against a fake `chrome` object and never in a real browser.
+
 ## Not in this stage
 
 Throttling and DNS spoofing (stage 7); rules for WebSocket messages; scripting.
