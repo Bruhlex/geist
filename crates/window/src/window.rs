@@ -15,6 +15,7 @@ use rune::{Align, Color, Cursor, Cx, El, FileDialogOptions, FileDialogResult, Ke
 use serde_json::json;
 use geist_core::{RunningProxy, control, marks, session};
 
+use crate::detail::{self, Pane};
 use crate::feed::{self, Feed, Source};
 use crate::list::{self, LIST_W, ROW_H};
 use crate::model::{Entry, Filter, Model, Row, View};
@@ -116,6 +117,8 @@ pub struct WinState {
     pub filter: TextEdit,
     pub selected: Option<u64>,
     pub tab: Tab,
+    /// What the detail pane has chosen and has made of the selected exchange.
+    pub detail: Pane,
     pub status: Status,
     /// The toolbar's menu is open.
     pub menu: bool,
@@ -143,6 +146,7 @@ impl Default for WinState {
             filter: TextEdit::new(""),
             selected: None,
             tab: Tab::default(),
+            detail: Pane::default(),
             status: Status::default(),
             menu: false,
             scroll: Rc::new(Cell::new([0.0, 0.0])),
@@ -202,7 +206,8 @@ impl WinState {
     pub fn open_session(&mut self, dir: &Path) {
         self.menu = false;
         match WinState::of_session(dir) {
-            Ok(opened) => *self = WinState { view: self.view, scroll: self.scroll.clone(), ..opened },
+            // The pane's workers go on waking this window.
+            Ok(opened) => *self = WinState { view: self.view, scroll: self.scroll.clone(), detail: Pane::with_waker(self.detail.waker()), ..opened },
             Err(e) => self.status.error = e.to_string(),
         }
     }
@@ -251,6 +256,8 @@ impl WinState {
             return;
         }
         self.selected = seq;
+        // Which message of a WebSocket is open is said of one exchange, not of the next.
+        self.detail.view.message = None;
         // Nothing is open: there is no session to write it to.
         if self.model.dir().as_os_str().is_empty() {
             return;
@@ -595,23 +602,19 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         .child(copy)
 }
 
-/// The right-hand pane: the selected exchange. Its tabs are filled by the viewers.
+/// The right-hand pane: the selected exchange, a tab of it at a time.
 fn detail(s: &WinState, ui: &Rc<Ui>) -> El {
     let Some(e) = s.selected.and_then(|seq| s.model.entry(seq)) else {
         return el().grow(1.0).min_w(0.0).h_full().center()
             .child(text("Select an exchange to see it in full.").font(font(400.0, 13.0, 18.0)).color(ui.text_muted));
     };
-    let mut tabs = row().w_full().gap(4.0).flex_wrap();
-    for tab in Tab::ALL {
-        tabs = tabs.child(tool_button(ui, tab.title(), s.tab == tab).on_press(move |s: &mut WinState| s.tab = tab));
-    }
     let head = col().key("detail-head").w_full().px(14.0).py(10.0).gap(8.0).border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
-        .child(text(format!("{} {}", e.method, e.url)).font(mono(12.5)).color(ui.text_primary).wrap_anywhere().selectable(true))
+        .child(text(format!("{} {}", e.method, e.url)).font(mono(12.5)).color(ui.text_primary).wrap_anywhere().max_lines(3).selectable(true))
         .child(text(summary(e, s.model.stopped())).font(font(500.0, 12.0, 16.0)).color(outcome_ink(ui, e)).selectable(true))
-        .child(tabs);
+        .child(detail::tab_bar(ui, &Tab::ALL, s.tab, |s, tab| s.tab = tab));
     col().grow(1.0).min_w(0.0).h_full()
         .child(head)
-        .child(el().key("detail-body").w_full().grow(1.0).min_h(0.0))
+        .child(detail::tab_body(ui, &s.detail, "detail", s.model.dir(), e.seq, e.conn, s.tab, |s| &mut s.detail))
 }
 
 fn status_line(s: &WinState, ui: &Rc<Ui>) -> El {

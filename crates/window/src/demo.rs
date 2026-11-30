@@ -5,16 +5,22 @@
 //! what a real one has. Everything in it is invented: the hosts are `example.*` names, the
 //! programs and their numbers are made up, and no cookie or credential is anybody's.
 
-use std::io;
+use std::collections::HashMap;
+use std::io::{self, Write as _};
 use std::path::Path;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 
 use rune::TextEdit;
 use serde_json::{Value, json};
 use geist_core::http1::Header;
 use geist_core::marks;
-use geist_core::session::{ExchangeMeta, ExchangeWriter, Outcome, Session, TunnelRecord};
+use geist_core::render;
+use geist_core::session::{ExchangeMeta, Outcome, Session, TunnelRecord};
 
 use crate::model::View;
+use crate::viewers::Viewer;
 use crate::window::{Origin, Status, Tab, WinState};
 
 pub const SCENES: &[(&str, fn(&mut WinState))] = &[
@@ -67,7 +73,49 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         s.model.set_stopped();
         s.select(Some(15));
     }),
+    // The tabs of the detail pane, each on the exchange that has most to show there.
+    ("proxy-overview", |s| show(s, CART, Tab::Overview)),
+    ("proxy-request-headers", |s| show(s, LISTINGS, Tab::Request)),
+    ("proxy-request-json", |s| {
+        show(s, CART, Tab::Request);
+        s.detail.view.request = Viewer::Json;
+    }),
+    // Sent gzipped, shown decoded and indented.
+    ("proxy-response-json", |s| {
+        show(s, LISTINGS, Tab::Response);
+        s.detail.view.response = Viewer::Json;
+    }),
+    ("proxy-response-hex", |s| {
+        show(s, FONT, Tab::Response);
+        s.detail.view.response = Viewer::Hex;
+    }),
+    ("proxy-image", |s| {
+        show(s, HERO, Tab::Response);
+        s.detail.view.response = Viewer::Image;
+    }),
+    ("proxy-cookies", |s| show(s, CART, Tab::Cookies)),
+    ("proxy-tls", |s| show(s, CART, Tab::Tls)),
+    ("proxy-http2", |s| show(s, CART, Tab::Http2)),
+    ("proxy-websocket", |s| {
+        show(s, SOCKET, Tab::WebSocket);
+        s.detail.view.message = Some(2);
+    }),
+    ("proxy-timing", |s| show(s, CART, Tab::Timing)),
 ];
+
+/// The exchanges of the canned session the scenes open, by their numbers.
+const LISTINGS: u64 = 3;
+const CART: u64 = 4;
+const HERO: u64 = 5;
+const FONT: u64 = 6;
+const SOCKET: u64 = 14;
+
+/// The canned session with exchange `seq` selected and `tab` of it open.
+fn show(s: &mut WinState, seq: u64, tab: Tab) {
+    fill(s);
+    s.select(Some(seq));
+    s.tab = tab;
+}
 
 /// The canned session in a temporary directory of the scene's own, as a proxy the window
 /// is attached to would be showing it.
@@ -82,6 +130,8 @@ fn fill(s: &mut WinState) {
         Ok((tmp, shown)) => {
             *s = shown;
             s.status = Status { origin: Origin::Attached, address: "127.0.0.1:8888".into(), api: Some("http://127.0.0.1:7777".into()), ..Status::default() };
+            // A picture is taken once: whatever the pane shows has to be there by then.
+            s.detail.patient = true;
             s.scene = Some(tmp);
         }
         Err(e) => s.status.error = format!("the canned session could not be written: {e}"),
@@ -98,6 +148,8 @@ struct Canned {
     /// `0`: it failed before any answer came.
     status: u16,
     content_type: &'static str,
+    /// How long the body is that is made for it. A body that is made from what it shows (a
+    /// picture, a compressed list) is as long as it comes out.
     res_bytes: usize,
     ms: u64,
     /// Milliseconds after the session began.
@@ -106,7 +158,10 @@ struct Canned {
 
 const CHROME: &str = "127.0.0.1:52011";
 const CHROME_CDN: &str = "127.0.0.1:52012";
+const CHROME_CAPTCHA: &str = "127.0.0.1:52013";
+const CHROME_SOCKET: &str = "127.0.0.1:52014";
 const CURL: &str = "127.0.0.1:52040";
+const CURL_TLS: &str = "127.0.0.1:52041";
 const PHONE: &str = "192.168.1.23:61002";
 
 #[rustfmt::skip]
@@ -115,17 +170,20 @@ const EXCHANGES: [Canned; 12] = [
     Canned { conn: Some(1), client: CHROME, method: "GET", url: "https://shop.example.com/assets/app.3f9a1c.js", h1: false, status: 200, content_type: "text/javascript", res_bytes: 217_088, ms: 88, at: 340 },
     Canned { conn: Some(1), client: CHROME, method: "GET", url: "https://shop.example.com/api/event/5521904/listings?sort=price&quantity=2", h1: false, status: 200, content_type: "application/json", res_bytes: 3_482, ms: 128, at: 610 },
     Canned { conn: Some(1), client: CHROME, method: "POST", url: "https://shop.example.com/api/cart", h1: false, status: 201, content_type: "application/json", res_bytes: 1_240, ms: 182, at: 2_150 },
-    Canned { conn: Some(2), client: CHROME_CDN, method: "GET", url: "https://cdn.example.net/img/hero.png", h1: false, status: 200, content_type: "image/png", res_bytes: 98_304, ms: 61, at: 2_180 },
-    Canned { conn: Some(2), client: CHROME_CDN, method: "GET", url: "https://cdn.example.net/fonts/inter-var.woff2", h1: false, status: 304, content_type: "font/woff2", res_bytes: 0, ms: 22, at: 2_195 },
+    Canned { conn: Some(2), client: CHROME_CDN, method: "GET", url: "https://cdn.example.net/img/hero.png", h1: false, status: 200, content_type: "image/png", res_bytes: 0, ms: 61, at: 2_180 },
+    Canned { conn: Some(2), client: CHROME_CDN, method: "GET", url: "https://cdn.example.net/fonts/inter-var.woff2", h1: false, status: 200, content_type: "font/woff2", res_bytes: 18_432, ms: 22, at: 2_195 },
     Canned { conn: Some(1), client: CHROME, method: "GET", url: "https://shop.example.com/event/5521904/checkout", h1: false, status: 403, content_type: "application/json", res_bytes: 1_126, ms: 95, at: 4_020 },
-    Canned { conn: Some(3), client: "127.0.0.1:52013", method: "POST", url: "https://geo.captcha.example.org/interstitial/", h1: false, status: 200, content_type: "application/json", res_bytes: 412, ms: 140, at: 4_300 },
+    Canned { conn: Some(3), client: CHROME_CAPTCHA, method: "POST", url: "https://geo.captcha.example.org/interstitial/", h1: false, status: 200, content_type: "application/json", res_bytes: 412, ms: 140, at: 4_300 },
     Canned { conn: None, client: CURL, method: "GET", url: "http://api.example.org/v1/status", h1: true, status: 200, content_type: "application/json", res_bytes: 87, ms: 35, at: 6_000 },
-    Canned { conn: Some(4), client: "127.0.0.1:52041", method: "POST", url: "https://api.example.org/v1/orders", h1: true, status: 500, content_type: "text/plain", res_bytes: 21, ms: 1_412, at: 7_250 },
-    Canned { conn: Some(4), client: "127.0.0.1:52041", method: "GET", url: "https://api.example.org/v1/orders/7781", h1: true, status: 0, content_type: "", res_bytes: 0, ms: 30_002, at: 9_100 },
+    Canned { conn: Some(4), client: CURL_TLS, method: "POST", url: "https://api.example.org/v1/orders", h1: true, status: 500, content_type: "text/plain", res_bytes: 21, ms: 1_412, at: 7_250 },
+    Canned { conn: Some(4), client: CURL_TLS, method: "GET", url: "https://api.example.org/v1/orders/7781", h1: true, status: 0, content_type: "", res_bytes: 0, ms: 30_002, at: 9_100 },
     Canned { conn: Some(5), client: PHONE, method: "GET", url: "https://m.example.com/feed?page=1", h1: false, status: 200, content_type: "application/json", res_bytes: 18_730, ms: 240, at: 11_400 },
 ];
 
-fn meta(client: &str, conn: Option<u64>, method: &str, url: &str, h1: bool) -> ExchangeMeta {
+/// The body every canned POST sends.
+const POSTED: &[u8] = br#"{"listing_id":"l1","quantity":2,"fees":true}"#;
+
+fn meta(client: &str, conn: Option<u64>, stream: Option<u32>, method: &str, url: &str, h1: bool) -> ExchangeMeta {
     let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
     let host = rest.split(['/', '?']).next().unwrap_or_default().to_string();
     let path = &rest[host.len()..];
@@ -158,64 +216,393 @@ fn meta(client: &str, conn: Option<u64>, method: &str, url: &str, h1: bool) -> E
         req_headers_normalised: false,
         req_head_raw: None,
         conn,
-        stream: None,
+        stream,
     }
 }
 
-/// A body of `len` bytes that reads as what `content_type` says.
-fn body(content_type: &str, len: usize) -> Vec<u8> {
-    let unit: &[u8] = match content_type {
-        t if t.contains("json") => br#"{"id":"l1","row":"12","price":182.5,"fees":true},"#,
+/// A list of listings as JSON, `len` bytes of it.
+fn json_body(len: usize) -> Vec<u8> {
+    const END: &str = r#"],"pad":""#;
+    let mut out = String::from(r#"{"listings":["#);
+    for n in 0.. {
+        let item = format!(r#"{}{{"id":"l{n}","row":"{}","price":{}.5,"fees":true}}"#, if n > 0 { "," } else { "" }, 12 + n % 9, 150 + n * 7 % 90);
+        if out.len() + item.len() + END.len() + 2 > len {
+            break;
+        }
+        out.push_str(&item);
+    }
+    out.push_str(END);
+    while out.len() + 2 < len {
+        out.push('x');
+    }
+    out.push_str("\"}");
+    out.into_bytes()
+}
+
+/// A picture of `width` by `height` as a PNG file: eight bits each of red, green and blue.
+fn png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+    }
+    let mut lines = Vec::with_capacity(((width * 3 + 1) * height) as usize);
+    for y in 0..height {
+        // Each line as it is, unfiltered.
+        lines.push(0);
+        for x in 0..width {
+            lines.extend_from_slice(&pixel(x, y));
+        }
+    }
+    let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    // Writing into a vector does not fail.
+    let _ = packed.write_all(&lines);
+    let packed = packed.finish().unwrap_or_default();
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &header);
+    chunk(&mut out, b"IDAT", &packed);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// The shop's picture: an evening sky, a sun, and the rows of a stand.
+fn hero() -> Vec<u8> {
+    png(480, 270, |x, y| {
+        let (fx, fy) = (x as f32, y as f32);
+        let down = fy / 270.0;
+        let sky = [(28.0 + 150.0 * down) as u8, (30.0 + 60.0 * down) as u8, (86.0 + 40.0 * (1.0 - down)) as u8];
+        if (fx - 350.0).hypot(fy - 96.0) < 38.0 {
+            [246, 178, 72]
+        } else if y > 170 && (y - 170) % 20 < 12 && x % 26 < 18 {
+            // A seat; the nearer rows are lighter.
+            let near = ((y - 170) / 20) as u8;
+            [52 + near * 14, 96 + near * 12, 150 + near * 10]
+        } else if y > 164 {
+            [20, 22, 30]
+        } else {
+            sky
+        }
+    })
+}
+
+/// Bytes that are no text and no picture: a font file's signature and noise after it.
+fn font_file(len: usize) -> Vec<u8> {
+    let mut out = b"wOF2\0\x01\0\0".to_vec();
+    let mut state = 0x2545_f491_u32;
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        out.push((state >> 11) as u8);
+    }
+    out
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let _ = packed.write_all(bytes);
+    packed.finish().unwrap_or_default()
+}
+
+/// The headers and the body of a canned exchange's answer.
+fn answer(c: &Canned) -> (Vec<Header>, Vec<u8>) {
+    let mut headers = vec![Header::new("content-type", c.content_type.as_bytes())];
+    let unit: &[u8] = match c.content_type {
+        "image/png" => return (headers, hero()),
+        "font/woff2" => return (headers, font_file(c.res_bytes)),
+        t if t.contains("json") => {
+            if c.url.contains("/listings") {
+                // The one answer that came compressed.
+                headers.push(Header::new("content-encoding", b"gzip"));
+                headers.push(Header::new("vary", b"accept-encoding"));
+                return (headers, gzip(&json_body(c.res_bytes * 4)));
+            }
+            if c.status == 201 {
+                headers.push(Header::new("set-cookie", b"cart=demo-1111; Path=/; Secure; HttpOnly"));
+                headers.push(Header::new("set-cookie", b"seen_fees=1; Max-Age=86400; Path=/api; SameSite=Lax"));
+            }
+            return (headers, json_body(c.res_bytes));
+        }
         t if t.contains("html") => b"<li class=\"listing\">Row 12, two seats</li>\n",
         t if t.contains("javascript") => b"export const listing=(row,price)=>({row,price});\n",
-        t if t.starts_with("text/") => b"internal server error\n",
-        _ => &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0xff, 0xd8, 0x00, 0x7f],
+        _ => b"internal server error\n",
     };
-    unit.iter().copied().cycle().take(len).collect()
+    (headers, unit.iter().copied().cycle().take(c.res_bytes).collect())
 }
 
-fn finish(mut x: ExchangeWriter, c: &Canned) -> io::Result<()> {
-    if c.method == "POST" {
-        x.request_body(br#"{"listing_id":"l1","quantity":2,"fees":true}"#)?;
+fn stamp(ms: u64) -> String {
+    format!("2026-11-30T10:{:02}:{:02}.{:03}+01:00", 14 + ms / 60_000, ms / 1000 % 60, ms % 1000)
+}
+
+/// How a canned exchange's time is spent: blocked, send, wait, receive.
+fn spent(c: &Canned) -> [f64; 4] {
+    let (blocked, send) = (2.0, if c.method == "POST" { 1.5 } else { 0.5 });
+    let receive = (c.ms as f64 * 0.1).round() + 0.5;
+    [blocked, send, c.ms as f64 - blocked - send - receive, receive]
+}
+
+fn pairs(headers: &[Header]) -> Value {
+    headers.iter().map(|h| json!([h.name, String::from_utf8_lossy(&h.value)])).collect()
+}
+
+/// The frames and stream states of one canned HTTP/2 exchange, as its connection's event
+/// log has them, each with the moment it is written at.
+fn frames(c: &Canned, stream: u32, request: &[Header], response: &[Header], body: usize, events: &mut Vec<(u64, Value)>) {
+    let frame = |at: u64, dir: &str, kind: &str, flags: &[&str], length: usize| json!({"t": stamp(at), "kind": "h2", "dir": dir, "stream": stream, "type": kind, "flags": flags, "length": length});
+    let state = |at: u64, state: &str| json!({"t": stamp(at), "kind": "h2", "stream": stream, "state": state});
+    let posts = c.method == "POST";
+    let head_size = |headers: &[Header]| headers.iter().map(|h| h.name.len() + h.value.len()).sum::<usize>() * 2 / 3;
+    let mut head = frame(c.at, "in", "HEADERS", if posts { &["END_HEADERS", "PRIORITY"] } else { &["END_STREAM", "END_HEADERS", "PRIORITY"] }, head_size(request));
+    head["headers"] = pairs(request);
+    head["priority"] = json!({"exclusive": true, "depends_on": 0, "weight": 255});
+    events.push((c.at, head));
+    if posts {
+        events.push((c.at, state(c.at, "open")));
+        let mut data = frame(c.at + 1, "in", "DATA", &["END_STREAM"], POSTED.len());
+        data["end_stream"] = true.into();
+        events.push((c.at + 1, data));
+        events.push((c.at + 1, state(c.at + 1, "half_closed_remote")));
+    } else {
+        events.push((c.at, state(c.at, "half_closed_remote")));
     }
-    if c.status == 0 {
-        return x.finish(Outcome::Failed("upstream: connection reset by peer".into()));
+    if response.is_empty() {
+        return;
     }
-    x.identity(if c.h1 { "plain" } else { "mirrored" });
-    let mut headers = vec![Header::new("content-type", c.content_type.as_bytes())];
-    if c.status == 201 {
-        headers.push(Header::new("set-cookie", b"cart=demo-1111; Path=/; Secure; HttpOnly"));
+    let [blocked, send, wait, _] = spent(c);
+    let answered = c.at + (blocked + send + wait) as u64;
+    let mut head = frame(answered, "out", "HEADERS", &["END_HEADERS"], head_size(response) + 4);
+    let mut fields = vec![Header::new(":status", c.status.to_string().as_bytes())];
+    fields.extend_from_slice(response);
+    head["headers"] = pairs(&fields);
+    head["priority"] = Value::Null;
+    events.push((answered, head));
+    // A body goes out in frames of at most 16,384 bytes.
+    let pieces = body.div_ceil(16_384).max(1);
+    for piece in 0..pieces {
+        let last = piece + 1 == pieces;
+        let at = answered + (c.at + c.ms - answered) * (piece as u64 + 1) / pieces as u64;
+        let mut data = frame(at, "out", "DATA", if last { &["END_STREAM"] } else { &[] }, if last { body - piece * 16_384 } else { 16_384 });
+        data["end_stream"] = last.into();
+        events.push((at, data));
     }
-    x.response_head(c.status, headers);
-    x.response_body(&body(c.content_type, c.res_bytes))?;
-    x.finish(Outcome::Complete)
+    events.push((c.at + c.ms, state(c.at + c.ms, "closed")));
+}
+
+/// One client connection of the canned session.
+struct Connection {
+    id: u64,
+    client: &'static str,
+    process: Option<(u32, &'static str)>,
+    host: &'static str,
+    h2: bool,
+    /// `mirrored`, `nearest`, `plain`; the profile where there is one; and why.
+    identity: (&'static str, Option<&'static str>, &'static str),
+    /// Milliseconds after the session began.
+    at: u64,
+}
+
+#[rustfmt::skip]
+const CONNECTIONS: [Connection; 6] = [
+    Connection { id: 1, client: CHROME, process: Some((4211, "Google Chrome")), host: "shop.example.com", h2: true, identity: ("mirrored", None, ""), at: 0 },
+    Connection { id: 2, client: CHROME_CDN, process: Some((4211, "Google Chrome")), host: "cdn.example.net", h2: true, identity: ("mirrored", None, ""), at: 2_170 },
+    Connection { id: 3, client: CHROME_CAPTCHA, process: Some((4211, "Google Chrome")), host: "geo.captcha.example.org", h2: true, identity: ("nearest", Some("chrome_149"), "the client's ClientHello has an extension the upstream client cannot send"), at: 4_290 },
+    Connection { id: 4, client: CURL_TLS, process: Some((5120, "curl")), host: "api.example.org", h2: false, identity: ("plain", None, "the client is not a browser: it is sent on as it came"), at: 7_240 },
+    Connection { id: 5, client: PHONE, process: None, host: "m.example.com", h2: true, identity: ("nearest", Some("safari_ios_18"), "the client's cipher suite order cannot be mirrored exactly"), at: 11_390 },
+    Connection { id: 6, client: CHROME_SOCKET, process: Some((4211, "Google Chrome")), host: "live.example.com", h2: false, identity: ("mirrored", None, ""), at: 12_040 },
+];
+
+const JA3_HASH: &str = "0f3b6ad1e4f1c0d6a2b1c7e9d8f4a3b2";
+const JA4: &str = "t13d1516h2_8daaf6152771_02713d6af862";
+const H2_SETTINGS: [[u64; 2]; 4] = [[1, 65_536], [2, 0], [4, 6_291_456], [6, 262_144]];
+const H2_WINDOW: u64 = 15_663_105;
+const H2_FINGERPRINT: &str = "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p";
+
+impl Connection {
+    fn identity(&self) -> String {
+        match self.identity {
+            (kind, Some(profile), _) => format!("{kind}:{profile}"),
+            (kind, None, _) => kind.to_string(),
+        }
+    }
+
+    /// Its line of the index.
+    fn line(&self) -> Value {
+        json!({"kind": "conn", "conn": self.id, "client": self.client,
+            "process": self.process.map(|(pid, name)| json!({"pid": pid, "name": name, "path": format!("/Applications/{name}.app/Contents/MacOS/{name}")})),
+            "host": self.host, "ja3": JA3_HASH, "ja4": JA4,
+            "h2": self.h2.then_some(H2_FINGERPRINT), "identity": self.identity(), "file": format!("tls/{:06}.txt", self.id)})
+    }
+
+    /// `raw/conn/NNNNNN.json`: a ClientHello as a browser sends one, taken apart. The
+    /// numbers are real ones of TLS; the bytes behind them are made up.
+    fn record(&self) -> Value {
+        let alpn = if self.h2 { "h2" } else { "http/1.1" };
+        let extensions: Vec<Value> = [
+            (6682, None, 0),
+            (0, Some("server_name"), self.host.len() + 5),
+            (23, Some("extended_master_secret"), 0),
+            (65281, Some("renegotiation_info"), 1),
+            (10, Some("supported_groups"), 12),
+            (11, Some("ec_point_formats"), 2),
+            (35, Some("session_ticket"), 0),
+            (16, Some("application_layer_protocol_negotiation"), 14),
+            (5, Some("status_request"), 5),
+            (13, Some("signature_algorithms"), 18),
+            (18, Some("signed_certificate_timestamp"), 0),
+            (51, Some("key_share"), 1263),
+            (45, Some("psk_key_exchange_modes"), 2),
+            (43, Some("supported_versions"), 7),
+            (27, Some("compress_certificate"), 3),
+            (17613, Some("application_settings"), 5),
+            (65037, Some("encrypted_client_hello"), 186),
+        ]
+        .iter()
+        .map(|(id, name, len): &(u64, Option<&str>, usize)| json!({"id": id, "name": name, "data": BASE64.encode(vec![0u8; *len])}))
+        .collect();
+        let (kind, profile, why) = self.identity;
+        json!({
+            "conn": self.id,
+            "start": stamp(self.at),
+            "end": Value::Null,
+            "client": self.client,
+            "process": self.process.map(|(pid, name)| json!({"pid": pid, "name": name, "path": format!("/Applications/{name}.app/Contents/MacOS/{name}")})),
+            "target": format!("{}:443", self.host),
+            "via": if self.process.is_some() { "connect" } else { "socks5" },
+            "intercepted": true,
+            "alpn": alpn,
+            "client_hello": {
+                "raw": BASE64.encode(b"invented: a canned session has no handshake behind it"),
+                "legacy_version": 771,
+                "cipher_suites": [2570, 4865, 4866, 4867, 49195, 49199, 49196, 49200, 52393, 52392, 49171, 49172, 156, 157, 47, 53],
+                "extensions": extensions,
+                "sni": self.host,
+                "alpn": ["h2", "http/1.1"],
+                "supported_versions": [10794, 772, 771],
+                "groups": [19018, 4588, 29, 23, 24],
+                "signature_algorithms": [1027, 2052, 1025, 1283, 2053, 1281, 2054, 1537],
+                "key_shares": [19018, 4588, 29],
+                "ja3": "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17613-65037,4588-29-23-24,0",
+                "ja3_hash": JA3_HASH,
+                "ja4": JA4,
+                "ja4_r": "t13d1516h2_002f,0035,009c,009d,1301,1302,1303,c013,c014,c02b,c02c,c02f,c030,cca8,cca9_0005,000a,000b,000d,0012,0017,001b,0023,002b,002d,0033,44cd,fe0d,ff01_0403,0804,0401,0503,0805,0501,0806,0601",
+            },
+            "server": {"version": 772, "cipher_suite": 4865, "alpn": alpn, "certificate_der": [BASE64.encode(vec![0x30u8; 612])]},
+            "h2": self.h2.then(|| json!({
+                "settings": H2_SETTINGS,
+                "window_update": H2_WINDOW,
+                "priorities": [],
+                "headers_priority": {"exclusive": true, "depends_on": 0, "weight": 255},
+                "pseudo_order": ["m", "a", "s", "p"],
+                "fingerprint": H2_FINGERPRINT,
+            })),
+            "identity": {"kind": kind, "profile": profile, "why": why},
+        })
+    }
+
+    /// What its event log begins with: the handshake and, on HTTP/2, the connection's own
+    /// frames.
+    fn opening(&self) -> Vec<(u64, Value)> {
+        let at = self.at;
+        let tls = |after: u64, event: &str, fields: Value| {
+            let mut line = json!({"t": stamp(at + after), "kind": "tls", "event": event});
+            if let (Value::Object(line), Value::Object(fields)) = (&mut line, fields) {
+                line.extend(fields);
+            }
+            (at + after, line)
+        };
+        let alpn = if self.h2 { "h2" } else { "http/1.1" };
+        let mut events = vec![
+            tls(0, "client_hello", json!({"dir": "in", "legacy_version": 771, "supported_versions": [10794, 772, 771], "sni": self.host, "alpn": ["h2", "http/1.1"], "ja3": JA3_HASH, "ja4": JA4})),
+            tls(1, "server_hello", json!({"dir": "out", "version": 772, "cipher_suite": 4865, "extensions": [43, 51]})),
+            tls(2, "certificate", json!({"dir": "out", "count": 1, "leaf_bytes": 612})),
+            tls(4, "finished", json!({"version": 772, "cipher_suite": 4865, "alpn": alpn})),
+        ];
+        if self.h2 {
+            let frame = |after: u64, dir: &str, kind: &str, flags: &[&str], length: usize, more: Value| {
+                let mut line = json!({"t": stamp(at + after), "kind": "h2", "dir": dir, "stream": 0, "type": kind, "flags": flags, "length": length});
+                if let (Value::Object(line), Value::Object(more)) = (&mut line, more) {
+                    line.extend(more);
+                }
+                (at + after, line)
+            };
+            events.extend([
+                frame(5, "in", "SETTINGS", &[], 24, json!({"settings": H2_SETTINGS, "ack": false})),
+                frame(5, "in", "WINDOW_UPDATE", &[], 4, json!({"increment": H2_WINDOW})),
+                frame(5, "out", "SETTINGS", &[], 18, json!({"settings": [[3, 100], [4, 1_048_576], [5, 16_384]], "ack": false})),
+                frame(5, "out", "SETTINGS", &["ACK"], 0, json!({"settings": [], "ack": true})),
+                frame(6, "in", "SETTINGS", &["ACK"], 0, json!({"settings": [], "ack": true})),
+            ]);
+        }
+        events
+    }
+}
+
+/// The messages of the canned WebSocket: when, from the client or not, what, and the payload.
+fn socket_frames() -> Vec<(u64, bool, &'static str, Vec<u8>)> {
+    let text = |t: &str| t.as_bytes().to_vec();
+    vec![
+        (12_070, true, "text", text(r#"{"type":"subscribe","channel":"listings","event":5521904}"#)),
+        (12_092, false, "text", text(r#"{"type":"subscribed","channel":"listings","snapshot":{"available":412,"lowest":182.5,"sections":["A","B","C"]}}"#)),
+        (13_510, false, "text", text(r#"{"type":"update","listing":{"id":"l1","row":"12","price":182.5,"left":2},"reason":"held","holder":"another buyer"}"#)),
+        (14_200, false, "binary", font_file(48)),
+        (15_000, true, "ping", Vec::new()),
+        (15_004, false, "pong", Vec::new()),
+        (16_820, false, "text", text(r#"{"type":"update","listing":{"id":"l1","row":"12","price":182.5,"left":0},"reason":"sold"}"#)),
+        (18_400, true, "text", text(r#"{"type":"unsubscribe","channel":"listings"}"#)),
+        (20_340, true, "close", vec![0x03, 0xe8]),
+        (20_346, false, "close", vec![0x03, 0xe8]),
+    ]
 }
 
 /// Writes the canned session into `dir`, which must not hold anything yet.
 pub fn canned(dir: &Path) -> io::Result<()> {
     let session = Session::create(dir)?;
-    // Who the connections belong to, as the proxy says it once it has looked: two programs
-    // on this machine, and a phone it cannot look into.
-    let conn = |id: u64, client: &str, process: Option<(u32, &str)>, host: &str, identity: &str| {
-        json!({"kind": "conn", "conn": id, "client": client,
-            "process": process.map(|(pid, name)| json!({"pid": pid, "name": name, "path": format!("/Applications/{name}.app/Contents/MacOS/{name}")})),
-            "host": host, "ja3": "0f3b6ad1e4f1c0d6a2b1c7e9d8f4a3b2", "ja4": "t13d1516h2_8daaf6152771_02713d6af862",
-            "h2": Value::Null, "identity": identity, "file": format!("tls/{id:06}.txt")})
+    // Lines the core writes from where a scene cannot reach, each with its moment: who the
+    // connections belong to (two programs on this machine, and a phone the proxy cannot
+    // look into), and the WebSocket's opening and end.
+    let mut extra: Vec<(u64, Value)> = CONNECTIONS.iter().map(|conn| (conn.at, conn.line())).collect();
+    // The event log of every connection, and the next stream of each.
+    let mut events: HashMap<u64, Vec<(u64, Value)>> = CONNECTIONS.iter().map(|conn| (conn.id, conn.opening())).collect();
+    let mut streams: HashMap<u64, u32> = HashMap::new();
+    let mut stream = |conn: Option<u64>, h1: bool| {
+        let next = streams.entry(conn.filter(|_| !h1)?).or_insert(1);
+        *next += 2;
+        Some(*next - 2)
     };
-    let mut extra: Vec<(u64, Value)> = vec![
-        (0, conn(1, CHROME, Some((4211, "Google Chrome")), "shop.example.com", "mirrored")),
-        (2_170, conn(2, CHROME_CDN, Some((4211, "Google Chrome")), "cdn.example.net", "mirrored")),
-        (4_290, conn(3, "127.0.0.1:52013", Some((4211, "Google Chrome")), "geo.captcha.example.org", "nearest:chrome_149")),
-        (7_240, conn(4, "127.0.0.1:52041", Some((5120, "curl")), "api.example.org", "plain")),
-        (11_390, conn(5, PHONE, None, "m.example.com", "nearest:safari_ios_18")),
-    ];
 
-    // When each entry began and how long it took, by its number: the core stamps what it
-    // writes with the time it is written at, and a picture should not change with the clock.
-    let mut times: Vec<(u64, Option<u64>)> = Vec::new();
+    // When each entry began, how long it took and how that time was spent, by its number:
+    // the core stamps what it writes with the time it is written at, and a picture should
+    // not change with the clock.
+    let mut times: Vec<(u64, Option<u64>, Option<[f64; 4]>)> = Vec::new();
     for c in &EXCHANGES {
-        finish(session.begin(meta(c.client, c.conn, c.method, c.url, c.h1))?, c)?;
-        times.push((c.at, Some(c.ms)));
+        let at = stream(c.conn, c.h1);
+        let asked = meta(c.client, c.conn, at, c.method, c.url, c.h1);
+        let request = asked.req_headers.clone();
+        let mut x = session.begin(asked)?;
+        if c.method == "POST" {
+            x.request_body(POSTED)?;
+        }
+        let (headers, body) = if c.status == 0 { (Vec::new(), Vec::new()) } else { answer(c) };
+        if let (Some(conn), Some(at)) = (c.conn, at) {
+            frames(c, at, &request, &headers, body.len(), events.entry(conn).or_default());
+        }
+        if c.status == 0 {
+            x.finish(Outcome::Failed("upstream: connection reset by peer".into()))?;
+        } else {
+            x.identity(if c.h1 { "plain" } else { "mirrored" });
+            x.response_head(c.status, headers);
+            x.response_body(&body)?;
+            x.finish(Outcome::Complete)?;
+        }
+        times.push((c.at, Some(c.ms), Some(spent(c))));
     }
     // A connection that is passed through unread, a WebSocket, and an exchange in flight.
     session.tunnel(TunnelRecord {
@@ -228,28 +615,57 @@ pub fn canned(dir: &Path) -> io::Result<()> {
         down_bytes: 317_440,
         ms: 12_400,
     })?;
-    times.push((11_900, Some(12_400)));
-    let mut socket = session.begin(meta(CHROME, Some(1), "GET", "https://live.example.com/socket?room=5521904", true))?;
+    times.push((11_900, Some(12_400), None));
+    let mut socket = session.begin(meta(CHROME_SOCKET, Some(6), None, "GET", "https://live.example.com/socket?room=5521904", true))?;
     socket.identity("mirrored");
     socket.response_head(101, vec![Header::new("upgrade", b"websocket"), Header::new("connection", b"Upgrade")]);
     let socket_seq = socket.seq();
     socket.finish(Outcome::Complete)?;
-    times.push((12_050, Some(8_300)));
-    extra.push((12_060, json!({"kind": "ws", "seq": socket_seq, "event": "open", "extensions": "permessage-deflate"})));
-    extra.push((20_350, json!({"kind": "ws", "seq": socket_seq, "event": "close", "frames_in": 14, "frames_out": 31, "bytes_in": 612, "bytes_out": 9_120, "code": 1000, "reason": ""})));
-    let slow = session.begin(meta(CHROME, Some(1), "GET", "https://shop.example.com/api/checkout/status", false))?;
+    times.push((12_050, Some(8_300), None));
+    let passed = socket_frames();
+    let mut log = String::new();
+    for (at, from_client, opcode, payload) in &passed {
+        let frame = json!({"t": stamp(*at), "dir": if *from_client { "in" } else { "out" }, "opcode": opcode, "fin": true, "rsv1": false,
+            "masked": from_client, "length": payload.len(), "payload_b64": BASE64.encode(payload), "truncated": false});
+        log.push_str(&frame.to_string());
+        log.push('\n');
+    }
+    std::fs::create_dir_all(dir.join("raw/ws"))?;
+    std::fs::write(dir.join(format!("raw/ws/{socket_seq:06}.jsonl")), log)?;
+    let count = |from: bool| passed.iter().filter(|frame| frame.1 == from).count();
+    let bytes = |from: bool| passed.iter().filter(|frame| frame.1 == from).map(|frame| frame.3.len()).sum::<usize>();
+    extra.push((12_060, json!({"kind": "ws", "seq": socket_seq, "event": "open", "extensions": ""})));
+    extra.push((20_350, json!({"kind": "ws", "seq": socket_seq, "event": "close", "frames_in": count(true), "frames_out": count(false), "bytes_in": bytes(true), "bytes_out": bytes(false), "code": 1000, "reason": ""})));
+    let slow = Canned { conn: Some(1), client: CHROME, method: "GET", url: "https://shop.example.com/api/checkout/status", h1: false, status: 0, content_type: "", res_bytes: 0, ms: 0, at: 21_000 };
+    let at = stream(slow.conn, slow.h1);
+    let asked = meta(slow.client, slow.conn, at, slow.method, slow.url, slow.h1);
+    if let Some(at) = at {
+        frames(&slow, at, &asked.req_headers, &[], 0, events.entry(1).or_default());
+    }
     // It never ends: not finished, and not dropped either (which would end it).
-    std::mem::forget(slow);
-    times.push((21_000, None));
+    std::mem::forget(session.begin(asked)?);
+    times.push((21_000, None, None));
     drop(session);
 
+    // What the proxy keeps of each connection: its record, the record as text, its events.
+    std::fs::create_dir_all(dir.join("raw/conn"))?;
+    std::fs::create_dir_all(dir.join("tls"))?;
+    for conn in &CONNECTIONS {
+        let record = conn.record();
+        std::fs::write(dir.join(format!("raw/conn/{:06}.json", conn.id)), serde_json::to_vec_pretty(&record).map_err(io::Error::other)?)?;
+        std::fs::write(dir.join(format!("tls/{:06}.txt", conn.id)), render::connection_text(&record))?;
+        let mut lines = events.remove(&conn.id).unwrap_or_default();
+        lines.sort_by_key(|(at, _)| *at);
+        let log: String = lines.into_iter().map(|(_, line)| line.to_string() + "\n").collect();
+        std::fs::write(dir.join(format!("raw/conn/{:06}.events.jsonl", conn.id)), log)?;
+    }
     restamp(dir, &times, &extra)
 }
 
 /// Writes the index again with scripted times in place of the clock's, and with the lines
-/// the core writes from where a scene cannot reach (connections, WebSockets) in their place.
-fn restamp(dir: &Path, times: &[(u64, Option<u64>)], extra: &[(u64, Value)]) -> io::Result<()> {
-    let stamp = |ms: u64| format!("2026-11-30T10:{:02}:{:02}.{:03}+01:00", 14 + ms / 60_000, ms / 1000 % 60, ms % 1000);
+/// the core writes from where a scene cannot reach (connections, WebSockets) in their
+/// place; and gives every exchange's own record the same times.
+fn restamp(dir: &Path, times: &[(u64, Option<u64>, Option<[f64; 4]>)], extra: &[(u64, Value)]) -> io::Result<()> {
     let path = dir.join("index.jsonl");
     // Each line with the moment it is written at: a beginning when the exchange begins, an
     // end when it ends, a tunnel when it closes.
@@ -257,7 +673,7 @@ fn restamp(dir: &Path, times: &[(u64, Option<u64>)], extra: &[(u64, Value)]) -> 
     for line in std::fs::read_to_string(&path)?.lines() {
         let mut line: Value = serde_json::from_str(line).map_err(io::Error::other)?;
         let seq = line["seq"].as_u64().unwrap_or(0);
-        let Some(&(at, took)) = times.get(seq.wrapping_sub(1) as usize) else { continue };
+        let Some(&(at, took, _)) = times.get(seq.wrapping_sub(1) as usize) else { continue };
         line["t"] = stamp(at).into();
         let written = if line["kind"] == "begin" { at } else { at + took.unwrap_or(0) };
         if line["kind"] != "begin"
@@ -269,5 +685,29 @@ fn restamp(dir: &Path, times: &[(u64, Option<u64>)], extra: &[(u64, Value)]) -> 
     }
     lines.sort_by_key(|(at, _)| *at);
     let index: String = lines.into_iter().map(|(_, line)| line + "\n").collect();
-    std::fs::write(path, index)
+    std::fs::write(path, index)?;
+
+    for (number, &(at, took, spent)) in times.iter().enumerate() {
+        let path = dir.join(format!("raw/{:06}.json", number + 1));
+        // A tunnel has no record of its own.
+        let Ok(record) = std::fs::read_to_string(&path) else { continue };
+        let mut record: Value = serde_json::from_str(&record).map_err(io::Error::other)?;
+        let answered = record["status"].as_u64().unwrap_or(0) != 0;
+        record["start"] = stamp(at).into();
+        record["end"] = took.map(|took| stamp(at + took)).into();
+        record["headers_at"] = Value::Null;
+        record["timings"] = json!({"blocked": 2.0, "dns": null, "connect": null, "tls": null, "send": 0.5, "wait": null, "receive": null});
+        if let Some([blocked, send, wait, receive]) = spent.filter(|_| answered) {
+            record["headers_at"] = stamp(at + (blocked + send + wait) as u64).into();
+            record["timings"] = json!({"blocked": blocked, "dns": null, "connect": null, "tls": null, "send": send, "wait": wait, "receive": receive});
+            // An address of the range kept for examples.
+            record["remote_addr"] = format!("203.0.113.{}:443", 10 + number).into();
+        } else if answered {
+            // The WebSocket: answered at once, and open for as long as it took.
+            record["headers_at"] = stamp(at + 12).into();
+            record["timings"] = json!({"blocked": 2.0, "dns": null, "connect": null, "tls": null, "send": 0.5, "wait": 9.5, "receive": null});
+        }
+        std::fs::write(&path, serde_json::to_vec_pretty(&record).map_err(io::Error::other)?)?;
+    }
+    Ok(())
 }

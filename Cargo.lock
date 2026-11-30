@@ -5301,6 +5301,9 @@ dependencies = [
 name = "geist-window"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "brotli",
+ "flate2",
  "rune",
  "rune-kit",
  "serde",
@@ -5308,6 +5311,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "geist-core",
+ "zstd",
 ]
 
 [[package]]

@@ -13,12 +13,16 @@
 //! session without a window (`--list-scenes` names them).
 
 mod demo;
+mod detail;
 mod feed;
 mod list;
 mod model;
 #[cfg(test)]
 mod model_tests;
 mod theme;
+mod viewers;
+#[cfg(test)]
+mod viewers_tests;
 mod window;
 #[cfg(test)]
 mod window_tests;
@@ -133,7 +137,9 @@ fn setup(s: &mut WinState, waker: Waker) {
     if rune::is_headless() {
         return;
     }
-    *s = open(ARGS.get().unwrap_or(&Args::default()), waker);
+    *s = open(ARGS.get().unwrap_or(&Args::default()), waker.clone());
+    // A page that is made on a worker wakes the window when it is there.
+    s.detail.set_waker(waker);
 }
 
 fn main() {

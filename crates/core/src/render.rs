@@ -133,6 +133,24 @@ fn write_raw_head(out: &mut String, raw: &[u8], method: &str) {
     }
 }
 
+/// The lines of a request head from its bytes as received (`raw/NNNNNN.reqhead`), the
+/// request line among them: spacing and casing as sent, what would not stay on a line or
+/// is not text made visible.
+pub fn head_text(raw: &[u8]) -> String {
+    let mut out = String::new();
+    for line in crate::http1::head_lines(raw) {
+        let _ = writeln!(out, "{}", head_line(line));
+    }
+    out
+}
+
+/// Header fields as lines, `name: value`, in the order and casing they are recorded in.
+pub fn headers_text(headers: &[Header]) -> String {
+    let mut out = String::new();
+    write_headers(&mut out, headers);
+    out
+}
+
 pub(crate) fn write_headers(out: &mut String, headers: &[Header]) {
     for h in headers {
         let _ = writeln!(out, "{}: {}", one_line(&h.name), one_line(&String::from_utf8_lossy(&h.value)));
@@ -243,6 +261,14 @@ fn decode(coding: &str, input: &[u8], limit: usize) -> Option<Vec<u8>> {
         "zstd" => take(zstd::stream::read::Decoder::new(input).ok()?, limit),
         _ => None,
     }
+}
+
+/// What became of a body with a `content-encoding`: the coding by its canonical name, and
+/// up to `limit` bytes of the body with the coding undone, or `None` when it did not decode.
+/// `None` altogether for a coding this cannot undo (and for none).
+pub fn decode_body(content_encoding: Option<&[u8]>, input: &[u8], limit: usize) -> Option<(&'static str, Option<Vec<u8>>)> {
+    let coding = content_encoding.and_then(coding_name)?;
+    Some((coding, decode(coding, input, limit)))
 }
 
 fn write_text(out: &mut String, text: &[u8], whole: bool) {
@@ -490,7 +516,7 @@ fn text_list(values: &serde_json::Value) -> String {
 
 /// `tls/NNNNNN.txt`: a client connection as text, made from its record
 /// (`raw/conn/NNNNNN.json`). What the record does not have is said to be absent.
-pub(crate) fn connection_text(record: &serde_json::Value) -> String {
+pub fn connection_text(record: &serde_json::Value) -> String {
     let text = |v: &serde_json::Value| v.as_str().map(one_line);
     let time = |v: &serde_json::Value| v.as_str().and_then(|t| t.get(11..23)).unwrap_or("-").to_string();
     let conn = record["conn"].as_u64().unwrap_or(0);
