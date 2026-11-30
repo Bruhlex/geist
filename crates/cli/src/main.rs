@@ -102,6 +102,12 @@ enum Command {
         #[command(subcommand)]
         command: CaCommand,
     },
+    /// Open the window: on a session directory, on the proxy that is running, or with a proxy of its own
+    Window {
+        /// Handed to the window as they are: [SESSION_DIR] [--control PATH] [--listen ADDR]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -337,6 +343,7 @@ fn main() -> ExitCode {
         },
         Some(Command::Api { port, sessions }) => done(serve_api(port, &sessions)),
         Some(Command::Ca { command }) => done(ca(command)),
+        Some(Command::Window { args }) => window(&args),
     };
     match result {
         Ok(code) => code,
@@ -685,6 +692,29 @@ const DEFAULT_SOCKS_PORT: u16 = 8889;
 /// `socks` is `None` for no SOCKS5 port, `Some(None)` for one at its default, `Some(Some(_))`
 /// for `--socks`. An address that was given is bound as given, also with `--lan`: only the
 /// defaults move to every interface. Anything but this machine alone needs `--lan`.
+/// The window is a program of its own, `geist-window`, so that this one builds and
+/// runs without the window's toolkit. It lies next to this one.
+const WINDOW_PROGRAM: &str = "geist-window";
+
+/// Becomes the window: the program next to this one, with `args` as they were given.
+fn window(args: &[String]) -> io::Result<ExitCode> {
+    use std::os::unix::process::CommandExt;
+    let program = std::env::current_exe()?.with_file_name(WINDOW_PROGRAM);
+    if !program.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "the window is a program of its own, {WINDOW_PROGRAM}, and it is not where it belongs ({}): \
+                 build it with `cargo build -p geist-window`",
+                program.display()
+            ),
+        ));
+    }
+    // Only comes back when the program could not be started.
+    let failed = std::process::Command::new(&program).args(args).exec();
+    Err(io::Error::new(failed.kind(), format!("{}: {failed}", program.display())))
+}
+
 fn listen_addrs(listen: Option<SocketAddr>, socks: Option<Option<SocketAddr>>, lan: bool) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
     let default = |port: u16| SocketAddr::new(IpAddr::V4(if lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST }), port);
     let listen = listen.unwrap_or_else(|| default(DEFAULT_HTTP_PORT));

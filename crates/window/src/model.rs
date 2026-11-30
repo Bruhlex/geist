@@ -1,0 +1,802 @@
+//! What the window shows of a session, without anything of the toolkit in it: the entries
+//! of the index, the rows of the two views, the filter.
+//!
+//! The model is built from `index.jsonl` and from nothing else, line by line
+//! ([`Model::apply_line`]): [`Model::open`] reads the file, a live run hands over each line
+//! as the proxy writes it (see `feed`). Applying a line twice changes nothing, and a line
+//! never takes back what a later one said, so the file may be read again at any time
+//! ([`Model::heal`]) without the window losing its place.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use geist_core::marks::{self, Marks};
+
+/// The outcome of an exchange that has begun and not ended.
+pub const IN_FLIGHT: &str = "in flight";
+
+/// One exchange or tunnel, as the list shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub seq: u64,
+    /// The client connection it came on, when the session recorded connections.
+    pub conn: Option<u64>,
+    /// The peer, `ip:port`.
+    pub client: String,
+    /// The name of the program that owns the client connection, once known.
+    pub process: Option<String>,
+    /// That program's process id.
+    pub pid: Option<u32>,
+    pub host: String,
+    /// `CONNECT` for a tunnel.
+    pub method: String,
+    pub url: String,
+    /// The URL from its path on; for a tunnel, the host.
+    pub path: String,
+    /// `None` while no response head has come, and for a tunnel.
+    pub status: Option<u16>,
+    /// `HTTP/1.1`, `HTTP/2.0`; `tunnel` for a tunnel.
+    pub proto: String,
+    /// What the site was shown: the connection's identity once it is known (`mirrored`,
+    /// `nearest:chrome_149`, …), until then what the proxy was set to.
+    pub identity: String,
+    /// When it began, as the index tells it (RFC 3339).
+    pub start: String,
+    pub took_ms: Option<u64>,
+    pub req_bytes: u64,
+    pub res_bytes: u64,
+    /// `complete`, `incomplete`, `in flight`, `failed: <why>`; `tunnel: <reason>`.
+    pub outcome: String,
+    /// It was upgraded to a WebSocket and its frames are on record.
+    pub ws: bool,
+    pub in_flight: bool,
+}
+
+impl Entry {
+    /// `h2`, `h1`, or the protocol as recorded when it is neither.
+    pub fn proto_short(&self) -> &str {
+        match self.proto.as_str() {
+            "HTTP/2.0" | "HTTP/2" => "h2",
+            "HTTP/1.1" | "HTTP/1.0" => "h1",
+            other => other,
+        }
+    }
+
+    /// It did not go well: an error status, or it failed.
+    pub fn is_error(&self) -> bool {
+        self.status.is_some_and(|status| status >= 400) || self.outcome.starts_with("failed")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum View {
+    /// Client, then host, then the exchanges.
+    Structure,
+    /// In the order they began.
+    #[default]
+    Sequence,
+}
+
+/// One line of the list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Row {
+    Client { key: String, label: String, count: usize, open: bool },
+    Host { key: String, host: String, count: usize, open: bool },
+    Entry { seq: u64, depth: u8 },
+}
+
+/// One term of a filter.
+#[derive(Debug, Clone, PartialEq)]
+enum Test {
+    /// In method, URL, status or process.
+    Text(String),
+    Host(String),
+    Status(u16),
+    /// `4xx`: the hundreds digit.
+    StatusClass(u16),
+    Method(String),
+    Proto(String),
+    Bookmarked,
+    Struck,
+    Ws,
+    Error,
+}
+
+/// What the filter field says: terms separated by spaces, all of which must hold.
+///
+/// A bare term is looked for in method, URL, status and process, whatever the case.
+/// `host:`, `status:` (`403`, or a class as `4xx`), `method:`, `proto:` (`h1`, `h2`) and
+/// `is:bookmarked|struck|ws|error` look at one thing; a `-` before a term turns it round.
+/// A word with a colon that is none of these is a bare term (URLs have colons).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Filter {
+    /// Each with whether it is negated.
+    terms: Vec<(Test, bool)>,
+}
+
+impl Filter {
+    pub fn parse(text: &str) -> Filter {
+        let mut terms = Vec::new();
+        for word in text.split_whitespace() {
+            let (negated, word) = match word.strip_prefix('-') {
+                Some(rest) if !rest.is_empty() => (true, rest),
+                _ => (false, word),
+            };
+            // As the entries are kept for this: ASCII letters whatever their case, anything
+            // else as it is written.
+            let lower = word.to_ascii_lowercase();
+            let test = match lower.split_once(':') {
+                Some(("host", value)) if !value.is_empty() => Test::Host(value.to_string()),
+                Some(("method", value)) if !value.is_empty() => Test::Method(value.to_string()),
+                Some(("proto", value)) if !value.is_empty() => Test::Proto(value.to_string()),
+                Some(("status", value)) => match status_test(value) {
+                    Some(test) => test,
+                    None => Test::Text(lower),
+                },
+                Some(("is", "bookmarked")) => Test::Bookmarked,
+                Some(("is", "struck")) => Test::Struck,
+                Some(("is", "ws")) => Test::Ws,
+                Some(("is", "error")) => Test::Error,
+                _ => Test::Text(lower),
+            };
+            terms.push((test, negated));
+        }
+        Filter { terms }
+    }
+
+    /// Nothing is asked for: everything passes.
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    fn holds(&self, slot: &Slot, marks: &Marks) -> bool {
+        let e = &slot.entry;
+        self.terms.iter().all(|(test, negated)| {
+            let holds = match test {
+                Test::Text(text) => slot.hay.contains(text.as_str()),
+                Test::Host(host) => contains_ignoring_case(&e.host, host),
+                Test::Status(status) => e.status == Some(*status),
+                Test::StatusClass(class) => e.status.is_some_and(|status| status / 100 == *class),
+                Test::Method(method) => e.method.eq_ignore_ascii_case(method),
+                Test::Proto(proto) => e.proto_short() == proto || contains_ignoring_case(&e.proto, proto),
+                Test::Bookmarked => marks.entries.get(&e.seq).is_some_and(|mark| mark.bookmark),
+                Test::Struck => marks.entries.get(&e.seq).is_some_and(|mark| mark.strike),
+                Test::Ws => e.ws,
+                Test::Error => e.is_error(),
+            };
+            holds != *negated
+        })
+    }
+}
+
+/// `403` or `4xx`.
+fn status_test(value: &str) -> Option<Test> {
+    if let Some(class) = value.strip_suffix("xx") {
+        return class.parse().ok().filter(|class| (1..=5).contains(class)).map(Test::StatusClass);
+    }
+    value.parse().ok().map(Test::Status)
+}
+
+/// `needle` is lower case already.
+fn contains_ignoring_case(text: &str, needle: &str) -> bool {
+    text.to_ascii_lowercase().contains(needle)
+}
+
+/// A line of `index.jsonl`, of whatever kind: only what the model reads of it.
+#[derive(Deserialize)]
+struct Line<'a> {
+    #[serde(borrow)]
+    kind: Cow<'a, str>,
+    seq: Option<u64>,
+    #[serde(borrow)]
+    t: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    client: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    host: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    method: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    url: Option<Cow<'a, str>>,
+    status: Option<u16>,
+    ms: Option<u64>,
+    req_bytes: Option<u64>,
+    res_bytes: Option<u64>,
+    #[serde(borrow)]
+    proto: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    upstream: Option<Cow<'a, str>>,
+    conn: Option<u64>,
+    #[serde(borrow)]
+    err: Option<Cow<'a, str>>,
+    #[serde(default)]
+    incomplete: bool,
+    // A tunnel's.
+    #[serde(borrow)]
+    reason: Option<Cow<'a, str>>,
+    up_bytes: Option<u64>,
+    down_bytes: Option<u64>,
+    // A connection's.
+    process: Option<ProcessOf<'a>>,
+    #[serde(borrow)]
+    identity: Option<Cow<'a, str>>,
+    // A WebSocket's (`open`, `close`), and the recording switch's.
+    #[serde(borrow)]
+    event: Option<Cow<'a, str>>,
+    on: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ProcessOf<'a> {
+    pid: u32,
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+}
+
+/// Reads the line of an exchange or a tunnel as the core writes it, several times faster
+/// than a JSON parser does: the keys in the order they are written, nothing nested, no
+/// escape in any string. `None` for every line that is not so (a quote or a backslash in
+/// a URL, a brace anywhere, another kind of line, keys in another order): such a line is
+/// read as JSON. Both ways give the same.
+///
+/// This is what lets a session of a hundred thousand exchanges open in well under a
+/// second in a build that is not optimised.
+fn flat(line: &str) -> Option<Line<'_>> {
+    // With no backslash in the line no string holds a quote, and with one brace at
+    // either end there is one object: every `"key":` at the cursor is a key.
+    let inner = line.strip_prefix('{')?.strip_suffix('}')?;
+    // (Looked for one at a time: that is the search the standard library has fast.)
+    if inner.find('\\').is_some() || inner.find('{').is_some() || inner.find('}').is_some() {
+        return None;
+    }
+    let mut fields = Fields { rest: inner };
+    let seq = fields.number("\"seq\":")?;
+    let t = fields.text(",\"t\":\"")?;
+    let kind = fields.text(",\"kind\":\"")?;
+    let client = fields.text(",\"client\":\"")?;
+    let host = fields.text(",\"host\":\"")?;
+    let mut line = Line {
+        kind: Cow::Borrowed(kind),
+        seq: Some(seq),
+        t: Some(Cow::Borrowed(t)),
+        client: Some(Cow::Borrowed(client)),
+        host: Some(Cow::Borrowed(host)),
+        method: None,
+        url: None,
+        status: None,
+        ms: None,
+        req_bytes: None,
+        res_bytes: None,
+        proto: None,
+        upstream: None,
+        conn: None,
+        err: None,
+        incomplete: false,
+        reason: None,
+        up_bytes: None,
+        down_bytes: None,
+        process: None,
+        identity: None,
+        event: None,
+        on: None,
+    };
+    match kind {
+        "begin" | "http" => {
+            if kind == "http" {
+                fields.text(",\"role\":\"")?;
+            }
+            line.method = Some(Cow::Borrowed(fields.text(",\"method\":\"")?));
+            line.url = Some(Cow::Borrowed(fields.text(",\"url\":\"")?));
+            if kind == "http" {
+                line.status = Some(u16::try_from(fields.number(",\"status\":")?).ok()?);
+                line.ms = Some(fields.number(",\"ms\":")?);
+                line.req_bytes = Some(fields.number(",\"req_bytes\":")?);
+                line.res_bytes = Some(fields.number(",\"res_bytes\":")?);
+            }
+            line.proto = Some(Cow::Borrowed(fields.text(",\"proto\":\"")?));
+            line.upstream = Some(Cow::Borrowed(fields.text(",\"upstream\":\"")?));
+            line.conn = fields.number(",\"conn\":");
+            let _ = fields.number(",\"stream\":");
+            if kind == "http" {
+                fields.text(",\"file\":\"")?;
+            }
+            fields.text(",\"raw\":\"")?;
+            line.err = fields.text(",\"err\":\"").map(Cow::Borrowed);
+            line.incomplete = fields.rest == ",\"incomplete\":true";
+            // Anything else after these is something this reader does not know.
+            (line.incomplete || fields.rest.is_empty()).then_some(line)
+        }
+        "tunnel" => {
+            line.reason = Some(Cow::Borrowed(fields.text(",\"reason\":\"")?));
+            line.conn = fields.number(",\"conn\":");
+            line.up_bytes = Some(fields.number(",\"up_bytes\":")?);
+            line.down_bytes = Some(fields.number(",\"down_bytes\":")?);
+            line.ms = Some(fields.number(",\"ms\":")?);
+            let _ = fields.text(",\"via\":\"");
+            fields.rest.is_empty().then_some(line)
+        }
+        _ => None,
+    }
+}
+
+/// What is left of a line being read by [`flat`].
+struct Fields<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Fields<'a> {
+    /// The string after `key` (which ends with the string's opening quote), when `key` is
+    /// what comes next.
+    fn text(&mut self, key: &str) -> Option<&'a str> {
+        let rest = self.rest.strip_prefix(key)?;
+        let end = rest.find('"')?;
+        self.rest = &rest[end + 1..];
+        Some(&rest[..end])
+    }
+
+    /// The number after `key`, when `key` is what comes next.
+    fn number(&mut self, key: &str) -> Option<u64> {
+        let rest = self.rest.strip_prefix(key)?;
+        let end = rest.as_bytes().iter().position(|byte| !byte.is_ascii_digit()).unwrap_or(rest.len());
+        let number = rest[..end].parse().ok()?;
+        self.rest = &rest[end..];
+        Some(number)
+    }
+}
+
+/// What a `conn` line told about a client connection.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Conn {
+    process: Option<(u32, String)>,
+    identity: Option<String>,
+    /// The program's place in `Model::groups`, when the program is known.
+    group: Option<u32>,
+}
+
+/// An entry and what is kept beside it to answer quickly.
+#[derive(Debug, Clone)]
+struct Slot {
+    entry: Entry,
+    /// Method, URL, status and process with ASCII letters in lower case: what a bare filter
+    /// term is looked for in.
+    hay: String,
+    /// What the structure view files it under, as a place in `Model::groups`: the program,
+    /// or the client's address.
+    group: u32,
+}
+
+/// What a bare filter term is looked for in.
+fn hay_of(e: &Entry) -> String {
+    let process = e.process.as_deref().unwrap_or_default();
+    let mut hay = String::with_capacity(e.method.len() + e.url.len() + process.len() + 6);
+    hay.push_str(&e.method);
+    hay.push(' ');
+    hay.push_str(&e.url);
+    if let Some(status) = e.status {
+        hay.push(' ');
+        hay.push_str(&status.to_string());
+    }
+    if !process.is_empty() {
+        hay.push(' ');
+        hay.push_str(process);
+    }
+    hay.make_ascii_lowercase();
+    hay
+}
+
+/// `ip:port` without the port; `[::1]:50000` gives `::1`.
+fn address_of(client: &str) -> &str {
+    match client.rsplit_once(':') {
+        Some((address, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            address.strip_prefix('[').and_then(|a| a.strip_suffix(']')).unwrap_or(address)
+        }
+        _ => client,
+    }
+}
+
+/// The URL from its path on.
+fn path_of(url: &str) -> &str {
+    let rest = match url.find("://") {
+        Some(at) => &url[at + 3..],
+        None => return url,
+    };
+    match rest.find(['/', '?']) {
+        Some(at) => &rest[at..],
+        None => "/",
+    }
+}
+
+/// The number of the exchange whose beginning `line` is, told from how the core writes
+/// such a line (`{"seq":N,"t":"…","kind":"begin",…`) without reading the rest of it. A
+/// beginning written any other way is not recognised here and is read like every line.
+fn beginning(line: &str) -> Option<u64> {
+    let rest = line.strip_prefix("{\"seq\":")?;
+    let (seq, rest) = rest.split_once(',')?;
+    let rest = rest.strip_prefix("\"t\":\"")?;
+    let (_, rest) = rest.split_once('"')?;
+    rest.starts_with(",\"kind\":\"begin\",").then(|| seq.parse().ok())?
+}
+
+pub struct Model {
+    dir: PathBuf,
+    /// In `seq` order.
+    slots: Vec<Slot>,
+    conns: HashMap<u64, Conn>,
+    /// The exchanges of connections whose line has not come yet, by connection: what that
+    /// line will have to be told to.
+    unnamed: HashMap<u64, Vec<u64>>,
+    /// The clients the structure view groups by, in the order they were first seen: a
+    /// program as `Name (pid N)`, anything else by its address without the port.
+    groups: Vec<String>,
+    group_at: HashMap<String, u32>,
+    /// The exchanges a `ws` line was seen for: such a line can come before the model has
+    /// the exchange.
+    ws: HashSet<u64>,
+    /// The nodes of the structure view that are folded away, by their row's key.
+    closed: HashSet<String>,
+    /// Everything up to this number is hidden ([`Model::clear`]).
+    cleared: u64,
+    marks: Marks,
+    version: u64,
+    stopped: bool,
+    recording: bool,
+}
+
+impl Model {
+    /// No session: nothing to show, and nothing on the disk behind it.
+    pub fn empty() -> Model {
+        Model {
+            dir: PathBuf::new(),
+            slots: Vec::new(),
+            conns: HashMap::new(),
+            unnamed: HashMap::new(),
+            groups: Vec::new(),
+            group_at: HashMap::new(),
+            ws: HashSet::new(),
+            closed: HashSet::new(),
+            cleared: 0,
+            marks: Marks::default(),
+            version: 0,
+            stopped: false,
+            recording: true,
+        }
+    }
+
+    /// The session in `dir` as its index tells it now. The directory may still be being
+    /// recorded into: a last line cut short is left for the next reading.
+    pub fn open(dir: &Path) -> io::Result<Model> {
+        let mut model = Model { dir: dir.to_path_buf(), ..Model::empty() };
+        model.heal()?;
+        model.marks = marks::load(dir);
+        Ok(model)
+    }
+
+    /// Reads the index from the disk again and applies every line of it: what the feed
+    /// could not deliver is there. What is folded, cleared and marked stays as it is.
+    pub fn heal(&mut self) -> io::Result<()> {
+        let index = std::fs::read(self.dir.join("index.jsonl"))
+            .map_err(|e| io::Error::new(e.kind(), format!("{} is not a session: index.jsonl: {e}", self.dir.display())))?;
+        // Without its end the last line is one the proxy is in the middle of writing.
+        let whole = index.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+        let index = String::from_utf8_lossy(&index[..whole]);
+        // Most lines of a session are an exchange's beginning followed, somewhere, by its
+        // end, which says everything the beginning said. The beginnings are therefore set
+        // aside unread, and only those are read whose exchange has no end in the file.
+        let mut beginnings: Vec<(u64, &str)> = Vec::new();
+        for line in index.lines() {
+            match beginning(line) {
+                Some(seq) => beginnings.push((seq, line)),
+                None => self.apply_line(line),
+            }
+        }
+        for (seq, line) in beginnings {
+            if self.position(seq).is_err() {
+                self.apply_line(line);
+            }
+        }
+        self.version += 1;
+        Ok(())
+    }
+
+    /// The session's directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// One line of the index, as the proxy wrote it. A line that cannot be read, or of a
+    /// kind this version does not know, changes nothing.
+    pub fn apply_line(&mut self, index_line: &str) {
+        let line = match flat(index_line) {
+            Some(line) => line,
+            None => match serde_json::from_str::<Line>(index_line) {
+                Ok(line) => line,
+                Err(_) => return,
+            },
+        };
+        match &*line.kind {
+            "begin" | "http" | "tunnel" => self.apply_entry(&line),
+            "conn" => self.apply_conn(&line),
+            // `open` or `close`: either says the exchange is a WebSocket.
+            "ws" if line.event.is_some() => {
+                let Some(seq) = line.seq else { return };
+                if self.ws.insert(seq)
+                    && let Ok(at) = self.position(seq)
+                {
+                    self.slots[at].entry.ws = true;
+                    self.version += 1;
+                }
+            }
+            "recording" => {
+                if let Some(on) = line.on
+                    && self.recording != on
+                {
+                    self.recording = on;
+                    self.version += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn position(&self, seq: u64) -> Result<usize, usize> {
+        // New entries nearly always come at the end.
+        match self.slots.last() {
+            Some(last) if last.entry.seq < seq => Err(self.slots.len()),
+            Some(last) if last.entry.seq == seq => Ok(self.slots.len() - 1),
+            _ => self.slots.binary_search_by_key(&seq, |slot| slot.entry.seq),
+        }
+    }
+
+    /// The place of a client in `groups`, made when it is new.
+    fn group(&mut self, label: &str) -> u32 {
+        if let Some(&at) = self.group_at.get(label) {
+            return at;
+        }
+        let at = self.groups.len() as u32;
+        self.groups.push(label.to_string());
+        self.group_at.insert(label.to_string(), at);
+        at
+    }
+
+    fn apply_entry(&mut self, line: &Line) {
+        let Some(seq) = line.seq else { return };
+        let at = self.position(seq);
+        let begin = line.kind == "begin";
+        if let Ok(at) = at
+            && (begin || !self.slots[at].entry.in_flight)
+        {
+            // A beginning never takes back an end, and an end is said once: this line
+            // has been applied before.
+            return;
+        }
+        let text = |value: &Option<Cow<str>>| value.as_deref().unwrap_or_default().to_string();
+        let tunnel = line.kind == "tunnel";
+        let host = text(&line.host);
+        let url = if tunnel { host.clone() } else { text(&line.url) };
+        let known = line.conn.and_then(|conn| self.conns.get(&conn));
+        let process = known.and_then(|conn| conn.process.as_ref());
+        let entry = Entry {
+            seq,
+            conn: line.conn,
+            client: text(&line.client),
+            process: process.map(|(_, name)| name.clone()),
+            pid: process.map(|(pid, _)| *pid),
+            path: if tunnel { host.clone() } else { path_of(&url).to_string() },
+            host,
+            method: if tunnel { "CONNECT".to_string() } else { text(&line.method) },
+            url,
+            status: line.status.filter(|status| *status != 0),
+            proto: if tunnel { "tunnel".to_string() } else { text(&line.proto) },
+            identity: known.and_then(|conn| conn.identity.clone()).unwrap_or_else(|| text(&line.upstream)),
+            start: text(&line.t),
+            took_ms: line.ms,
+            req_bytes: if tunnel { line.up_bytes } else { line.req_bytes }.unwrap_or(0),
+            res_bytes: if tunnel { line.down_bytes } else { line.res_bytes }.unwrap_or(0),
+            outcome: match (&line.err, begin, tunnel) {
+                (_, true, _) => IN_FLIGHT.to_string(),
+                (_, _, true) => format!("tunnel: {}", line.reason.as_deref().unwrap_or_default()),
+                (Some(err), _, _) => format!("failed: {err}"),
+                (None, _, _) if line.incomplete => "incomplete".to_string(),
+                (None, _, _) => "complete".to_string(),
+            },
+            ws: self.ws.contains(&seq),
+            in_flight: begin,
+        };
+        let (named, group) = (known.is_some(), known.and_then(|conn| conn.group));
+        let group = match group {
+            Some(group) => group,
+            // One program's connections come from many ports, a phone's too: the address
+            // without its port is what they have in common.
+            None => self.group(address_of(&entry.client)),
+        };
+        if !named
+            && at.is_err()
+            && let Some(conn) = entry.conn
+        {
+            self.unnamed.entry(conn).or_default().push(seq);
+        }
+        let slot = Slot { hay: hay_of(&entry), entry, group };
+        match at {
+            Ok(at) => self.slots[at] = slot,
+            Err(at) => self.slots.insert(at, slot),
+        }
+        self.version += 1;
+    }
+
+    /// A connection's line can come after the first exchanges of the connection: the
+    /// program that owns it is looked up beside the traffic, not before it.
+    fn apply_conn(&mut self, line: &Line) {
+        let Some(id) = line.conn else { return };
+        let process = line.process.as_ref().map(|process| (process.pid, process.name.to_string()));
+        let conn = Conn {
+            group: process.as_ref().map(|(pid, name)| self.group(&format!("{name} (pid {pid})"))),
+            process,
+            identity: line.identity.as_ref().map(|identity| identity.to_string()),
+        };
+        let seqs: Vec<u64> = match self.conns.get(&id) {
+            // Said before.
+            Some(known) if *known == conn => return,
+            // Said before and differently: every exchange of the connection is told.
+            Some(_) => self.slots.iter().filter(|slot| slot.entry.conn == Some(id)).map(|slot| slot.entry.seq).collect(),
+            None => self.unnamed.remove(&id).unwrap_or_default(),
+        };
+        for seq in seqs {
+            let Ok(at) = self.position(seq) else { continue };
+            let slot = &mut self.slots[at];
+            if let Some((pid, name)) = &conn.process {
+                slot.entry.process = Some(name.clone());
+                slot.entry.pid = Some(*pid);
+            }
+            if let Some(identity) = &conn.identity {
+                slot.entry.identity = identity.clone();
+            }
+            if let Some(group) = conn.group {
+                slot.group = group;
+            }
+            slot.hay = hay_of(&slot.entry);
+        }
+        self.conns.insert(id, conn);
+        self.version += 1;
+    }
+
+    /// Changes whenever anything the views are built from does.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn entry(&self, seq: u64) -> Option<&Entry> {
+        self.position(seq).ok().map(|at| &self.slots[at].entry)
+    }
+
+    /// What is not hidden by [`Model::clear`].
+    fn visible(&self) -> &[Slot] {
+        let from = self.slots.partition_point(|slot| slot.entry.seq <= self.cleared);
+        &self.slots[from..]
+    }
+
+    /// How many entries there are to show before any filter.
+    pub fn len(&self) -> usize {
+        self.visible().len()
+    }
+
+    /// The lines of the list.
+    pub fn rows(&self, view: View, filter: &Filter) -> Vec<Row> {
+        let shown = self.visible().iter().filter(|slot| filter.is_empty() || filter.holds(slot, &self.marks));
+        match view {
+            View::Sequence => shown.map(|slot| Row::Entry { seq: slot.entry.seq, depth: 0 }).collect(),
+            View::Structure => self.structure(shown),
+        }
+    }
+
+    /// Clients and, under each, hosts, both in the order they are first seen among what is
+    /// shown; under a host its exchanges in order.
+    fn structure<'a>(&self, shown: impl Iterator<Item = &'a Slot>) -> Vec<Row> {
+        struct Host<'a> {
+            name: &'a str,
+            seqs: Vec<u64>,
+        }
+        struct Client<'a> {
+            group: u32,
+            hosts: Vec<Host<'a>>,
+            host_at: HashMap<&'a str, usize>,
+        }
+        let mut clients: Vec<Client> = Vec::new();
+        let mut client_at: Vec<Option<usize>> = vec![None; self.groups.len()];
+        for slot in shown {
+            let c = *client_at[slot.group as usize].get_or_insert_with(|| {
+                clients.push(Client { group: slot.group, hosts: Vec::new(), host_at: HashMap::new() });
+                clients.len() - 1
+            });
+            let client = &mut clients[c];
+            let h = *client.host_at.entry(slot.entry.host.as_str()).or_insert_with(|| {
+                client.hosts.push(Host { name: &slot.entry.host, seqs: Vec::new() });
+                client.hosts.len() - 1
+            });
+            client.hosts[h].seqs.push(slot.entry.seq);
+        }
+
+        let mut rows = Vec::new();
+        for client in &clients {
+            let label = &self.groups[client.group as usize];
+            let key = format!("client:{label}");
+            let open = !self.closed.contains(&key);
+            let count = client.hosts.iter().map(|host| host.seqs.len()).sum();
+            rows.push(Row::Client { key, label: label.clone(), count, open });
+            if !open {
+                continue;
+            }
+            for host in &client.hosts {
+                let key = format!("host:{label}/{}", host.name);
+                let open = !self.closed.contains(&key);
+                rows.push(Row::Host { key, host: host.name.to_string(), count: host.seqs.len(), open });
+                if open {
+                    rows.extend(host.seqs.iter().map(|&seq| Row::Entry { seq, depth: 2 }));
+                }
+            }
+        }
+        rows
+    }
+
+    /// Folds a node of the structure view away, or brings it back. `key` is its row's.
+    pub fn toggle(&mut self, key: &str) {
+        if !self.closed.remove(key) {
+            self.closed.insert(key.to_string());
+        }
+        self.version += 1;
+    }
+
+    /// Hides everything recorded so far. Nothing is deleted: the session's files stay, and
+    /// opening the session again shows it all.
+    pub fn clear(&mut self) {
+        self.cleared = self.slots.last().map_or(self.cleared, |slot| slot.entry.seq);
+        self.version += 1;
+    }
+
+    pub fn marks(&self) -> &Marks {
+        &self.marks
+    }
+
+    /// Reads `marks.json` again: the command line may have changed it.
+    pub fn reload_marks(&mut self) {
+        if !self.dir.as_os_str().is_empty() {
+            self.set_marks(marks::load(&self.dir));
+        }
+    }
+
+    /// The marks as they now are in `marks.json`, from whoever has just written them.
+    pub fn set_marks(&mut self, marks: Marks) {
+        // The rows depend on what is said about the exchanges (a filter may ask for the
+        // bookmarked ones), not on which of them are selected.
+        if marks.entries != self.marks.entries {
+            self.version += 1;
+        }
+        self.marks = marks;
+    }
+
+    /// The proxy that recorded this session is no longer feeding it.
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub fn set_stopped(&mut self) {
+        if !self.stopped {
+            self.stopped = true;
+            self.version += 1;
+        }
+    }
+
+    /// Whether the proxy records what begins now, as the index last said.
+    pub fn recording(&self) -> bool {
+        self.recording
+    }
+}
+
+/// Whether `line` is read without the JSON parser. For the tests: that way of reading
+/// must be the one in use, and must give what the other gives.
+#[cfg(test)]
+pub fn reads_fast(line: &str) -> bool {
+    flat(line).is_some()
+}

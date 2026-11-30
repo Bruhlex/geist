@@ -1014,3 +1014,45 @@ fn record_switches_recording_of_a_running_proxy_off_and_on() {
     let out = geist(&["record", "off", "--control", tmp.path().join("nobody.sock").to_str().unwrap()]);
     assert!(!out.status.success() && stderr(&out).contains("no proxy answers"), "{out:?}");
 }
+
+/// A copy of the binary in a directory of its own, where what lies next to it is the test's.
+fn geist_alone(dir: &Path) -> PathBuf {
+    let copy = dir.join("geist");
+    std::fs::copy(env!("CARGO_BIN_EXE_geist"), &copy).unwrap();
+    copy
+}
+
+#[test]
+fn window_starts_the_program_next_to_it_with_the_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let geist = geist_alone(tmp.path());
+    // A stand-in for the window: it says what it was given and how it was called.
+    let window = tmp.path().join("geist-window");
+    std::fs::write(&window, "#!/bin/sh\necho \"window: $# arguments\"\nfor a in \"$@\"; do echo \"[$a]\"; done\nexit 7\n").unwrap();
+    std::fs::set_permissions(&window, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = Command::new(&geist).args(["window", "/some/session dir", "--control", "/tmp/x.sock", "--scene", "proxy-empty", "--snap", "out.png"]).output().unwrap();
+    assert_eq!(
+        stdout(&out),
+        "window: 7 arguments\n[/some/session dir]\n[--control]\n[/tmp/x.sock]\n[--scene]\n[proxy-empty]\n[--snap]\n[out.png]\n",
+        "{out:?}"
+    );
+    assert_eq!(out.status.code(), Some(7), "the window's exit code is the command's");
+
+    let bare = Command::new(&geist).arg("window").output().unwrap();
+    assert_eq!(stdout(&bare), "window: 0 arguments\n", "{bare:?}");
+}
+
+#[test]
+fn window_without_its_program_says_where_it_should_be() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geist = geist_alone(tmp.path());
+    let out = Command::new(&geist).args(["window", "--scene", "proxy-empty"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let said = stderr(&out);
+    assert!(said.contains("geist-window") && said.contains("cargo build -p geist-window"), "{said}");
+    // The directory it looked in, as the system names it.
+    assert!(said.contains(tmp.path().canonicalize().unwrap().to_str().unwrap()) || said.contains(tmp.path().to_str().unwrap()), "{said}");
+}

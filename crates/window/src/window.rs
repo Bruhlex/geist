@@ -1,0 +1,645 @@
+//! The window: its state and its frame — the toolbar, the list on the left, the selected
+//! exchange on the right, the status line.
+//!
+//! Everything it shows comes from the model, and the model from the session's index: a
+//! live run is followed through the feed, a recorded one is read from its directory. What
+//! the window changes it changes as the command line would: recording through the proxy's
+//! control socket, marks and selection through `marks.json`.
+
+use std::cell::{Cell, RefCell};
+use std::io;
+use std::path::Path;
+use std::rc::Rc;
+
+use rune::{Align, Color, Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, Mods, Side, TextEdit, Tx, col, el, row, text, text_input};
+use serde_json::json;
+use geist_core::{RunningProxy, control, marks, session};
+
+use crate::feed::{self, Feed, Source};
+use crate::list::{self, LIST_W, ROW_H};
+use crate::model::{Entry, Filter, Model, Row, View};
+use crate::theme::{self, Ui, font, mono, tool_button};
+
+/// The tabs of the detail pane.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Tab {
+    #[default]
+    Overview,
+    Request,
+    Response,
+    Cookies,
+    Tls,
+    Http2,
+    WebSocket,
+    Timing,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 8] = [Tab::Overview, Tab::Request, Tab::Response, Tab::Cookies, Tab::Tls, Tab::Http2, Tab::WebSocket, Tab::Timing];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Overview => "Overview",
+            Tab::Request => "Request",
+            Tab::Response => "Response",
+            Tab::Cookies => "Cookies",
+            Tab::Tls => "TLS",
+            Tab::Http2 => "HTTP/2",
+            Tab::WebSocket => "WebSocket",
+            Tab::Timing => "Timing",
+        }
+    }
+}
+
+/// Where what the window shows comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Origin {
+    /// Nothing is open.
+    #[default]
+    None,
+    /// A session directory, read and not recorded into by anyone the window knows of.
+    Session,
+    /// A proxy somebody else started, followed through its control socket.
+    Attached,
+    /// The window's own proxy.
+    Own,
+}
+
+/// What the window knows beside the session itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    pub origin: Origin,
+    /// Where the proxy listens for HTTP, `127.0.0.1:8888`. Empty without a proxy.
+    pub address: String,
+    /// The Data API of the run, `http://127.0.0.1:7777`, when it has one.
+    pub api: Option<String>,
+    /// Whether this program has pointed the system's proxy settings at the proxy.
+    pub system_proxy: bool,
+    /// The last thing that went wrong, for the status line. Empty when nothing did.
+    pub error: String,
+}
+
+/// What the recording light says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunState {
+    Recording,
+    /// The proxy forwards and records nothing that begins now.
+    Paused,
+    /// The proxy has stopped or gone away; the session is still there to read.
+    Stopped,
+    /// A session that is only read.
+    ReadOnly,
+    /// Nothing is open.
+    Idle,
+}
+
+impl RunState {
+    pub fn label(self) -> &'static str {
+        match self {
+            RunState::Recording => "Recording",
+            RunState::Paused => "Paused",
+            RunState::Stopped => "Stopped",
+            RunState::ReadOnly => "Session",
+            RunState::Idle => "No session",
+        }
+    }
+}
+
+/// What the cached rows of the list were built from.
+type RowsKey = (u64, View, String);
+
+pub struct WinState {
+    pub model: Model,
+    /// Before `runtime`: the window's own proxy is stopped, on the runtime, before that goes.
+    pub feed: Feed,
+    pub view: View,
+    pub filter: TextEdit,
+    pub selected: Option<u64>,
+    pub tab: Tab,
+    pub status: Status,
+    /// The toolbar's menu is open.
+    pub menu: bool,
+    /// The list's scroll offset and the height of what it shows, as the list last reported
+    /// them: what a key needs to know to keep the selection in sight.
+    pub scroll: Rc<Cell<[f32; 2]>>,
+    // What the list was last built from and what came out, so that a render with nothing
+    // new — and there are many — does not build it again.
+    rows_cache: RefCell<Option<(RowsKey, Rc<Vec<Row>>)>>,
+    /// When `marks.json` was last looked at.
+    marks_read: f64,
+    /// The runtime the window's own proxy runs on.
+    _runtime: Option<tokio::runtime::Runtime>,
+    /// The temporary directory of a scene's canned session, kept for as long as it is shown.
+    pub scene: Option<tempfile::TempDir>,
+}
+
+impl Default for WinState {
+    fn default() -> Self {
+        WinState {
+            model: Model::empty(),
+            feed: Feed::start(Source::Closed, || {}),
+            // In the order things happened: what a run reads like. The tree is a click away.
+            view: View::Sequence,
+            filter: TextEdit::new(""),
+            selected: None,
+            tab: Tab::default(),
+            status: Status::default(),
+            menu: false,
+            scroll: Rc::new(Cell::new([0.0, 0.0])),
+            rows_cache: RefCell::new(None),
+            marks_read: 0.0,
+            _runtime: None,
+            scene: None,
+        }
+    }
+}
+
+impl WinState {
+    /// A session directory, to read.
+    pub fn of_session(dir: &Path) -> io::Result<WinState> {
+        // Said by the core in its own words when `dir` is no session.
+        session::Session::open(dir)?;
+        Ok(WinState { model: Model::open(dir)?, status: Status { origin: Origin::Session, ..Status::default() }, ..WinState::default() })
+    }
+
+    /// The proxy that answers on `control`: its session, followed as it is recorded.
+    pub fn attached(control: &Path, waker: impl Fn() + Send + 'static) -> io::Result<WinState> {
+        let status = control::request(control, "status")?;
+        let text = |key: &str| status.get(key).and_then(|value| value.as_str()).map(str::to_string);
+        let dir = text("session").ok_or_else(|| io::Error::other(format!("the proxy on {} did not say where it records: {status}", control.display())))?;
+        // Attached before the directory is read: what is written between the two is in
+        // both, and a line said twice changes nothing.
+        let feed = Feed::start(Source::Attached { control: control.to_path_buf() }, waker);
+        Ok(WinState {
+            model: Model::open(Path::new(&dir))?,
+            feed,
+            status: Status { origin: Origin::Attached, address: text("http").unwrap_or_default(), api: text("api"), ..Status::default() },
+            ..WinState::default()
+        })
+    }
+
+    /// The window's own proxy, which runs on `runtime` and stops with the window.
+    pub fn own(running: RunningProxy, runtime: tokio::runtime::Runtime, waker: impl Fn() + Send + 'static) -> io::Result<WinState> {
+        let dir = running.session().dir().to_path_buf();
+        let status = Status {
+            origin: Origin::Own,
+            address: running.http_addr().to_string(),
+            api: running.api_addr().map(|addr| format!("http://{addr}")),
+            ..Status::default()
+        };
+        let feed = Feed::start(Source::Own(running), waker);
+        Ok(WinState { model: Model::open(&dir)?, feed, status, _runtime: Some(runtime), ..WinState::default() })
+    }
+
+    /// A window with nothing in it but the reason.
+    pub fn failed(error: String) -> WinState {
+        WinState { status: Status { error, ..Status::default() }, ..WinState::default() }
+    }
+
+    /// Shows the session in `dir` instead of what is shown now. A proxy that was followed
+    /// is let go of; the window's own is stopped. A directory that is no session leaves
+    /// everything as it is and is said in the status line.
+    pub fn open_session(&mut self, dir: &Path) {
+        self.menu = false;
+        match WinState::of_session(dir) {
+            Ok(opened) => *self = WinState { view: self.view, scroll: self.scroll.clone(), ..opened },
+            Err(e) => self.status.error = e.to_string(),
+        }
+    }
+
+    pub fn run_state(&self) -> RunState {
+        match self.status.origin {
+            Origin::None => RunState::Idle,
+            Origin::Session => RunState::ReadOnly,
+            Origin::Attached | Origin::Own if self.model.stopped() => RunState::Stopped,
+            Origin::Attached | Origin::Own if self.model.recording() => RunState::Recording,
+            Origin::Attached | Origin::Own => RunState::Paused,
+        }
+    }
+
+    /// Pause and resume: tells the proxy to stop or start recording, as `geist
+    /// record off|on` does, and shows what it answered.
+    pub fn toggle_recording(&mut self) {
+        let on = match self.run_state() {
+            RunState::Recording => false,
+            RunState::Paused => true,
+            RunState::Stopped | RunState::ReadOnly | RunState::Idle => {
+                self.status.error = "no proxy is running here: there is nothing to pause".into();
+                return;
+            }
+        };
+        let Some(control) = self.feed.control() else {
+            self.status.error = "this proxy has no control socket: it cannot be paused from here".into();
+            return;
+        };
+        match control::request_json(control, &json!({"cmd": "record", "on": on})) {
+            Ok(reply) if reply["ok"] == true => {
+                // What the index is about to say; said twice, it changes nothing.
+                let now = reply["recording"].as_bool().unwrap_or(on);
+                self.model.apply_line(&json!({"kind": "recording", "on": now}).to_string());
+                self.status.error.clear();
+            }
+            Ok(reply) => self.status.error = format!("the proxy did not switch recording: {}", reply["error"].as_str().unwrap_or("no reason given")),
+            Err(e) => self.status.error = e.to_string(),
+        }
+    }
+
+    /// Selects an exchange, or nothing, and writes that to `marks.json`: the Data API's
+    /// `?selected` is what is selected here.
+    pub fn select(&mut self, seq: Option<u64>) {
+        if seq.is_some_and(|seq| self.model.entry(seq).is_none()) || self.selected == seq {
+            return;
+        }
+        self.selected = seq;
+        // Nothing is open: there is no session to write it to.
+        if self.model.dir().as_os_str().is_empty() {
+            return;
+        }
+        let selection: Vec<u64> = seq.into_iter().collect();
+        match marks::update(self.model.dir(), |marks| marks.selection = selection) {
+            Ok(marks) => self.model.set_marks(marks),
+            Err(e) => self.status.error = format!("the selection could not be written to marks.json: {e}"),
+        }
+    }
+
+    /// Hides everything recorded so far. No file is deleted.
+    pub fn clear(&mut self) {
+        self.select(None);
+        self.model.clear();
+    }
+
+    /// The lines of the list, built once for each state of what they depend on.
+    pub fn rows(&self) -> Rc<Vec<Row>> {
+        let key: RowsKey = (self.model.version(), self.view, self.filter.text.to_string());
+        if let Some((have, rows)) = self.rows_cache.borrow().as_ref()
+            && *have == key
+        {
+            return rows.clone();
+        }
+        let rows = Rc::new(self.model.rows(self.view, &Filter::parse(&key.2)));
+        *self.rows_cache.borrow_mut() = Some((key, rows.clone()));
+        rows
+    }
+
+    /// How many exchanges the list shows, and how many there are.
+    pub fn shown(&self) -> (usize, usize) {
+        // What the filter leaves, whether or not a folded node hides it: a client's line
+        // counts what is under it.
+        let shown = match self.view {
+            View::Sequence => self.rows().len(),
+            View::Structure => self.rows().iter().map(|row| if let Row::Client { count, .. } = row { *count } else { 0 }).sum(),
+        };
+        (shown, self.model.len())
+    }
+
+    /// Which line of the list the selected exchange is on, when it is on one.
+    pub fn selected_row(&self) -> Option<usize> {
+        let selected = self.selected?;
+        self.rows().iter().position(|row| matches!(row, Row::Entry { seq, .. } if *seq == selected))
+    }
+
+    /// Takes what the feed has. True when something changed.
+    pub fn pump(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(event) = self.feed.poll() {
+            feed::apply(&mut self.model, event);
+            changed = true;
+        }
+        changed
+    }
+
+    /// A key nobody else wanted. Up and down move the selection through the rows the list
+    /// shows; true when the key was the list's.
+    pub fn key(&mut self, event: &KeyEvent) -> bool {
+        if event.mods != Mods::default() {
+            return false;
+        }
+        let down = match event.key {
+            Key::Down => true,
+            Key::Up => false,
+            _ => return false,
+        };
+        let rows = self.rows();
+        let entries = || rows.iter().filter_map(|row| if let Row::Entry { seq, .. } = row { Some(*seq) } else { None });
+        let next = match (self.selected, self.selected_row()) {
+            // From its line to the next line that is an exchange.
+            (Some(_), Some(at)) => {
+                let seq_of = |row: &Row| if let Row::Entry { seq, .. } = row { Some(*seq) } else { None };
+                if down { rows[at + 1..].iter().find_map(seq_of) } else { rows[..at].iter().rev().find_map(seq_of) }
+            }
+            // The selected one is not shown (filtered out, folded away): from where it
+            // would be to the nearest one that is.
+            (Some(selected), None) => {
+                if down {
+                    entries().find(|seq| *seq > selected).or_else(|| entries().last())
+                } else {
+                    entries().filter(|seq| *seq < selected).last().or_else(|| entries().next())
+                }
+            }
+            (None, _) => {
+                if down {
+                    entries().next()
+                } else {
+                    entries().last()
+                }
+            }
+        };
+        if let Some(next) = next {
+            self.select(Some(next));
+        }
+        true
+    }
+}
+
+/// Where the list must scroll to so that line `row` is in sight, when it is not: just far
+/// enough, to the top for a line above, to the bottom for one below.
+pub fn scroll_for(row: usize, row_height: f32, offset: f32, viewport: f32) -> Option<f32> {
+    if viewport <= 0.0 {
+        return None;
+    }
+    let top = row as f32 * row_height;
+    if top < offset {
+        Some(top)
+    } else if top + row_height > offset + viewport {
+        Some(top + row_height - viewport)
+    } else {
+        None
+    }
+}
+
+pub fn size_label(bytes: u64) -> String {
+    match bytes {
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
+        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+    }
+}
+
+pub fn duration_label(ms: u64) -> String {
+    match ms {
+        ms if ms < 1000 => format!("{ms} ms"),
+        ms if ms < 10_000 => format!("{:.2} s", ms as f64 / 1000.0),
+        ms if ms < 60_000 => format!("{:.1} s", ms as f64 / 1000.0),
+        ms => format!("{} min {} s", ms / 60_000, ms / 1000 % 60),
+    }
+}
+
+/// The line under the URL: how it went and how it travelled,
+/// `200 · 182 ms · 1.2 KB · h2 · mirrored`.
+pub fn summary(e: &Entry, stopped: bool) -> String {
+    let mut parts = Vec::new();
+    parts.push(match e.status {
+        _ if e.in_flight && stopped => "unfinished: the proxy stopped first".to_string(),
+        _ if e.in_flight => "in flight".to_string(),
+        Some(status) if !e.outcome.starts_with("failed") => status.to_string(),
+        Some(status) => format!("{status} · {}", e.outcome),
+        None => e.outcome.clone(),
+    });
+    if let Some(ms) = e.took_ms {
+        parts.push(duration_label(ms));
+    }
+    if e.res_bytes > 0 {
+        parts.push(size_label(e.res_bytes));
+    }
+    if e.proto != "tunnel" && !e.proto.is_empty() {
+        parts.push(e.proto_short().to_string());
+    }
+    if !e.identity.is_empty() {
+        parts.push(e.identity.clone());
+    }
+    if e.outcome == "incomplete" {
+        parts.push("incomplete".to_string());
+    }
+    if e.ws {
+        parts.push("WebSocket".to_string());
+    }
+    parts.join(" · ")
+}
+
+/// The ink of an exchange's status: how it went, at a glance.
+pub fn outcome_ink(ui: &Ui, e: &Entry) -> Color {
+    match e.status {
+        _ if e.outcome.starts_with("failed") => ui.accent_red,
+        Some(status) if status >= 500 => ui.accent_red,
+        Some(status) if status >= 400 => ui.accent_amber,
+        Some(status) if status >= 300 => ui.accent_blue,
+        Some(_) => ui.accent_green,
+        None => ui.text_muted,
+    }
+}
+
+// ── The frame ───────────────────────────────────────────────────────────────────────────────
+
+/// Called at the start of every frame.
+pub fn poll(s: &mut WinState, clock: f64, tx: &mut Tx) -> bool {
+    let mut changed = s.pump();
+    if rune::is_headless() {
+        return changed;
+    }
+    // The marks are the command line's to change too; a look now and then is enough.
+    if clock - s.marks_read >= 1.0 {
+        s.marks_read = clock;
+        let before = s.model.version();
+        s.model.reload_marks();
+        changed |= s.model.version() != before;
+        tx.wake_after(std::time::Duration::from_secs(1));
+    }
+    changed
+}
+
+pub fn on_key(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.key(event) {
+        return false;
+    }
+    let [offset, viewport] = s.scroll.get();
+    if let Some(y) = s.selected_row().and_then(|row| scroll_for(row, ROW_H, offset, viewport)) {
+        tx.scroll_to_y(list::SCROLL_KEY, y);
+    }
+    true
+}
+
+pub fn view(s: &WinState, _: &mut Cx<WinState>) -> El {
+    let ui = Rc::new(Ui::new());
+    let mut layer = Vec::new();
+    let panes = row().w_full().grow(1.0).min_h(0.0)
+        .child(col().w(LIST_W).h_full().child(list::list(s, &ui)))
+        .child(el().w(1.0).h_full().fill(ui.border))
+        .child(detail(s, &ui));
+    let base = col().w_full().h_full().fill(ui.bg_primary)
+        .child(toolbar(s, &ui, &mut layer))
+        .child(panes)
+        .child(status_line(s, &ui));
+    rune_kit::root(base, layer)
+}
+
+/// The recording light: what the proxy is doing, and a press to pause or resume it.
+fn light(s: &WinState, ui: &Ui) -> El {
+    let state = s.run_state();
+    let dot = match state {
+        RunState::Recording => ui.accent_red,
+        RunState::Paused => ui.accent_amber,
+        RunState::Stopped | RunState::ReadOnly | RunState::Idle => ui.text_muted,
+    };
+    let live = matches!(state, RunState::Recording | RunState::Paused);
+    let mut button = row().key("record").h(26.0).px(10.0).gap(7.0).center_y().radius(5.0)
+        .fill(if state == RunState::Recording { dot.alpha(0.16) } else { ui.bg_tertiary })
+        .border(1.0, if state == RunState::Recording { dot } else { ui.border })
+        .role("button").label(state.label()).no_window_drag()
+        .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+        .child(text(state.label()).font(font(500.0, 12.0, 16.0)).color(ui.text_primary));
+    if live {
+        button = button.hover(theme::ink().alpha(0.05)).cursor(Cursor::Pointer)
+            .help(if state == RunState::Recording { "Pause recording" } else { "Resume recording" })
+            .on_press(|s: &mut WinState| s.toggle_recording());
+    }
+    button
+}
+
+/// One half of the switch between the two views.
+fn segment(ui: &Ui, label: &str, view: View, active: bool, first: bool) -> El {
+    el().h(26.0).px(11.0).center()
+        .corners(if first { [5.0, 0.0, 0.0, 5.0] } else { [0.0, 5.0, 5.0, 0.0] })
+        .fill(if active { ui.accent_blue.alpha(0.22) } else { ui.bg_tertiary })
+        .border(1.0, if active { ui.accent_blue } else { ui.border })
+        .hover(theme::ink().alpha(0.05))
+        .cursor(Cursor::Pointer).role("tab").label(label).no_window_drag()
+        .on_press(move |s: &mut WinState| s.view = view)
+        .child(text(label).font(font(500.0, 12.0, 16.0)).color(if active { theme::ink() } else { ui.text_primary }))
+}
+
+fn toolbar(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
+    let state = s.run_state();
+    let mut left = row().gap(10.0).center_y().child(light(s, ui));
+    if !s.status.address.is_empty() {
+        // Where to point a program: a press copies it.
+        left = left.child(el().key("address").h(26.0).px(6.0).center().radius(5.0).hover(theme::ink().alpha(0.05))
+            .cursor(Cursor::Pointer).role("button").label("Copy the proxy's address").help("Copy the proxy's address").no_window_drag()
+            .on_press_tx(|s: &mut WinState, tx: &mut Tx| tx.copy(s.status.address.clone()))
+            .child(text(s.status.address.clone()).font(mono(12.0)).color(if state == RunState::Stopped { ui.text_muted } else { ui.text_primary })));
+    }
+    let views = row().center_y()
+        .child(segment(ui, "Structure", View::Structure, s.view == View::Structure, true))
+        .child(segment(ui, "Sequence", View::Sequence, s.view == View::Sequence, false).ml(-1.0));
+
+    let filter = row().key("filter").w(300.0).h(28.0).px(10.0).center_y().radius(5.0).no_window_drag()
+        .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue)
+        .child(text_input(&s.filter, font(400.0, 12.5, 18.0)).single_line().grow(1.0).min_w(0.0).h(18.0)
+            .cursor(Cursor::Text)
+            .color(theme::ink()).placeholder("Filter: cart  host:example.com  -status:4xx", ui.text_muted).label("Filter")
+            .on_edit(|s: &mut WinState| &mut s.filter));
+
+    let live = matches!(state, RunState::Recording | RunState::Paused);
+    let mut pause = tool_button(ui, if state == RunState::Paused { "Resume" } else { "Pause" }, state == RunState::Paused).key("pause");
+    pause = if live { pause.on_press(|s: &mut WinState| s.toggle_recording()) } else { pause.opacity(0.4).disabled(true) };
+
+    if s.menu {
+        layer.push(menu(s, ui));
+    }
+    // The window's own buttons sit over the left end of this bar on macOS, so it starts
+    // clear of them; the bar is also what the window is dragged by.
+    let lead = if cfg!(target_os = "macos") { 84.0 } else { 12.0 };
+    row().key("toolbar").w_full().h(44.0).pl(lead).pr(12.0).gap(12.0).center_y().window_drag()
+        .fill(ui.bg_secondary).border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
+        .child(left)
+        .child(views)
+        .child(el().grow(1.0))
+        .child(filter)
+        .child(pause)
+        .child(tool_button(ui, "Clear", false).key("clear").help("Hide what was recorded so far; no file is deleted")
+            .on_press(|s: &mut WinState| s.clear()))
+        .child(tool_button(ui, "Menu ▾", s.menu).key(MENU_KEY).on_press(|s: &mut WinState| s.menu = !s.menu))
+}
+
+const MENU_KEY: &str = "menu";
+
+/// One line of the menu. `action` is `None` for a line that cannot be chosen now.
+fn menu_item(ui: &Ui, label: &str, note: &str, enabled: bool) -> El {
+    let mut item = row().w_full().h(30.0).px(12.0).gap(16.0).center_y().radius(4.0)
+        .child(text(label).font(font(500.0, 12.5, 16.0)).color(if enabled { ui.text_primary } else { ui.text_muted.alpha(0.6) }).grow(1.0));
+    if !note.is_empty() {
+        item = item.child(text(note).font(font(400.0, 11.5, 14.0)).color(ui.text_muted.alpha(if enabled { 1.0 } else { 0.6 })));
+    }
+    if enabled { item.hover(theme::ink().alpha(0.06)).cursor(Cursor::Pointer).role("menuitem").label(label) } else { item.disabled(true) }
+}
+
+/// The toolbar's menu, open under its button.
+fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
+    let api = s.status.api.clone();
+    let open = menu_item(ui, "Open session…", "", true).on_press_tx(|s: &mut WinState, tx: &mut Tx| {
+        s.menu = false;
+        let options = FileDialogOptions { title: "Open a session directory".into(), directory: Some(session::default_sessions_dir()), ..FileDialogOptions::default() };
+        tx.open_folder(options, |s: &mut WinState, picked: FileDialogResult, _: &mut Tx| match picked {
+            Ok(Some(dir)) => s.open_session(&dir),
+            Ok(None) => {}
+            Err(e) => s.status.error = format!("the folder dialog could not be shown: {e}"),
+        });
+    });
+    // Switching it is the command line's until the window learns to (`system-proxy on|off`).
+    let system = menu_item(ui, "System proxy", if s.status.system_proxy { "on" } else { "off" }, false);
+    let copy = match api {
+        Some(api) => menu_item(ui, "Copy Data API address", &api.clone(), true).on_press_tx(move |s: &mut WinState, tx: &mut Tx| {
+            s.menu = false;
+            tx.copy(api.clone());
+        }),
+        None => menu_item(ui, "Copy Data API address", "not running", false),
+    };
+    col().key("menu-list").w(330.0).padding(5.0).radius(6.0)
+        .fill(ui.bg_elevated).border(1.0, ui.border_subtle).hit()
+        .shadow(8.0, 24.0, Color::BLACK.alpha(0.35))
+        .anchored(MENU_KEY, Side::Bottom, Align::End, 4.0)
+        .role("menu").label("Menu")
+        .transition(rune::Transition::none())
+        .modal(true, |s: &mut WinState| s.menu = false)
+        .child(open)
+        .child(system)
+        .child(copy)
+}
+
+/// The right-hand pane: the selected exchange. Its tabs are filled by the viewers.
+fn detail(s: &WinState, ui: &Rc<Ui>) -> El {
+    let Some(e) = s.selected.and_then(|seq| s.model.entry(seq)) else {
+        return el().grow(1.0).min_w(0.0).h_full().center()
+            .child(text("Select an exchange to see it in full.").font(font(400.0, 13.0, 18.0)).color(ui.text_muted));
+    };
+    let mut tabs = row().w_full().gap(4.0).flex_wrap();
+    for tab in Tab::ALL {
+        tabs = tabs.child(tool_button(ui, tab.title(), s.tab == tab).on_press(move |s: &mut WinState| s.tab = tab));
+    }
+    let head = col().key("detail-head").w_full().px(14.0).py(10.0).gap(8.0).border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
+        .child(text(format!("{} {}", e.method, e.url)).font(mono(12.5)).color(ui.text_primary).wrap_anywhere().selectable(true))
+        .child(text(summary(e, s.model.stopped())).font(font(500.0, 12.0, 16.0)).color(outcome_ink(ui, e)).selectable(true))
+        .child(tabs);
+    col().grow(1.0).min_w(0.0).h_full()
+        .child(head)
+        .child(el().key("detail-body").w_full().grow(1.0).min_h(0.0))
+}
+
+fn status_line(s: &WinState, ui: &Rc<Ui>) -> El {
+    let (shown, total) = s.shown();
+    let counts = match (shown, total) {
+        (_, 0) => "No exchanges".to_string(),
+        (shown, total) if shown == total => format!("{total} exchange{}", if total == 1 { "" } else { "s" }),
+        (shown, total) => format!("{shown} of {total} shown"),
+    };
+    let small = |t: String, ink: Color| text(t).font(font(400.0, 11.5, 14.0)).color(ink);
+    let mut line = row().key("status").w_full().h(26.0).px(12.0).gap(14.0).center_y()
+        .fill(ui.bg_secondary).border_sides([1.0, 0.0, 0.0, 0.0], ui.border)
+        .child(small(counts, ui.text_muted));
+    if s.run_state() == RunState::Stopped {
+        line = line.child(small("proxy stopped".into(), ui.accent_amber));
+    }
+    if !s.status.error.is_empty() {
+        line = line.child(small(s.status.error.clone(), ui.accent_red).truncate().min_w(0.0));
+    }
+    line = line.child(el().grow(1.0));
+    if !s.model.dir().as_os_str().is_empty() {
+        // Where the session is, for whoever wants its files: a press copies the path.
+        let dir = s.model.dir().to_path_buf();
+        let name = dir.file_name().map_or(String::new(), |name| name.to_string_lossy().into_owned());
+        line = line.child(el().key("session-dir").h(20.0).px(6.0).center().radius(4.0).hover(theme::ink().alpha(0.05))
+            .cursor(Cursor::Pointer).role("button").label("Copy the session's path").help("Copy the session's path")
+            .on_press_tx(move |_: &mut WinState, tx: &mut Tx| tx.copy(dir.to_string_lossy().into_owned()))
+            .child(small(name, ui.text_muted)));
+    }
+    line.child(small(format!("System proxy {}", if s.status.system_proxy { "on" } else { "off" }), ui.text_muted))
+}

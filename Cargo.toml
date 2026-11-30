@@ -1,7 +1,7 @@
 # Geist: its own repository, sharing no code with the sibling app or its Go engine.
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/cli", "crates/fingerprint"]
+members = ["crates/core", "crates/cli", "crates/fingerprint", "crates/window"]
 
 [workspace.package]
 version = "0.1.0"
@@ -45,6 +45,9 @@ zstd = "0.13"
 tempfile = "3"
 # macOS only: libproc, to name the process that owns a client connection.
 libc = "0.2"
+# The window's toolkit, at the revision the sibling app uses. Only crates/window links it.
+rune = { git = "https://github.com/anomalyco/rune", rev = "73bf4e5b540a1998ee8b13ed3f3bf5b471f7a156" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "73bf4e5b540a1998ee8b13ed3f3bf5b471f7a156", default-features = false }
 # Fingerprints only: JA4 is a truncated SHA-256, JA3 an MD5.
 sha2 = "0.10"
 md-5 = "0.10"
@@ -56,3 +59,52 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Rune's own packages are built optimised even in a debug build: unoptimised, its layout,
+# text and paint take most of every frame of a long list. By name, not with "*": that would
+# rebuild BoringSSL and everything else. The last four are the forks Rune's repository carries.
+[profile.dev.package.rune]
+opt-level = 3
+[profile.dev.package.rune-core]
+opt-level = 3
+[profile.dev.package.rune-edit]
+opt-level = 3
+[profile.dev.package.rune-gpu]
+opt-level = 3
+[profile.dev.package.rune-image]
+opt-level = 3
+[profile.dev.package.rune-kit]
+opt-level = 3
+[profile.dev.package.rune-media]
+opt-level = 3
+[profile.dev.package.rune-motion]
+opt-level = 3
+[profile.dev.package.rune-spell]
+opt-level = 3
+[profile.dev.package.rune-staging]
+opt-level = 3
+[profile.dev.package.rune-taffy]
+opt-level = 3
+[profile.dev.package.rune-text]
+opt-level = 3
+[profile.dev.package.rune-tiny-skia-path]
+opt-level = 3
+[profile.dev.package.parley_engine]
+opt-level = 3
+[profile.dev.package.naga]
+opt-level = 3
+[profile.dev.package.wgpu-hal]
+opt-level = 3
+[profile.dev.package.winit]
+opt-level = 3
+
+# Cargo does not inherit patches from a dependency; keep these at the same rev as rune.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "73bf4e5b540a1998ee8b13ed3f3bf5b471f7a156" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "73bf4e5b540a1998ee8b13ed3f3bf5b471f7a156" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "73bf4e5b540a1998ee8b13ed3f3bf5b471f7a156" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "73bf4e5b540a1998ee8b13ed3f3bf5b471f7a156" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "73bf4e5b540a1998ee8b13ed3f3bf5b471f7a156" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "73bf4e5b540a1998ee8b13ed3f3bf5b471f7a156" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "73bf4e5b540a1998ee8b13ed3f3bf5b471f7a156" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "73bf4e5b540a1998ee8b13ed3f3bf5b471f7a156" }

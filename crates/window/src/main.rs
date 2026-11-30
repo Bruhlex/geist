@@ -1,0 +1,195 @@
+//! `geist-window`: the window of Geist.
+//!
+//! ```text
+//! geist-window [SESSION_DIR] [--control PATH] [--listen ADDR]
+//! ```
+//!
+//! With a session directory it shows that session, read-only. Without one it follows the
+//! proxy that is running (the one whose control socket answers: `--control`, or the default
+//! socket of the port in `--listen`, or of port 8888), and when none is, it starts one of
+//! its own with the defaults of `geist run`, which stops when the window closes.
+//!
+//! The flags of the toolkit come on top: `--scene NAME --snap out.png` renders a canned
+//! session without a window (`--list-scenes` names them).
+
+mod demo;
+mod feed;
+mod list;
+mod model;
+#[cfg(test)]
+mod model_tests;
+mod theme;
+mod window;
+#[cfg(test)]
+mod window_tests;
+
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use rune::{App, AppSpec, Waker};
+use geist_core::upstream::UpstreamConfig;
+use geist_core::{Config, Control, Limits, LocalTargets, Probe, Proxy, control, default_config_dir, session};
+
+use window::WinState;
+
+/// Where `geist run` listens unless told otherwise.
+const DEFAULT_HTTP: &str = "127.0.0.1:8888";
+const DEFAULT_SOCKS_PORT: u16 = 8889;
+
+const USAGE: &str = "usage: geist-window [SESSION_DIR] [--control PATH] [--listen ADDR]";
+
+/// What the command line asks for, beside the toolkit's own flags.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Args {
+    /// A session directory to show, read-only.
+    session: Option<PathBuf>,
+    /// The control socket of the proxy to follow.
+    control: Option<PathBuf>,
+    /// Where the proxy listens: the one to follow, or the window's own.
+    listen: Option<SocketAddr>,
+}
+
+impl Args {
+    fn parse(args: &[String]) -> Result<Args, String> {
+        let mut parsed = Args::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+                _ => (arg.as_str(), None),
+            };
+            let mut value = || inline.clone().or_else(|| args.next().cloned()).ok_or_else(|| format!("{flag} needs a value\n{USAGE}"));
+            match flag {
+                "--control" => parsed.control = Some(PathBuf::from(value()?)),
+                "--listen" => {
+                    let value = value()?;
+                    parsed.listen = Some(value.parse().map_err(|_| format!("--listen {value}: not an address like 127.0.0.1:8888\n{USAGE}"))?);
+                }
+                flag if flag.starts_with('-') => return Err(format!("{flag}: no such option\n{USAGE}")),
+                dir if parsed.session.is_none() => parsed.session = Some(PathBuf::from(dir)),
+                extra => return Err(format!("{extra}: one session directory at a time\n{USAGE}")),
+            }
+        }
+        if parsed.session.is_some() && (parsed.control.is_some() || parsed.listen.is_some()) {
+            return Err(format!("a session directory is only read: --control and --listen say which proxy to follow, and go without one\n{USAGE}"));
+        }
+        if let Some(listen) = parsed.listen
+            && !listen.ip().is_loopback()
+        {
+            // As `run` has it: a proxy that reads TLS is opened to the network on purpose,
+            // and the window has no `--lan`.
+            return Err(format!("--listen {listen} is reachable from other machines: start that proxy with `geist run --lan` and attach the window to it"));
+        }
+        Ok(parsed)
+    }
+}
+
+static ARGS: OnceLock<Args> = OnceLock::new();
+
+/// A proxy of the window's own, with the defaults of `geist run`.
+fn own_proxy(args: &Args, waker: Waker) -> io::Result<WinState> {
+    let listen = args.listen.unwrap_or_else(|| DEFAULT_HTTP.parse().expect("the default address"));
+    let cfg = Config {
+        listen,
+        // `run` listens for SOCKS5 beside HTTP. Beside another port than the default one,
+        // the system picks the port.
+        socks: Some(SocketAddr::new(listen.ip(), if args.listen.is_some() { 0 } else { DEFAULT_SOCKS_PORT })),
+        ca_dir: default_config_dir(),
+        session_dir: session::new_session_dir(),
+        upstream: UpstreamConfig { connect_timeout: Duration::from_secs(30), ..UpstreamConfig::default() },
+        passthrough: Vec::new(),
+        focus: Vec::new(),
+        probe: Probe::Rustls,
+        control: args.control.clone().map_or(Control::PerPort, Control::At),
+        limits: Limits::default(),
+        local_targets: LocalTargets::FromLoopbackOnly,
+        api: None,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let running = runtime.block_on(Proxy::start(cfg))?;
+    WinState::own(running, runtime, move || waker())
+}
+
+/// What the window opens with.
+fn open(args: &Args, waker: Waker) -> WinState {
+    if let Some(dir) = &args.session {
+        return WinState::of_session(dir).unwrap_or_else(|e| WinState::failed(e.to_string()));
+    }
+    let port = args.listen.map_or(8888, |listen| listen.port());
+    let control = args.control.clone().unwrap_or_else(|| control::default_control_path(port));
+    // A proxy that answers there is followed; only when none does is one started.
+    if control::request(&control, "status").is_ok() {
+        let wake = waker.clone();
+        return WinState::attached(&control, move || wake()).unwrap_or_else(|e| WinState::failed(e.to_string()));
+    }
+    own_proxy(args, waker).unwrap_or_else(|e| WinState::failed(format!("the proxy could not be started: {e}")))
+}
+
+fn setup(s: &mut WinState, waker: Waker) {
+    // A headless render shows a scene's canned session: no proxy, nothing of the user's.
+    if rune::is_headless() {
+        return;
+    }
+    *s = open(ARGS.get().unwrap_or(&Args::default()), waker);
+}
+
+fn main() {
+    // While the process still has one thread: later the time zone cannot be asked for, and
+    // a proxy of the window's own names its session by the local time.
+    session::remember_local_offset();
+    match Args::parse(rune::extra_args()) {
+        Ok(args) => {
+            let _ = ARGS.set(args);
+        }
+        Err(why) => {
+            eprintln!("geist-window: {why}");
+            std::process::exit(2);
+        }
+    }
+    let spec = AppSpec::<WinState> {
+        min_size: Some((1100.0, 480.0)),
+        fonts: theme::FONTS,
+        families: theme::FAMILIES,
+        setup: Some(setup),
+        poll: Some(window::poll),
+        on_key: Some(window::on_key),
+        scenes: demo::SCENES,
+        ..AppSpec::new("Geist", (1360.0, 820.0), WinState::default, window::view)
+    };
+    App::new(spec).run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        Args::parse(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn arguments_say_what_to_open() {
+        assert_eq!(parse(&[]), Ok(Args::default()));
+        assert_eq!(parse(&["/tmp/a session"]), Ok(Args { session: Some("/tmp/a session".into()), ..Args::default() }));
+        assert_eq!(
+            parse(&["--control", "/tmp/x.sock", "--listen", "127.0.0.1:9000"]),
+            Ok(Args { session: None, control: Some("/tmp/x.sock".into()), listen: Some("127.0.0.1:9000".parse().unwrap()) })
+        );
+        assert_eq!(parse(&["--listen=[::1]:9000"]).unwrap().listen, Some("[::1]:9000".parse().unwrap()));
+        for (wrong, says) in [
+            (&["--control"][..], "--control needs a value"),
+            (&["--listen", "8888"], "not an address"),
+            (&["--lan"], "--lan: no such option"),
+            (&["a", "b"], "one session directory at a time"),
+            (&["a", "--control", "/tmp/x.sock"], "a session directory is only read"),
+            (&["--listen", "0.0.0.0:8888"], "reachable from other machines"),
+            (&["--listen", "192.168.1.5:8888"], "reachable from other machines"),
+        ] {
+            let said = parse(wrong).expect_err(&format!("{wrong:?} was taken"));
+            assert!(said.contains(says), "{wrong:?}: {said}");
+        }
+    }
+}
