@@ -522,6 +522,7 @@ pub fn test_config(dir: &std::path::Path) -> Config {
         bridge: None,
         rules: None,
         breakpoint_timeout: None,
+        wireguard: None,
     }
 }
 
@@ -698,6 +699,16 @@ pub async fn tls_connect<IO: AsyncRead + AsyncWrite + Unpin>(
     server_name: &str,
     alpn: &[&str],
 ) -> std::io::Result<tokio_rustls::client::TlsStream<IO>> {
+    tls_connect_as(io, roots_pem, server_name, alpn, true).await
+}
+
+async fn tls_connect_as<IO: AsyncRead + AsyncWrite + Unpin>(
+    io: IO,
+    roots_pem: &str,
+    server_name: &str,
+    alpn: &[&str],
+    sni: bool,
+) -> std::io::Result<tokio_rustls::client::TlsStream<IO>> {
     use tokio_rustls::rustls::pki_types::pem::PemObject;
     use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
@@ -711,8 +722,21 @@ pub async fn tls_connect<IO: AsyncRead + AsyncWrite + Unpin>(
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
+    config.enable_sni = sni;
     let name = ServerName::try_from(server_name.to_string()).unwrap();
     tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, io).await
+}
+
+/// [`tls_connect`] by a client that names no server in its ClientHello and still checks
+/// the certificate against `server_name`: an old client, or an app with a TLS stack of
+/// its own.
+pub async fn tls_connect_without_sni<IO: AsyncRead + AsyncWrite + Unpin>(
+    io: IO,
+    roots_pem: &str,
+    server_name: &str,
+    alpn: &[&str],
+) -> std::io::Result<tokio_rustls::client::TlsStream<IO>> {
+    tls_connect_as(io, roots_pem, server_name, alpn, false).await
 }
 
 /// A `wreq` client, as a program pointed at the proxy: every request goes through

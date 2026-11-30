@@ -36,6 +36,10 @@ http-body.workspace = true
 # Only to give the iOS profile of a CA the same identifiers every time (caserve).
 sha2.workspace = true
 geist-fingerprint = { path = "../fingerprint" }
+# WireGuard capture: see the workspace manifest.
+boringtun.workspace = true
+smoltcp.workspace = true
+qrcode.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
@@ -44,3 +48,5 @@ libc.workspace = true
 tempfile.workspace = true
 # The test client and test origin for HTTP/2; the proxy's own side is `h2srv`.
 h2.workspace = true
+# Reads back the QR codes `qr` draws (tests/qr.rs).
+rqrr.workspace = true

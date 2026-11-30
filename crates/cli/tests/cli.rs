@@ -1710,3 +1710,193 @@ fn map_rules_are_added_listed_and_removed() {
     let shown = stdout(&geist(&["show", run.session.to_str().unwrap(), "5"]));
     assert!(shown.contains(&format!("\nGET http://{site}/api/items?x=1\n")) && shown.contains(&format!("\nGET http://{other}/v2/items?x=1\n")), "{shown}");
 }
+
+/// Reads the one QR code in a greyscale picture, as a phone's camera would (`rqrr`: a
+/// decoder that is neither this program's nor its encoder's).
+fn qr_decode(width: usize, height: usize, luma: impl Fn(usize, usize) -> u8) -> String {
+    let mut image = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| luma(x, y));
+    let grids = image.detect_grids();
+    assert_eq!(grids.len(), 1, "the decoder found {} codes", grids.len());
+    grids[0].decode().expect("the decoder found a code and could not read it").1
+}
+
+/// The lines of `text` that are a QR code for a terminal, read back: `ink` is the grey a
+/// terminal draws a character in (255 on a dark terminal), its background the opposite.
+fn qr_in_terminal(text: &str, ink: u8) -> String {
+    let is_code = |line: &&str| !line.is_empty() && line.chars().all(|c| matches!(c, ' ' | '█' | '▀' | '▄'));
+    let lines: Vec<Vec<char>> = text.lines().skip_while(|line| !is_code(line)).take_while(is_code).map(|line| line.chars().collect()).collect();
+    assert!(lines.len() > 10, "no QR code in {text:?}");
+    let (scale, margin) = (4, 6);
+    let drawn = |x: usize, y: usize| {
+        let (Some(x), Some(y)) = (x.checked_sub(margin), y.checked_sub(margin)) else { return false };
+        match lines.get(y / 2).and_then(|line| line.get(x)) {
+            Some('█') => true,
+            Some('▀') => y % 2 == 0,
+            Some('▄') => y % 2 == 1,
+            _ => false,
+        }
+    };
+    qr_decode((lines[0].len() + 2 * margin) * scale, (lines.len() * 2 + 2 * margin) * scale, |x, y| if drawn(x / scale, y / scale) { ink } else { 255 - ink })
+}
+
+/// The pixels of a PNG as `wireguard peer show --png` writes it (one bit a pixel, rows
+/// without a filter), read back as a code.
+fn qr_in_png(png: &[u8]) -> String {
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+    let number = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+    assert_eq!((number(8), &png[12..16]), (13, &b"IHDR"[..]));
+    let (side, at) = (number(16), 33);
+    assert_eq!((number(20), &png[24..29], &png[at + 4..at + 8]), (side, &[1u8, 0, 0, 0, 0][..], &b"IDAT"[..]));
+    let mut rows = Vec::new();
+    flate2::read::ZlibDecoder::new(&png[at + 8..at + 8 + number(at)]).read_to_end(&mut rows).unwrap();
+    let stride = side.div_ceil(8);
+    assert_eq!(rows.len(), (stride + 1) * side);
+    qr_decode(side, side, |x, y| if rows[y * (stride + 1) + 1 + x / 8] & (0x80 >> (x % 8)) != 0 { 255 } else { 0 })
+}
+
+#[test]
+fn peer_add_list_show_remove_from_the_command_line() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ca");
+    let state = dir.join("wireguard.json");
+    let (dir_arg, nobody) = (dir.to_str().unwrap().to_string(), tmp.path().join("nobody.sock").to_str().unwrap().to_string());
+    // No proxy runs: the commands work on the state file in the configuration directory.
+    let wg = |args: &[&str]| geist(&[&["wireguard", "peer"], args, &["--ca-dir", &dir_arg, "--control", &nobody]].concat());
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let private_key = |name: &str| -> String {
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        let peer = json["peers"].as_array().unwrap().iter().find(|peer| peer["name"] == name).unwrap().clone();
+        peer["private_key"].as_str().unwrap().to_string()
+    };
+
+    let none = wg(&["list"]);
+    assert!(none.status.success() && stdout(&none).contains("no devices"), "{none:?}");
+
+    // add: the device's QR code at once, and how to see it again. The key is in the code
+    // and nowhere else in what is printed.
+    let added = wg(&["add", "iPhone", "--wireguard-host", "192.0.2.10"]);
+    assert!(added.status.success(), "{added:?}");
+    let said = stdout(&added);
+    assert!(said.contains("iPhone") && said.contains("10.77.0.2") && said.contains("wireguard peer show iPhone --qr"), "{said}");
+    assert!(said.contains("192.0.2.10:51820"), "the endpoint the profile names is not said: {said}");
+    let key = private_key("iPhone");
+    assert!(!said.contains(&key) && !stderr(&added).contains(&key), "the private key was printed as text");
+    assert_eq!((mode(&dir), mode(&state)), (0o700, 0o600));
+    let profile = qr_in_terminal(&said, 255);
+    assert_eq!(
+        profile,
+        format!(
+            "[Interface]\nPrivateKey = {key}\nAddress = 10.77.0.2/32\nDNS = 10.77.0.1\n\n[Peer]\nPublicKey = {}\nEndpoint = 192.0.2.10:51820\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n",
+            profile.lines().find_map(|line| line.strip_prefix("PublicKey = ")).unwrap()
+        )
+    );
+
+    // show: the profile as text; --qr the code (and for a light terminal the other way
+    // round); --png a file nobody else can read.
+    let shown = wg(&["show", "iPhone", "--wireguard-host", "192.0.2.10"]);
+    assert_eq!((shown.status.success(), stdout(&shown)), (true, profile.clone()), "{shown:?}");
+    let code = wg(&["show", "iPhone", "--qr", "--wireguard-host", "192.0.2.10"]);
+    assert_eq!(qr_in_terminal(&stdout(&code), 255), profile);
+    assert!(!stdout(&code).contains(&key));
+    let inverted = wg(&["show", "iPhone", "--qr", "--invert", "--wireguard-host", "192.0.2.10"]);
+    assert_eq!(qr_in_terminal(&stdout(&inverted), 0), profile);
+    assert_ne!(stdout(&inverted), stdout(&code));
+    let png = tmp.path().join("iphone.png");
+    // (Also when something others can read is there already.)
+    std::fs::write(&png, b"old").unwrap();
+    std::fs::set_permissions(&png, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let written = wg(&["show", "iPhone", "--png", png.to_str().unwrap(), "--wireguard-host", "192.0.2.10"]);
+    assert!(written.status.success() && stdout(&written).contains(png.to_str().unwrap()), "{written:?}");
+    assert_eq!(mode(&png), 0o600);
+    assert_eq!(qr_in_png(&std::fs::read(&png).unwrap()), profile);
+    // Another host and port for the same device: the profile names them, the key is the same.
+    let elsewhere = stdout(&wg(&["show", "iPhone", "--wireguard-host", "vpn.example.test:4500"]));
+    assert_eq!(elsewhere, profile.replace("192.0.2.10:51820", "vpn.example.test:4500"));
+
+    // list: every device with its address.
+    assert!(wg(&["add", "Pixel 9", "--wireguard-host", "192.0.2.10"]).status.success());
+    let listed = stdout(&wg(&["list"]));
+    let rows: Vec<&str> = listed.lines().filter(|line| line.contains("10.77.0.")).collect();
+    assert_eq!(rows.len(), 2, "{listed}");
+    assert!(rows[0].contains("iPhone") && rows[0].contains("10.77.0.2") && rows[1].contains("Pixel 9") && rows[1].contains("10.77.0.3"), "{listed}");
+    assert!(!listed.contains(&key) && !listed.contains(&private_key("Pixel 9")));
+
+    // Names: one to thirty-two of letters, digits, space, `.`, `_` and `-`, each once.
+    for bad in ["iPhone", "", "a/b", "tab\there", "caf\u{e9}", &"x".repeat(33)] {
+        let refused = wg(&["add", bad]);
+        assert_eq!(refused.status.code(), Some(1), "{bad:?}: {refused:?}");
+        assert!(stdout(&refused).is_empty() && !stderr(&refused).is_empty(), "{bad:?}: {refused:?}");
+    }
+    assert_eq!(stdout(&wg(&["list"])), listed, "a refused name changed the devices");
+
+    // remove: gone from the list, and from the file; a second time there is nobody.
+    let removed = wg(&["remove", "iPhone"]);
+    assert!(removed.status.success() && stdout(&removed).contains("iPhone"), "{removed:?}");
+    let listed = stdout(&wg(&["list"]));
+    assert!(!listed.contains("iPhone") && listed.contains("Pixel 9"), "{listed}");
+    assert!(!std::fs::read_to_string(&state).unwrap().contains(&key));
+    for gone in [wg(&["remove", "iPhone"]), wg(&["show", "iPhone"]), wg(&["show", "iPhone", "--qr"])] {
+        assert_eq!(gone.status.code(), Some(1), "{gone:?}");
+        assert!(stderr(&gone).contains("no device named"), "{gone:?}");
+    }
+    // --qr and --png are one or the other; --invert is for --qr.
+    assert_eq!(wg(&["show", "Pixel 9", "--qr", "--png", "x.png"]).status.code(), Some(2));
+    assert_eq!(wg(&["show", "Pixel 9", "--invert"]).status.code(), Some(2));
+}
+
+#[test]
+fn peers_of_a_running_proxy_are_changed_through_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ca");
+    let dir_arg = dir.to_str().unwrap().to_string();
+    // WireGuard on this machine only, for the test; devices are told another host.
+    let mut run = Run::start(tmp.path(), "s", &["--wireguard", "127.0.0.1:0", "--wireguard-host", "192.0.2.10"]);
+    let control = run.control.to_str().unwrap().to_string();
+    // Said where it listens (not on the network: nothing to warn about) and what devices are told.
+    let line = run.wait_for_line("wireguard");
+    assert!(line.contains("127.0.0.1:") && line.contains("UDP") && line.contains("192.0.2.10"), "{line}");
+    let status = || serde_json::from_str::<serde_json::Value>(&stdout(&geist(&["status", "--control", &control]))).unwrap();
+    let port = status()["wireguard"]["addr"].as_str().unwrap().rsplit(':').next().unwrap().to_string();
+    assert!(port != "0" && line.contains(&format!("127.0.0.1:{port}")), "{line}");
+    assert_eq!(status()["wireguard"]["peers"], serde_json::json!([]));
+    let wg = |args: &[&str]| geist(&[&["wireguard", "peer"], args, &["--ca-dir", &dir_arg, "--control", &control]].concat());
+
+    // A device that is added is one the running proxy answers from that moment on: it
+    // was told, not the file behind its back.
+    let added = wg(&["add", "iPad"]);
+    assert!(added.status.success(), "{added:?}");
+    assert_eq!(status()["wireguard"]["peers"][0]["name"], "iPad", "the running proxy does not know the device");
+    // Its profile names the host the proxy was started with and the port it is bound to.
+    let profile = stdout(&wg(&["show", "iPad"]));
+    assert!(profile.contains(&format!("Endpoint = 192.0.2.10:{port}\n")) && profile.starts_with("[Interface]\nPrivateKey = "), "{profile}");
+    assert_eq!(qr_in_terminal(&stdout(&added), 255), profile);
+    assert_eq!(qr_in_terminal(&stdout(&wg(&["show", "iPad", "--qr"])), 255), profile);
+    // `status` never has it: no key of the profile's is in it.
+    let said = status().to_string();
+    for line in profile.lines().filter_map(|line| line.strip_prefix("PrivateKey = ").or(line.strip_prefix("PublicKey = "))) {
+        assert!(!said.contains(line), "a key in {said}");
+    }
+    let listed = stdout(&wg(&["list"]));
+    assert!(listed.contains("iPad") && listed.contains("10.77.0.2") && listed.contains("never"), "{listed}");
+    // The same name again is refused by the proxy, and said as it says it.
+    let again = wg(&["add", "iPad"]);
+    assert!(!again.status.success() && stderr(&again).contains("already"), "{again:?}");
+
+    // Removed: the proxy has no such peer any more.
+    assert!(wg(&["remove", "iPad"]).status.success());
+    assert_eq!(status()["wireguard"]["peers"], serde_json::json!([]));
+    assert!(stderr(&wg(&["show", "iPad"])).contains("no device named"));
+
+    // Another configuration directory is other devices: the running proxy is not asked.
+    let other = tmp.path().join("other");
+    let elsewhere = geist(&["wireguard", "peer", "add", "Pixel", "--ca-dir", other.to_str().unwrap(), "--control", &control, "--wireguard-host", "192.0.2.77"]);
+    assert!(elsewhere.status.success() && other.join("wireguard.json").is_file(), "{elsewhere:?}");
+    assert_eq!(status()["wireguard"]["peers"], serde_json::json!([]));
+
+    assert!(geist(&["stop", "--control", &control]).status.success());
+    assert_eq!(run.wait_exit().code(), Some(0));
+    // A run that opens WireGuard to the network says so, before anything else.
+    let refused = geist(&["run", "--wireguard-host", "192.0.2.10"]);
+    assert_eq!(refused.status.code(), Some(2), "--wireguard-host without --wireguard: {refused:?}");
+}

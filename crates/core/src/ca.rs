@@ -170,20 +170,32 @@ impl Ca {
     /// The certificate and key to answer a TLS handshake for `host` with. Issued on first
     /// use and kept for the life of the process (or until it nears its end).
     pub fn leaf(&self, host: &str) -> Arc<CertifiedKey> {
+        self.leaf_of(host.to_string(), host, None)
+    }
+
+    /// [`Ca::leaf`] for a client that named no host in its handshake and is known to mean
+    /// `name` at `address`: a certificate for the name that is good for the address as
+    /// well, so that the client is satisfied whichever of the two it checks against.
+    pub fn leaf_at(&self, name: &str, address: IpAddr) -> Arc<CertifiedKey> {
+        // (No host name has a space in it: the key is no other leaf's.)
+        self.leaf_of(format!("{name} {address}"), name, Some(address))
+    }
+
+    fn leaf_of(&self, kept_as: String, host: &str, also: Option<IpAddr>) -> Arc<CertifiedKey> {
         let now = OffsetDateTime::now_utc();
         let mut leaves = self.leaves.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(leaf) = leaves.get(host)
+        if let Some(leaf) = leaves.get(&kept_as)
             && leaf.not_after - now > LEAF_RENEW_BEFORE
         {
             return leaf.key.clone();
         }
         let not_after = now - Duration::days(1) + LEAF_VALID;
-        let key = Arc::new(self.issue(host, now - Duration::days(1), not_after));
-        leaves.insert(host.to_string(), Leaf { key: key.clone(), not_after });
+        let key = Arc::new(self.issue(host, also, now - Duration::days(1), not_after));
+        leaves.insert(kept_as, Leaf { key: key.clone(), not_after });
         key
     }
 
-    fn issue(&self, host: &str, not_before: OffsetDateTime, not_after: OffsetDateTime) -> CertifiedKey {
+    fn issue(&self, host: &str, also: Option<IpAddr>, not_before: OffsetDateTime, not_after: OffsetDateTime) -> CertifiedKey {
         // Nothing below depends on input other than `host`, and a host that cannot be put in
         // a certificate gets one without a name, which its client will refuse.
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("generate a P-256 key");
@@ -197,6 +209,11 @@ impl Ca {
             params.subject_alt_names.push(SanType::IpAddress(ip));
         } else if let Ok(name) = host.to_string().try_into() {
             params.subject_alt_names.push(SanType::DnsName(name));
+        }
+        if let Some(address) = also
+            && !params.subject_alt_names.contains(&SanType::IpAddress(address))
+        {
+            params.subject_alt_names.push(SanType::IpAddress(address));
         }
         params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];

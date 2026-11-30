@@ -51,6 +51,30 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "73bf4e5b540a1998e
 # Fingerprints only: JA4 is a truncated SHA-256, JA3 an MD5.
 sha2 = "0.10"
 md-5 = "0.10"
+# WireGuard capture (stage 5), both in user space behind one UDP socket; the pair mitmproxy's
+# WireGuard mode is built on. Pinned exactly: both are 0.x crates whose APIs change between
+# minor versions, and one of them is the cryptography a phone's traffic depends on.
+# boringtun (Cloudflare, BSD-3-Clause): the Noise handshake, transport and timers. No default
+# features and none asked for: `device` would bring its own TUN and socket handling. Its
+# cryptography is ring 0.17 (the version rustls uses here) and pure Rust (x25519-dalek,
+# chacha20poly1305, blake2): no second copy of BoringSSL's or aws-lc's C symbols.
+boringtun = { version = "=0.7.1", default-features = false }
+# smoltcp (0BSD): TCP/IP. Only what a tunnel of IPv4 packets needs: no Ethernet, no raw
+# sockets or TUN/TAP (`phy-*`), no IPv6 (not routed in this stage). `async` is the wakers on
+# sockets; `proto-ipv4-fragmentation` reassembles what a peer sends in fragments;
+# `assembler-max-segment-count-32` lets a socket keep 32 runs of out-of-order data (the
+# default is 4, and what does not fit is thrown away and must be sent again: on a path that
+# loses and reorders packets that turns one loss into many).
+smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv4-fragmentation", "socket-tcp", "async", "assembler-max-segment-count-32"] }
+# The QR code of a peer's profile (stage 5): the symbol only — bits, error correction, mask.
+# qrcode (MIT OR Apache-2.0), without its default features (`image`, `svg`, `pic`): it then
+# has no dependency at all; the terminal and PNG forms are written in `core/src/qr.rs`.
+# Pinned exactly, and to 0.14.1 (July 2024) rather than 0.15.0, which was eleven days old
+# when this was written.
+qrcode = { version = "=0.14.1", default-features = false }
+# Tests only: a QR decoder (rqrr, MIT OR Apache-2.0 and ISC), to read back what `qr` drew.
+# Without its `img` feature: no image crate.
+rqrr = { version = "=0.10.1", default-features = false }
 
 # Disk is tight on the team's machines and BoringSSL is a large build: no debug info for
 # dependencies, line tables only for our own code (enough for backtraces).

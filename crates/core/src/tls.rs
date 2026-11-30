@@ -774,14 +774,14 @@ pub(crate) async fn after_connect<IO: Io>(mut io: IO, host: &str, port: u16, via
     // names the site only in its ClientHello: whether such a tunnel is read is decided by
     // that name as well, unless the address itself is on the passthrough list.
     let named_later = host.parse::<IpAddr>().is_ok() && intercepts(host, &shared.passthrough, &[]);
+    // The name a WireGuard peer asked the proxy's DNS for and was told this address for:
+    // the site, when nothing on the connection itself names one.
+    let asked = ctx.asked.as_deref().filter(|_| host.parse::<IpAddr>().is_ok());
     match (kind, hello) {
         (_, Some(HelloRead::Whole(hello))) => {
             conn.client_hello(&hello);
             let sni = hello.sni();
-            let site = match &sni {
-                Some(name) if host.parse::<IpAddr>().is_ok() => name.as_str(),
-                _ => host,
-            };
+            let site = site_of(host, sni.as_deref(), asked);
             // Decided here, by the hello as this proxy read it: a client whose hello the
             // TLS library would refuse (an app with a TLS stack of its own) is still
             // passed through when its site is on the list.
@@ -793,7 +793,7 @@ pub(crate) async fn after_connect<IO: Io>(mut io: IO, host: &str, port: u16, via
         }
         // A hello that never became whole. Nothing was written to the client yet: a tunnel
         // that would not be read by its address is passed on with what the client did say.
-        (_, Some(HelloRead::Stalled | HelloRead::TooLong)) if !read => tunnel(io, host, port, "passthrough", TLS, ctx).await,
+        (_, Some(HelloRead::Stalled | HelloRead::TooLong)) if !read => tunnel(io, host, port, "passthrough", Carried { site: asked, ..TLS }, ctx).await,
         (_, Some(HelloRead::Stalled)) => handshake_failed(ctx, host, port, "the client did not finish its ClientHello"),
         (_, Some(HelloRead::TooLong)) => handshake_failed(
             ctx,
@@ -810,14 +810,38 @@ pub(crate) async fn after_connect<IO: Io>(mut io: IO, host: &str, port: u16, via
                 First::Http => Some("http"),
                 First::Other => None,
             };
-            tunnel(io, host, port, "passthrough", Carried { site: None, scheme }, ctx).await
+            tunnel(io, host, port, "passthrough", Carried { site: asked, scheme }, ctx).await
         }
         (First::Http, _) => {
             conn.intercepted(true);
-            let authority = authority_for("http", host, port);
+            // Requests are for the name the device asked for, at the address it chose.
+            let site = asked.unwrap_or(host);
+            let authority = authority_for("http", site, port);
+            let ctx = &ConnCtx { chosen: chosen_address(host, site, port), ..ctx.clone() };
             serve_http1(io, "http", Some(&authority), ctx).await;
         }
-        _ => tunnel(io, host, port, "not tls", Carried::default(), ctx).await,
+        _ => tunnel(io, host, port, "not tls", Carried { site: asked, scheme: None }, ctx).await,
+    }
+}
+
+/// Which site a connection to `host` is for. A name is the site. An address is not: then
+/// the site is the name the ClientHello gives (`sni`) — a client that was told an IP
+/// address (SOCKS5 without remote DNS, `curl --resolve`, a device in the WireGuard tunnel)
+/// still names the site there — and without one the name the device asked the proxy's DNS
+/// for (`asked`), and without that the address.
+fn site_of<'a>(host: &'a str, sni: Option<&'a str>, asked: Option<&'a str>) -> &'a str {
+    if host.parse::<IpAddr>().is_err() {
+        return host;
+    }
+    sni.or(asked).unwrap_or(host)
+}
+
+/// Where requests for `site` go when the client chose the address itself: `host`, when it
+/// is an address and the site has a name.
+fn chosen_address(host: &str, site: &str, port: u16) -> Option<Arc<(String, std::net::SocketAddr)>> {
+    match host.parse::<IpAddr>() {
+        Ok(ip) if site != host => Some(Arc::new((site.to_string(), std::net::SocketAddr::new(ip, port)))),
+        _ => None,
     }
 }
 
@@ -872,11 +896,10 @@ async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
         (hello.server_name().map(str::to_string), offered)
     };
     // A client that was told an IP address (SOCKS5 without remote DNS, `curl --resolve`)
-    // still names the site in its hello: that name is the site.
-    let site = match &sni {
-        Some(name) if host.parse::<IpAddr>().is_ok() => name.as_str(),
-        _ => host,
-    };
+    // still names the site in its hello: that name is the site. A device in the tunnel
+    // whose hello names nobody is taken by the name it asked DNS for.
+    let asked = ctx.asked.as_deref().filter(|_| host.parse::<IpAddr>().is_ok());
+    let site = site_of(host, sni.as_deref(), asked);
     // Decided here and not before: `--passthrough` and `--focus` name sites, and only now
     // is it known which site this is. Nothing has been answered; a tunnel that is not read
     // goes to the site with the ClientHello exactly as the client sent it.
@@ -919,7 +942,13 @@ async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
         Vec::new()
     };
 
-    let leaf = shared.ca.leaf(sni.as_deref().unwrap_or(host));
+    // The certificate is for the name the client gave. One that gave none checks against
+    // what it connected to in its own mind — the name it asked DNS for, or the address
+    // itself: such a certificate is good for both.
+    let leaf = match (&sni, asked, host.parse::<IpAddr>()) {
+        (None, Some(name), Ok(address)) => shared.ca.leaf_at(name, address),
+        _ => shared.ca.leaf(sni.as_deref().unwrap_or(host)),
+    };
     let mut config = match ServerConfig::builder_with_provider(provider()).with_safe_default_protocol_versions() {
         Ok(builder) => builder.with_no_client_auth().with_cert_resolver(Arc::new(OneCertificate(leaf.clone()))),
         Err(e) => return failed(None, e.to_string()),
@@ -954,10 +983,7 @@ async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
     let authority = authority_for("https", site, port);
     // The name is the site, but where that site is was the client's choice: requests for
     // it go to the address the tunnel was asked for.
-    let chosen = match host.parse::<IpAddr>() {
-        Ok(ip) if site != host => Some(Arc::new((site.to_string(), std::net::SocketAddr::new(ip, port)))),
-        _ => None,
-    };
+    let chosen = chosen_address(host, site, port);
     let ctx = &ConnCtx { chosen, notes: Arc::new(probe_failed.into_iter().collect()), identity, ..ctx.clone() };
     if tls.get_ref().1.alpn_protocol() == Some(H2.as_bytes()) {
         crate::h2_inbound::serve_h2(tls, &authority, ctx).await;
@@ -1309,6 +1335,20 @@ mod tests {
             assert!(local_targets_allowed(Always, ip(peer)));
         }
         assert!(local_target_refusal("127.0.0.1:22").starts_with(LOCAL_TARGET_REFUSED));
+    }
+
+    #[test]
+    fn the_site_is_the_hellos_name_then_the_name_asked_for_then_the_address() {
+        // A name the tunnel was asked for is the site, whatever else is known.
+        assert_eq!(site_of("shop.test", Some("other.test"), Some("asked.test")), "shop.test");
+        // An address: SNI first, the remembered name second, the address last.
+        assert_eq!(site_of("192.0.2.7", Some("sni.test"), Some("asked.test")), "sni.test");
+        assert_eq!(site_of("192.0.2.7", None, Some("asked.test")), "asked.test");
+        assert_eq!(site_of("192.0.2.7", None, None), "192.0.2.7");
+        assert_eq!(site_of("2001:db8::7", Some("sni.test"), None), "sni.test");
+        // Requests for the site go where the client connected, when that was an address.
+        assert_eq!(chosen_address("192.0.2.7", "asked.test", 8443).as_deref(), Some(&("asked.test".to_string(), "192.0.2.7:8443".parse().unwrap())));
+        assert_eq!((chosen_address("192.0.2.7", "192.0.2.7", 443), chosen_address("shop.test", "shop.test", 443)), (None, None));
     }
 
     #[test]

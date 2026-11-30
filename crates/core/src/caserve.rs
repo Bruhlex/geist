@@ -1,9 +1,11 @@
 //! The CA's certificate for other devices: a page with the steps for iOS, Android and
 //! macOS, and the certificate as PEM, as DER and as an iOS configuration profile.
 //!
-//! Served two ways, from the same [`respond`]: by `geist ca serve` on a port of its
-//! own ([`serve`]), and by a running proxy to whoever asks it for `http://geist.proxy/`
-//! ([`MAGIC_HOST`]: a device that is set to use the proxy needs nothing but that name).
+//! Served three ways, from the same routes: by `geist ca serve` on a port of its
+//! own ([`serve`]), by a running proxy to whoever asks it for `http://geist.proxy/`
+//! ([`MAGIC_HOST`]: a device that is set to use the proxy needs nothing but that name),
+//! and to a device in the proxy's WireGuard tunnel, where that name is the proxy's own
+//! address and the page says which peer the device is ([`respond_to_peer`]).
 //!
 //! Only the certificate, which is public, is ever read here: [`Ca::cert_pem`] is all this
 //! file asks the CA for. The private key is not reachable from it, by any path.
@@ -127,20 +129,46 @@ pub fn mobileconfig(ca: &Ca) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Who is given the page, as far as the page says it.
+#[derive(Clone, Copy)]
+enum Reader<'a> {
+    /// A client of the running proxy at this address, which answers under [`MAGIC_HOST`].
+    Client(SocketAddr),
+    /// A device that joined the proxy's WireGuard tunnel as the peer of this name.
+    Peer(&'a str),
+    /// Somebody who asked `ca serve`: whether a proxy runs is not known.
+    Unknown,
+}
+
 /// The page: where the certificate is, and what to do with it on each system. `proxy` is
 /// the running proxy that answers (under [`MAGIC_HOST`]); `None` for `ca serve`, where
 /// whether a proxy runs is not known.
 pub fn page(ca: &Ca, proxy: Option<SocketAddr>) -> String {
+    page_for(ca, proxy.map_or(Reader::Unknown, Reader::Client))
+}
+
+/// [`page`] as a device is given it that joined the proxy's WireGuard tunnel as the peer
+/// named `peer`: it says so, in one line more.
+pub fn page_for_peer(ca: &Ca, peer: &str) -> String {
+    page_for(ca, Reader::Peer(peer))
+}
+
+fn page_for(ca: &Ca, reader: Reader<'_>) -> String {
     let name = escape(ca.common_name());
-    let through = match proxy {
-        Some(addr) if addr.ip().is_unspecified() => format!(
+    let through = match reader {
+        Reader::Peer(peer) => format!(
+            "<p class=\"ok\">This page was answered by Geist itself: this device's traffic goes through it.</p>\n\
+             <p class=\"ok\">This device is connected through WireGuard as peer <strong>{}</strong>.</p>",
+            escape(peer)
+        ),
+        Reader::Client(addr) if addr.ip().is_unspecified() => format!(
             "<p class=\"ok\">This page was answered by Geist itself, on port {}: this device's traffic goes through it.</p>",
             addr.port()
         ),
-        Some(addr) => format!(
+        Reader::Client(addr) => format!(
             "<p class=\"ok\">This page was answered by Geist itself, at {addr}: this device's traffic goes through it.</p>"
         ),
-        None => format!(
+        Reader::Unknown => format!(
             "<p>To send a device's traffic through the proxy, start it with <code>geist run --lan</code> and set this \
              machine's address and the proxy's port (9999 unless told otherwise) as the HTTP proxy of the device's Wi-Fi \
              network. This page is then also at <code>http://{MAGIC_HOST}/</code>.</p>"
@@ -246,6 +274,16 @@ impl Answer {
 /// The answer to `method` for `target` (a path, or an absolute URL whose path counts; a
 /// query is ignored). `GET` and `HEAD` of the four [`ROUTES`]; nothing else exists.
 pub fn respond(ca: &Ca, proxy: Option<SocketAddr>, method: &str, target: &str) -> Answer {
+    respond_for(ca, proxy.map_or(Reader::Unknown, Reader::Client), method, target)
+}
+
+/// [`respond`] to a device that joined the proxy's WireGuard tunnel as the peer named
+/// `peer`: the same four routes, the page being [`page_for_peer`].
+pub fn respond_to_peer(ca: &Ca, peer: &str, method: &str, target: &str) -> Answer {
+    respond_for(ca, Reader::Peer(peer), method, target)
+}
+
+fn respond_for(ca: &Ca, reader: Reader<'_>, method: &str, target: &str) -> Answer {
     let path = match target.split_once("://") {
         Some((_, rest)) => rest.find(['/', '?', '#']).map_or("/", |at| &rest[at..]),
         None => target,
@@ -258,7 +296,7 @@ pub fn respond(ca: &Ca, proxy: Option<SocketAddr>, method: &str, target: &str) -
         text(405, "Method Not Allowed", "only GET and HEAD are answered here")
     } else {
         match path {
-            "/" => (200, "OK", "text/html; charset=utf-8", None, page(ca, proxy).into_bytes()),
+            "/" => (200, "OK", "text/html; charset=utf-8", None, page_for(ca, reader).into_bytes()),
             PEM_ROUTE => (200, "OK", "application/x-pem-file", Some("geist-ca.pem"), ca.cert_pem().as_bytes().to_vec()),
             DER_ROUTE => (200, "OK", "application/x-x509-ca-cert", Some("geist-ca.cer"), cert_der(ca)),
             // No file name: iOS offers to install what comes with this type as it is.
@@ -408,6 +446,25 @@ mod tests {
         let other = Ca::load_or_create(&tmp.path().join("other")).unwrap();
         assert_ne!(mobileconfig(&ca), mobileconfig(&other));
         assert_eq!(escape("a<b>&\"c\""), "a&lt;b&gt;&amp;&quot;c&quot;");
+    }
+
+    #[test]
+    fn a_peers_page_is_the_page_with_one_line_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ca = Ca::load_or_create(tmp.path()).unwrap();
+        let (plain, peers) = (page(&ca, Some("127.0.0.1:8888".parse().unwrap())), page_for_peer(&ca, "Anna_s iPad 2.0-x"));
+        assert!(peers.contains("<p class=\"ok\">This device is connected through WireGuard as peer <strong>Anna_s iPad 2.0-x</strong>.</p>"), "{peers}");
+        assert!(!plain.contains("WireGuard"));
+        // From the heading of the certificate steps on it is the same page.
+        let steps = |page: &str| page[page.find("<p>To read HTTPS").unwrap()..].to_string();
+        assert_eq!(steps(&plain), steps(&peers));
+        // A name is put in as text, whatever it is. (New names cannot be such; old state
+        // files can hold them.)
+        let odd = page_for_peer(&ca, "<script>alert(1)</script>&\"");
+        assert!(odd.contains("&lt;script&gt;alert(1)&lt;/script&gt;&amp;&quot;") && !odd.contains("<script>"), "{odd}");
+        let answer = respond_to_peer(&ca, "iPhone", "GET", "http://geist.proxy/");
+        assert_eq!((answer.status, String::from_utf8(answer.body).unwrap()), (200, page_for_peer(&ca, "iPhone")));
+        assert_eq!(respond_to_peer(&ca, "iPhone", "GET", "/ca.key").status, 404);
     }
 
     #[test]

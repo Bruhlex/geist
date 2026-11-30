@@ -81,6 +81,9 @@ pub(crate) struct Shared {
     pub holds: crate::rules::Holds,
     /// The bridge to the Chrome extension, when this run has one.
     pub bridge: Option<Arc<crate::bridge::Bridge>>,
+    /// The WireGuard endpoint and the network stack behind it, when this run has them,
+    /// until the proxy stops.
+    pub wireguard: Mutex<Option<Arc<crate::wg::Stack>>>,
 }
 
 impl Shared {
@@ -123,6 +126,104 @@ pub(crate) struct ConnCtx {
     /// TLS client that speaks HTTP/1, when its handshake is done. (An HTTP/2 client's is
     /// decided at its first request and kept by what serves it.)
     pub identity: Option<Arc<ClientIdentity>>,
+    /// The WireGuard peer whose connection this is, by its name; `None` for a client that
+    /// came to one of the proxy's own ports.
+    pub peer: Option<Arc<str>>,
+    /// The name that peer asked the proxy's DNS for and was told this connection's
+    /// address for ([`crate::wg::dns`]): what the connection is called when its client
+    /// names no site itself.
+    pub asked: Option<Arc<str>>,
+}
+
+/// Who opened a connection that did not come to one of the proxy's ports: a WireGuard
+/// peer, whose TCP connection to some address the proxy took.
+pub(crate) struct Redirected {
+    /// The peer's name.
+    pub peer: Arc<str>,
+    /// Its address in the tunnel, and the connection's port there.
+    pub src: SocketAddr,
+    /// The name it last asked the proxy's DNS for that was answered with the address it
+    /// now connects to, when there is one.
+    pub asked: Option<Arc<str>>,
+}
+
+/// Serves a connection that was on its way to `dst` and was taken by the proxy: exactly
+/// as if its client had asked the SOCKS port for `dst` by address. What the tunnel carries
+/// is decided by its first bytes ([`crate::tls::after_connect`]): TLS to a site that is
+/// intercepted is terminated, plain HTTP is read, the rest is passed through — under the
+/// same rules, limits and recording as every other client's.
+///
+/// The client is one from the network: this machine's own services are refused to it
+/// unless local targets are allowed for everybody. Its process cannot be known.
+pub(crate) async fn serve_redirected<IO: Io>(io: IO, dst: SocketAddr, origin: Redirected, shared: Arc<Shared>) {
+    let ctx = ConnCtx {
+        client: origin.src.to_string(),
+        // No address of the proxy's own on this connection: nobody is looked for.
+        owner: Arc::new(Owner::new(origin.src, None)),
+        local_ok: crate::tls::local_targets_allowed(shared.local_targets, origin.src.ip()),
+        shared,
+        chosen: None,
+        notes: Arc::default(),
+        conn: None,
+        identity: None,
+        peer: Some(origin.peer),
+        asked: origin.asked,
+    };
+    crate::tls::after_connect(io, &dst.ip().to_string(), dst.port(), "wireguard", &ctx).await;
+}
+
+/// How long a device may take to send the head of a request for the proxy's own page.
+const OWN_PAGE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Serves a peer's connection to the server's own address, port 80: the page with the
+/// certificate steps and the certificate ([`crate::caserve`]), which also says that the
+/// device is connected through WireGuard, and as which peer. One request, answered and
+/// recorded as a request for `http://geist.proxy/…` is for every client; then the
+/// connection is closed.
+///
+/// Whatever the request names as its host — the name, the address, another site in an
+/// absolute URL — the answer is this page or its 404: nothing that arrives here is sent
+/// anywhere. What is not an HTTP request is answered 400, or not at all.
+pub(crate) async fn serve_own_page<IO: Io>(io: IO, origin: Redirected, shared: Arc<Shared>) {
+    let (read, mut write) = tokio::io::split(io);
+    let mut read = BufReader::new(read);
+    let head = match tokio::time::timeout(OWN_PAGE_PATIENCE, http1::read_request_head(&mut read)).await {
+        Ok(Ok(head)) => head,
+        Ok(Err(http1::HeadError::Closed)) | Err(_) => return,
+        Ok(Err(e)) => {
+            let _ = write.write_all(&simple_response(400, "Bad Request", &e.to_string(), true)).await;
+            let _ = write.shutdown().await;
+            return;
+        }
+    };
+    // The path, whatever it came with; under the one name this page has.
+    let path = match head.target.split_once("://") {
+        Some((_, rest)) => rest.find(['/', '?', '#']).map_or("/", |at| &rest[at..]),
+        None => head.target.as_str(),
+    };
+    let url = format!("http://{}{}{path}", crate::caserve::MAGIC_HOST, if path.starts_with('/') { "" } else { "/" });
+    let meta = ExchangeMeta {
+        client: origin.src.to_string(),
+        host: crate::caserve::MAGIC_HOST.to_string(),
+        method: head.method.clone(),
+        url: url.clone(),
+        proto: format!("HTTP/1.{}", head.version),
+        upstream: shared.upstream.label().to_string(),
+        req_headers: head.headers.clone(),
+        req_headers_normalised: false,
+        req_head_raw: Some(head.raw.clone()),
+        conn: None,
+        stream: None,
+    };
+    match shared.session.begin(meta) {
+        Ok(record) => {
+            answer_magic(&mut write, &head.method, &url, record, &shared, Some(&origin.peer)).await;
+        }
+        Err(e) => {
+            let _ = write.write_all(&simple_response(500, "Internal Server Error", &format!("session: {e}"), true)).await;
+        }
+    }
+    let _ = write.shutdown().await;
 }
 
 /// The two addresses of an accepted connection, and the process that has its other end
@@ -174,7 +275,7 @@ impl ConnCtx {
     /// also when the connection has ended by then. A connection is looked up once: a second
     /// record of it (requests on the proxy port, then a `CONNECT`) gets the same answer.
     pub fn begin_record(&self, target: &str, via: &str) -> Arc<ConnRecord> {
-        let conn = self.shared.session.connection(&self.client, target, via);
+        let conn = self.shared.session.connection_from(&self.client, target, via, self.peer.as_deref(), self.asked.as_deref());
         let owner = self.owner.clone();
         // A connection that is not recorded has nowhere to put the answer.
         if let Some(local) = owner.local.filter(|_| conn.number().is_some() && crate::process::can_know(owner.peer)) {
@@ -350,6 +451,8 @@ pub(crate) fn spawn_listeners(http: TcpListener, socks: Option<TcpListener>, sha
                 notes: Arc::default(),
                 conn: None,
                 identity: None,
+                peer: None,
+                asked: None,
             };
             accept.tasks.spawn(async move {
                 let _place = place;
@@ -654,12 +757,17 @@ pub(crate) fn reason_phrase(status: u16) -> &'static str {
 /// steps and the CA's certificate, from the proxy itself. It is recorded like any other
 /// exchange and goes nowhere: no name is resolved, no site is contacted, for any client.
 /// The connection is closed after it; whatever body the request had is not read.
-async fn answer_magic<W: AsyncWrite + Unpin>(w: &mut W, method: &str, url: &str, mut record: ExchangeWriter, shared: &Shared) -> Next {
+///
+/// `peer` is the WireGuard peer that asks, when it is one: its page says so.
+async fn answer_magic<W: AsyncWrite + Unpin>(w: &mut W, method: &str, url: &str, mut record: ExchangeWriter, shared: &Shared, peer: Option<&str>) -> Next {
     record.note(&format!(
         "answered by the proxy: {} is the proxy's own page with its CA certificate; the request was not sent anywhere",
         crate::caserve::MAGIC_HOST
     ));
-    let answer = crate::caserve::respond(&shared.ca, Some(shared.http_addr), method, url);
+    let answer = match peer {
+        Some(peer) => crate::caserve::respond_to_peer(&shared.ca, peer, method, url),
+        None => crate::caserve::respond(&shared.ca, Some(shared.http_addr), method, url),
+    };
     record.request_sent();
     record.response_head(answer.status, answer.headers.clone());
     let _ = record.response_body(&answer.body);
@@ -768,7 +876,7 @@ where
     };
     crate::bridge::link(shared, bridged, &mut record);
     if crate::caserve::is_magic(&url) {
-        return answer_magic(w, &head.method, &url, record, shared).await;
+        return answer_magic(w, &head.method, &url, record, shared, ctx.peer.as_deref()).await;
     }
     // The rules, before anything is said to the client or to a site.
     let mut ruled = match crate::rules::apply::request(shared, &mut record, &head.method, &url, &head.headers) {

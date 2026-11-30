@@ -579,6 +579,7 @@ fn config(dir: &Path, control: Control) -> Config {
         bridge: None,
         rules: None,
         breakpoint_timeout: None,
+        wireguard: None,
     }
 }
 
