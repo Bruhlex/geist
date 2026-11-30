@@ -1086,10 +1086,13 @@ async fn stop_ends_tunnel_connections_like_any_other() {
     tokio::time::timeout(LONG, tunnel.proxy.running.take().unwrap().stop()).await.expect("the stop waited for a peer's connections");
     assert!(began.elapsed() < Duration::from_secs(3), "the stop took {:?}", began.elapsed());
 
-    // The device learns of it at once: both connections are reset, not left to time out.
+    // The device learns of it at once: both connections are reset, not left to time out —
+    // and by the reset alone. A FIN before it would tell an app that the response and the
+    // tunnel had ended as they should, and one that read it first would never see the reset.
     for (name, stream) in [("exchange", &mut exchange), ("tunnel", &mut open)] {
         let mut rest = Vec::new();
         let ended = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest)).await.unwrap_or_else(|_| panic!("the {name}'s connection was left open"));
+        assert!(!stream.fin_arrived(), "{name}: the device was told of an orderly end before the reset");
         assert_eq!(ended.err().map(|e| e.kind()), Some(std::io::ErrorKind::ConnectionReset), "{name}: read {rest:?}");
     }
     // What was in flight is recorded as what it was: an exchange that did not end, and a

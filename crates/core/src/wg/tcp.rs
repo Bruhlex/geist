@@ -21,6 +21,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -196,6 +197,8 @@ pub(crate) struct Net {
     inner: Mutex<Inner>,
     /// A stream read, wrote or closed: the stack has something to send.
     pub wake: Notify,
+    /// The stack is stopping ([`Net::stopping`]): a stream let go of is reset, not closed.
+    stopping: AtomicBool,
 }
 
 impl Net {
@@ -215,11 +218,20 @@ impl Net {
         Arc::new(Net {
             inner: Mutex::new(Inner { iface, sockets: SocketSet::new(Vec::new()), device, conns: HashMap::new(), by_tuple: HashMap::new(), per_peer: HashMap::new(), fresh: None, start: Instant::now(), stats: StackStats::default() }),
             wake: Notify::new(),
+            stopping: AtomicBool::new(false),
         })
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// From now on a stream the proxy lets go of is reset at once, not closed in order: the
+    /// proxy is stopping, and the device is to learn that from a reset alone. A FIN first
+    /// would tell it that the response, or the tunnel, had ended as it should — and an app
+    /// that reads the FIN before the reset arrives takes it for that.
+    pub fn stopping(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
     }
 }
 
@@ -418,7 +430,8 @@ impl Inner {
 }
 
 /// A TCP connection a peer opened to `dst`, as a byte stream. Dropping it closes the
-/// connection: what was written is still delivered, then the device gets a FIN.
+/// connection: what was written is still delivered, then the device gets a FIN — unless
+/// the stack is stopping ([`Net::stopping`]): then the device gets a reset at once.
 pub struct WgStream {
     net: Arc<Net>,
     handle: SocketHandle,
@@ -506,7 +519,11 @@ impl Drop for WgStream {
         if let Some(conn) = inner.conns.get_mut(&self.handle) {
             let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
             conn.released = Some(Released { queued: socket.send_queue(), progress: Instant::now(), closed: None });
-            socket.close();
+            if self.net.stopping.load(Ordering::SeqCst) {
+                socket.abort();
+            } else {
+                socket.close();
+            }
             self.net.wake.notify_one();
         }
     }
@@ -526,15 +543,20 @@ mod tests {
     use std::net::Ipv4Addr;
 
     fn syn(src: SocketAddrV4, dst: SocketAddrV4) -> Vec<u8> {
+        segment(src, dst, TcpControl::Syn, TcpSeqNumber(1000), None)
+    }
+
+    /// A segment of the device's, without data.
+    fn segment(src: SocketAddrV4, dst: SocketAddrV4, control: TcpControl, seq_number: TcpSeqNumber, ack_number: Option<TcpSeqNumber>) -> Vec<u8> {
         let tcp = TcpRepr {
             src_port: src.port(),
             dst_port: dst.port(),
-            control: TcpControl::Syn,
-            seq_number: TcpSeqNumber(1000),
-            ack_number: None,
+            control,
+            seq_number,
+            ack_number,
             window_len: 4096,
             window_scale: None,
-            max_seg_size: Some(1200),
+            max_seg_size: (control == TcpControl::Syn).then_some(1200),
             sack_permitted: false,
             sack_ranges: [None; 3],
             timestamp: None,
@@ -556,6 +578,53 @@ mod tests {
             let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
             Some((tcp.syn() && tcp.ack(), tcp.rst()))
         }).collect()
+    }
+
+    /// Whether what the stack sends has a FIN in it, and whether a reset.
+    fn fin_rst(inner: &mut Inner) -> (bool, bool) {
+        inner.device.tx.drain(..).fold((false, false), |(fin, rst), bytes| {
+            let ip = Ipv4Packet::new_checked(&bytes[..]).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            (fin || tcp.fin(), rst || tcp.rst())
+        })
+    }
+
+    /// A connection of the device's from `port`, brought up (SYN, SYN-ACK, ACK) and handed
+    /// over as the proxy gets it.
+    fn handed(net: &Arc<Net>, places: &Arc<Semaphore>, port: u16) -> WgStream {
+        let (src, dst) = (SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 2), port), SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 443));
+        let mut inner = net.lock();
+        assert_eq!(inner.syn(PeerId::from_public_key([1; 32]), &Arc::from("iPhone"), src, dst, places, 4), Syn::Take);
+        inner.feed(syn(src, dst), false);
+        let syn_ack = inner.device.tx.pop_front().expect("no SYN-ACK");
+        let theirs = TcpPacket::new_checked(Ipv4Packet::new_checked(&syn_ack[..]).unwrap().payload()).unwrap().seq_number();
+        inner.feed(segment(src, dst, TcpControl::None, TcpSeqNumber(1001), Some(theirs + 1)), false);
+        let mut ready = inner.housekeep(net, Duration::from_secs(30));
+        assert_eq!(ready.len(), 1, "the connection did not come up");
+        ready.pop().unwrap()
+    }
+
+    /// A stream the proxy lets go of is closed in order: the device gets a FIN. Not while
+    /// the stack stops: then it gets a reset, at once and alone — a FIN before it would
+    /// tell an app that its response, or its tunnel, had ended as it should.
+    #[test]
+    fn a_stream_let_go_of_is_closed_in_order_but_reset_when_the_stack_stops() {
+        let net = Net::new(7);
+        let places = Arc::new(Semaphore::new(8));
+        let (served, cut_off) = (handed(&net, &places, 50001), handed(&net, &places, 50002));
+        net.lock().device.tx.clear();
+
+        drop(served);
+        let mut inner = net.lock();
+        inner.poll();
+        assert_eq!(fin_rst(&mut inner), (true, false), "not closed in order");
+        drop(inner);
+
+        net.stopping();
+        drop(cut_off);
+        let mut inner = net.lock();
+        inner.poll();
+        assert_eq!(fin_rst(&mut inner), (false, true), "not reset alone");
     }
 
     /// A SYN that comes while the queue of what the stack sends is full is dropped, as a

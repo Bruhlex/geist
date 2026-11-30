@@ -129,9 +129,17 @@ impl Stack {
         self.task.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
+    /// Says that the stack is about to stop, before the proxy's tasks are ended: a
+    /// connection they let go of from now on is reset at once, never closed in order
+    /// ([`Net::stopping`]).
+    pub(crate) fn stopping(&self) {
+        self.net.stopping();
+    }
+
     /// Resets every connection, closes every flow and the endpoint. Called when the
     /// proxy's own tasks have ended.
     pub(crate) async fn stop(&self) {
+        self.stopping();
         let Some(mut task) = self.take() else { return };
         self.stop.send_replace(true);
         if tokio::time::timeout(STOP_PATIENCE, &mut task).await.is_err() {

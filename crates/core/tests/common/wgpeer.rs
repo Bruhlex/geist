@@ -339,6 +339,9 @@ struct PhoneNet {
     others: Mutex<VecDeque<Vec<u8>>>,
     other_arrived: Notify,
     handshakes: AtomicU32,
+    /// Every FIN that came, as the phone's port and the address it came from: an orderly
+    /// end, which a reset that follows does not undo for an app that read it first.
+    fins: Mutex<Vec<(u16, SocketAddrV4)>>,
 }
 
 impl PhoneNet {
@@ -381,6 +384,7 @@ impl Phone {
             inner: Mutex::new(PhoneInner { iface, sockets: SocketSet::new(Vec::new()), device, start: std::time::Instant::now(), next_port: 49152 }),
             wake: Notify::new(),
             others: Mutex::new(VecDeque::new()),
+            fins: Mutex::new(Vec::new()),
             other_arrived: Notify::new(),
             handshakes: AtomicU32::new(0),
         });
@@ -398,14 +402,14 @@ impl Phone {
     /// not up after `wait`.
     pub async fn connect_within(&self, dst: SocketAddr, wait: Duration) -> io::Result<PhoneStream> {
         let SocketAddr::V4(dst) = dst else { panic!("the tunnel is IPv4") };
-        let handle = {
+        let (handle, port) = {
             let mut inner = self.net.lock();
             let inner = &mut *inner;
             let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 65535]));
             socket.set_nagle_enabled(false);
             inner.next_port += 1;
             socket.connect(inner.iface.context(), (IpAddress::Ipv4(*dst.ip()), dst.port()), inner.next_port).unwrap();
-            inner.sockets.add(socket)
+            (inner.sockets.add(socket), inner.next_port)
         };
         self.net.wake.notify_one();
         let until = tokio::time::Instant::now() + wait;
@@ -414,7 +418,7 @@ impl Phone {
             match state {
                 tcp::State::SynSent => {}
                 tcp::State::Closed => return Err(io::ErrorKind::ConnectionRefused.into()),
-                _ => return Ok(PhoneStream { net: self.net.clone(), handle }),
+                _ => return Ok(PhoneStream { net: self.net.clone(), handle, port, dst }),
             }
             if tokio::time::Instant::now() >= until {
                 self.net.lock().sockets.remove(handle);
@@ -495,6 +499,9 @@ async fn drive(mut link: Link, net: Arc<PhoneNet>, mut cmds: mpsc::UnboundedRece
         net.handshakes.store(link.handshakes, Ordering::SeqCst);
         while let Some(packet) = link.inbox.pop_front() {
             if packet.len() > 9 && packet[9] == 6 {
+                if let Some(fin) = fin_of(&packet) {
+                    net.fins.lock().unwrap().push(fin);
+                }
                 net.lock().device.rx.push_back(packet);
             } else {
                 net.others.lock().unwrap().push_back(packet);
@@ -504,10 +511,21 @@ async fn drive(mut link: Link, net: Arc<PhoneNet>, mut cmds: mpsc::UnboundedRece
     }
 }
 
+/// The phone's port and the sender of a TCP segment that carries a FIN; `None` for any
+/// other packet.
+fn fin_of(packet: &[u8]) -> Option<(u16, SocketAddrV4)> {
+    let ip = Ipv4Packet::new_checked(packet).ok()?;
+    let tcp = smoltcp::wire::TcpPacket::new_checked(ip.payload()).ok()?;
+    tcp.fin().then(|| (tcp.dst_port(), SocketAddrV4::new(ip.src_addr(), tcp.src_port())))
+}
+
 /// A TCP connection of the phone's, through the tunnel.
 pub struct PhoneStream {
     net: Arc<PhoneNet>,
     handle: SocketHandle,
+    /// The phone's port, and where the connection was made to.
+    port: u16,
+    dst: SocketAddrV4,
 }
 
 impl PhoneStream {
@@ -516,6 +534,11 @@ impl PhoneStream {
         self.net.lock().sockets.get_mut::<tcp::Socket>(self.handle).abort();
         self.net.wake.notify_one();
         std::mem::forget(self);
+    }
+
+    /// Whether a FIN came on this connection: the other side said it had ended it in order.
+    pub fn fin_arrived(&self) -> bool {
+        self.net.fins.lock().unwrap().contains(&(self.port, self.dst))
     }
 
     /// The largest segment the other side said it takes: what the proxy's SYN-ACK named.

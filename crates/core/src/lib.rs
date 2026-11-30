@@ -363,6 +363,12 @@ pub(crate) async fn shutdown_then(shared: &Arc<Shared>, last: impl Future<Output
     // first, so that the index has the end of every hold. Nothing waits for a held
     // exchange — the tasks are ended below, held or not.
     shared.holds.release_all();
+    // The peers' connections end with a reset alone: what the tasks let go of below is reset
+    // at once, not closed in order (a FIN would tell a device that a response, or a tunnel,
+    // had ended as it should).
+    if let Some(wireguard) = shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        wireguard.stopping();
+    }
     shared.tasks.shutdown().await;
     // The peers' connections are let go of by now; what is left of them is reset, so that
     // a device learns at once that the proxy is gone.
@@ -506,8 +512,13 @@ impl Drop for RunningProxy {
         if *self.shared.stopped.borrow() {
             return;
         }
+        let wireguard = self.shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // As in a stop: no connection of a peer's that the tasks let go of is closed in order.
+        if let Some(wireguard) = &wireguard {
+            wireguard.stopping();
+        }
         self.shared.tasks.abort();
-        if let Some(wireguard) = self.shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(wireguard) = wireguard {
             wireguard.abort();
         }
         // Dropping the server ends it.
