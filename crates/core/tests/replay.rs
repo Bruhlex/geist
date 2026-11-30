@@ -358,6 +358,23 @@ async fn compose_goes_through_the_rules() {
     proxy.entries(4).await;
     let raw = proxy.reader().raw(again[0]).unwrap();
     assert_eq!((raw.rules.len(), &raw.sent, origin.seen()[1].header("cookie")), (0, &None, Some(&b"k=v"[..])));
+
+    // Map Remote sends it elsewhere, Map Local answers it from a file.
+    let other = origin_raw_h1();
+    let file = proxy.tmp.path().join("local.json");
+    std::fs::write(&file, b"{\"local\":true}").unwrap();
+    let rules = json!({"version": 1, "map_local": [{"match": {"path": "/config"}, "path": file.to_str().unwrap()}], "map_remote": [{"match": {"path": "/moved/*"}, "to": format!("http://{}/v2", other.authority())}]});
+    proxy.running().set_rules(Rules::from_json(&rules).unwrap()).unwrap();
+    let moved = proxy.running().compose(compose("/moved/x?y=1"), ReplayIdentity::Plain).await.unwrap();
+    let local = proxy.running().compose(compose("/config"), ReplayIdentity::Plain).await.unwrap();
+    proxy.entries(6).await;
+    assert_eq!(head_text(&other.seen()[0]), format!("POST /v2/x?y=1 HTTP/1.1\r\nHost: {}\r\nCookie: k=v\r\nIf-None-Match: \"v0\"\r\nContent-Length: 2\r\n\r\n", other.authority()));
+    let raw = proxy.reader().raw(moved).unwrap();
+    assert_eq!((raw.url.as_str(), raw.sent.as_ref().map(|s| s.url.as_str()), raw.rules.as_slice()), (origin.url("/moved/x?y=1").as_str(), Some(other.url("/v2/x?y=1").as_str()), &["map_remote#0".to_string()][..]));
+    let raw = proxy.reader().raw(local).unwrap();
+    assert_eq!((raw.status, raw.outcome.as_str(), raw.rules.as_slice()), (200, "complete", &["map_local#0".to_string()][..]));
+    assert_eq!(std::fs::read(proxy.reader().response_body_path(local)).unwrap(), b"{\"local\":true}");
+    assert_eq!(origin.seen().len(), 2, "a mapped request reached the site it named");
 }
 
 #[tokio::test(flavor = "multi_thread")]

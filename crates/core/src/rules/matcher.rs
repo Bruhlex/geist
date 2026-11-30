@@ -316,15 +316,6 @@ impl Matcher {
                 (None, _) => true,
             }
     }
-
-    /// The part of the path pattern before its first wildcard: what a map rule replaces.
-    /// `/` for a rule without a path pattern.
-    pub fn path_prefix(&self) -> &str {
-        match self.path.as_deref() {
-            Some(path) => &path[..path.find(['*', '?']).unwrap_or(path.len())],
-            None => "/",
-        }
-    }
 }
 
 #[cfg(test)]
@@ -498,6 +489,5 @@ mod tests {
         assert!(!with_path.host_only() && with_path.names_host("www.bank.test", 443, Some("https")));
         assert!(!with_path.names_host("www.bank.test", 8443, Some("https")) && !with_path.names_host("www.bank.test", 443, None));
         assert!(m(None, Some("a.test"), None, Some("/*"), Some("*"), Some("*")).host_only());
-        assert_eq!((with_path.path_prefix(), host.path_prefix(), m(None, None, None, Some("/static/*.js"), None, None).path_prefix()), ("/login", "/", "/static/"));
     }
 }

@@ -129,13 +129,48 @@ fn text_response(out: &mut Respond, status: u16, text: &str) {
 
 /// Answers a stream with what a rule made the answer ([`crate::rules::apply::request`]):
 /// nothing goes to a site. A request body that is still coming is not read.
-async fn answer_canned(mut out: Respond, canned: crate::rules::Canned, head_only: bool, mut record: ExchangeWriter) {
-    crate::rules::apply::record_canned(&mut record, &canned, head_only);
-    let bodiless = head_only || canned.body.is_empty();
-    let queued = out.send_head(canned.status, for_client(&canned.headers), bodiless).and_then(|()| if bodiless { Ok(()) } else { out.send_data(Bytes::from(canned.body), true) });
+///
+/// The body is queued as it is read and as the client's windows let it out: of a mapped
+/// file one piece is in memory at a time.
+async fn answer_canned(mut out: Respond, mut canned: crate::rules::Canned, head_only: bool, mut record: ExchangeWriter) {
+    record.response_head(canned.status, canned.headers.clone());
+    let bodiless = head_only || canned.is_empty();
+    let mut outcome = Outcome::Complete;
+    if out.send_head(canned.status, for_client(&canned.headers), bodiless).is_err() {
+        outcome = Outcome::Incomplete;
+    }
+    while !bodiless && outcome == Outcome::Complete {
+        match canned.chunk().await {
+            Ok(Some(piece)) => {
+                let _ = record.response_body(&piece);
+                // A body that is all there ends the stream with its one piece.
+                let last = canned.file.is_none();
+                if out.send_data(piece, last).is_err() || out.sent().await.is_err() {
+                    outcome = Outcome::Incomplete;
+                }
+                if last {
+                    break;
+                }
+            }
+            Ok(None) => {
+                if out.send_data(Bytes::new(), true).is_err() {
+                    outcome = Outcome::Incomplete;
+                }
+                break;
+            }
+            // The file ended before the length the head promised.
+            Err(e) => {
+                out.reset(code::INTERNAL_ERROR);
+                outcome = Outcome::Failed(format!("the answer could not be completed: {e}"));
+            }
+        }
+    }
+    record.response_done();
     // Written as the client's windows allow; an error is the client taking the stream back.
-    let delivered = queued.is_ok() && out.sent().await.is_ok();
-    let _ = record.finish(if delivered { Outcome::Complete } else { Outcome::Incomplete });
+    if outcome == Outcome::Complete && out.sent().await.is_err() {
+        outcome = Outcome::Incomplete;
+    }
+    let _ = record.finish(outcome);
 }
 
 /// One stream: one request and its response.
@@ -188,7 +223,19 @@ async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Opti
     for note in ctx.notes.iter() {
         record.note(note);
     }
-    if let Some(note) = crate::upstream::not_forwarded_note(&req_headers, HttpVersion::H2) {
+    // The client speaks HTTP/2 and so does the site it asked. A site the rules sent the
+    // request to without TLS (Map Remote to an http:// URL) cannot: there is no ALPN to
+    // agree on HTTP/2 by.
+    let version = if ruled.is_some() && !url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:")) {
+        record.note(
+            "the rules sent this request to an http:// URL: without TLS the site was asked in HTTP/1.1, which is all the upstream client \
+             speaks there; the client was answered in HTTP/2, as it asked",
+        );
+        HttpVersion::H1
+    } else {
+        HttpVersion::H2
+    };
+    if let Some(note) = crate::upstream::not_forwarded_note(&req_headers, version) {
         record.note(&note);
     }
 
@@ -208,7 +255,7 @@ async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Opti
     let send = shared.upstream.send(UpstreamRequest {
         method,
         url,
-        version: HttpVersion::H2,
+        version,
         // The pseudo-headers are left out by the upstream client's side, not here.
         headers: req_headers,
         body,

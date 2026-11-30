@@ -31,7 +31,8 @@ pub(crate) enum Request {
     /// It goes to the site as [`Ruled::out`] has it.
     Forward(Box<Ruled>),
     /// The proxy answers it with this; nothing goes to the site. The record has the rule
-    /// and a note; the caller writes the answer and records it ([`record_canned`]).
+    /// and a note; the caller delivers the answer and records it as it does (for a request
+    /// nobody is delivered the answer of: [`record_canned`]).
     Answer(Canned),
     /// The client gets no answer: its connection is closed (HTTP/2: its stream reset).
     /// The text is what the exchange failed with, for the record.
@@ -49,6 +50,9 @@ pub(crate) fn request(shared: &Shared, record: &mut ExchangeWriter, method: &str
     let mut out = Outgoing::new(method, url, headers.to_vec());
     let verdict = active.on_request(&mut out);
     record.rules(&out.applied);
+    for note in &out.notes {
+        record.note(note);
+    }
     let by = out.applied.last().cloned().unwrap_or_default();
     match verdict {
         // A breakpoint holds nothing before stage 4, task 4.
@@ -58,8 +62,12 @@ pub(crate) fn request(shared: &Shared, record: &mut ExchangeWriter, method: &str
             }
             Request::Forward(Box::new(Ruled { active, out }))
         }
-        RequestVerdict::Answer(canned) => {
+        RequestVerdict::Answer(mut canned) => {
             record.note(&format!("answered by the proxy: rule {by} answered {}; nothing was sent to the site", canned.status));
+            // What the client is not told: which file, or why none.
+            if let Some(note) = canned.note.take() {
+                record.note(&note);
+            }
             Request::Answer(canned)
         }
         RequestVerdict::Drop => Request::Drop(format!("dropped by rule {by}: the exchange was ended without an answer; nothing was sent to the site")),
@@ -87,12 +95,25 @@ pub(crate) fn response(ruled: Option<&Ruled>, record: &mut ExchangeWriter, statu
     changed.then_some(incoming)
 }
 
-/// Puts an answer of the proxy's own on the record as the exchange's response. With
-/// `head_only` (the request was a `HEAD`) no body is delivered and none is recorded.
-pub(crate) fn record_canned(record: &mut ExchangeWriter, canned: &Canned, head_only: bool) {
+/// Puts an answer of the proxy's own on the record as the exchange's response, its body
+/// read to the end (a mapped file piece by piece). With `head_only` (the request was a
+/// `HEAD`) there is no body to record. An error is a file that could not be read to the
+/// length its head was given: what was read of it is on the record.
+pub(crate) async fn record_canned(record: &mut ExchangeWriter, canned: &mut Canned, head_only: bool) -> Result<(), String> {
     record.response_head(canned.status, canned.headers.clone());
-    if !head_only {
-        let _ = record.response_body(&canned.body);
+    let mut read = Ok(());
+    while !head_only {
+        match canned.chunk().await {
+            Ok(Some(piece)) => {
+                let _ = record.response_body(&piece);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                read = Err(format!("the answer could not be completed: {e}"));
+                break;
+            }
+        }
     }
     record.response_done();
+    read
 }

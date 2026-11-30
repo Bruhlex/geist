@@ -669,23 +669,40 @@ async fn answer_magic<W: AsyncWrite + Unpin>(w: &mut W, method: &str, url: &str,
 /// Answers a request with what a rule made the answer ([`crate::rules::apply::request`]):
 /// nothing goes to a site. The connection is kept when the client asked for that and the
 /// request had no body; a body is not read, and the connection ends with the answer.
-async fn answer_canned<W: AsyncWrite + Unpin>(w: &mut W, canned: crate::rules::Canned, head_only: bool, close: bool, mut record: ExchangeWriter) -> Next {
-    crate::rules::apply::record_canned(&mut record, &canned, head_only);
-    let mut headers = canned.headers;
+///
+/// The body is written as it is read: of a mapped file one piece is in memory at a time,
+/// and a client that reads slowly slows the reading down.
+async fn answer_canned<W: AsyncWrite + Unpin>(w: &mut W, mut canned: crate::rules::Canned, head_only: bool, close: bool, mut record: ExchangeWriter) -> Next {
+    record.response_head(canned.status, canned.headers.clone());
+    let mut headers = std::mem::take(&mut canned.headers);
     if close {
         headers.push(Header::new("connection", b"close"));
     }
     let head = ResponseHead { status: canned.status, reason: reason_phrase(canned.status).to_string(), version: 1, headers };
-    let mut answer = http1::write_response_head(&head);
-    if !head_only {
-        answer.extend_from_slice(&canned.body);
+    let mut delivered = w.write_all(&http1::write_response_head(&head)).await.is_ok();
+    let mut failed = None;
+    while !head_only && delivered {
+        match canned.chunk().await {
+            Ok(Some(piece)) => {
+                let _ = record.response_body(&piece);
+                delivered = w.write_all(&piece).await.is_ok();
+            }
+            Ok(None) => break,
+            // The file ended before the length the head promised: the message cannot be
+            // completed, and the connection ends with it.
+            Err(e) => failed = Some(format!("the answer could not be completed: {e}")),
+        }
+        if failed.is_some() {
+            break;
+        }
     }
-    let written = async {
-        w.write_all(&answer).await?;
-        w.flush().await
-    };
-    let delivered = written.await.is_ok();
-    let _ = record.finish(if delivered { Outcome::Complete } else { Outcome::Incomplete });
+    record.response_done();
+    delivered = delivered && failed.is_none() && w.flush().await.is_ok();
+    let _ = record.finish(match failed {
+        Some(why) => Outcome::Failed(why),
+        None if delivered => Outcome::Complete,
+        None => Outcome::Incomplete,
+    });
     if delivered && !close { Next::KeepAlive } else { Next::Close }
 }
 
@@ -762,6 +779,16 @@ where
         None => (head.method.clone(), url, head.headers.clone()),
     };
     claim_identity(&mut record, ctx.identity.as_ref(), &url);
+    // A request that came without TLS and leaves with it (Map Remote to an https:// URL):
+    // its connection has no identity, and the site is shown what such a request always is.
+    if ruled.is_some() && ctx.identity.is_none() && url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:")) {
+        let shown = shared.upstream.fixed();
+        record.identity(shown.label());
+        record.note(&format!(
+            "identity: the client sent no ClientHello (it asked over http://) and the rules sent its request to an https:// URL: the site was shown {}, as for a request that came on no TLS connection",
+            shown.label()
+        ));
+    }
     for note in ctx.notes.iter().cloned().chain(http1::spelling_notes(&head)) {
         record.note(&note);
     }

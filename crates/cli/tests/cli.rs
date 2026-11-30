@@ -1497,3 +1497,65 @@ fn rules_work_on_a_file_without_a_proxy_and_a_bad_file_stops_run() {
     assert!(out.status.code() == Some(1) && said.contains("bad.json") && said.contains("block#1: ") && said.contains("gopher"), "{said}");
     assert!(!tmp.path().join("s").exists(), "a run that did not start left a session");
 }
+
+#[test]
+fn map_rules_are_added_listed_and_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = origin();
+    let (other, kept) = keeping_origin();
+    let run = Run::start(tmp.path(), "s", &[]);
+    let control = run.control.to_str().unwrap().to_string();
+    // From inside the directory, so that a path given relative to it can be told apart.
+    let here = tmp.path().canonicalize().unwrap();
+    let rules = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_geist")).arg("rules").args(args).args(["--control", &control]).current_dir(&here).env_remove("EDITOR").env_remove("VISUAL").stdin(Stdio::null()).output().unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let out = rules(args);
+        assert!(out.status.success(), "rules {args:?}: {}", stderr(&out));
+        stdout(&out)
+    };
+    let get = |path: &str| get_through(&run.http, &format!("http://{site}{path}"), "");
+    std::fs::create_dir(here.join("files")).unwrap();
+    std::fs::write(here.join("files/hello.txt"), "from disk").unwrap();
+    std::fs::write(here.join("down.html"), "<p>down</p>").unwrap();
+    let dir = here.join("files");
+    let (dir, down) = (dir.to_str().unwrap(), here.join("down.html").to_str().unwrap().to_string());
+
+    // Map Local: a directory given relative to where the command runs is kept absolute.
+    assert_eq!(ok(&["map-local", "add", &format!("{site}/local/*"), "files"]), format!("map_local#0  on   200  {site}/local/* -> {dir}\n"));
+    let answer = get("/local/hello.txt");
+    assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.contains("\r\ncontent-type: text/plain; charset=utf-8\r\n") && answer.ends_with("from disk"), "{answer}");
+    assert!(get("/local/../down.html").starts_with("HTTP/1.1 403 "), "a path out of the directory was served");
+    assert_eq!(ok(&["map-local", "add", &format!("{site}/page"), &down, "--status", "503", "--content-type", "text/html"]), format!("map_local#1  on   503  {site}/page -> {down}  (text/html)\n"));
+    let answer = get("/page");
+    assert!(answer.starts_with("HTTP/1.1 503 ") && answer.contains("\r\ncontent-type: text/html\r\n") && answer.ends_with("<p>down</p>"), "{answer}");
+    assert_eq!(ok(&["map-local", "list"]), format!("map_local#0  on   200  {site}/local/* -> {dir}\nmap_local#1  on   503  {site}/page -> {down}  (text/html)\n"));
+    assert_eq!(ok(&["map-local", "remove", "0"]), format!("removed map_local#0  200  {site}/local/* -> {dir}\n"));
+    assert!(get("/local/hello.txt").ends_with("ok"), "a removed rule still answered");
+    let out = rules(&["map-local", "remove", "4"]);
+    assert!(!out.status.success() && stderr(&out).contains("map_local#4"), "{}", stderr(&out));
+    let out = rules(&["map-local", "add", "*", "files", "--status", "99"]);
+    assert!(!out.status.success() && stderr(&out).contains("status"), "{}", stderr(&out));
+
+    // Map Remote.
+    assert_eq!(ok(&["map-remote", "list"]), "no map remote rules\n");
+    assert_eq!(ok(&["map-remote", "add", &format!("{site}/api/*"), &format!("http://{other}/v2")]), format!("map_remote#0  on   {site}/api/* -> http://{other}/v2\n"));
+    assert!(get("/api/items?x=1").ends_with("ok"));
+    assert_eq!(kept.lock().unwrap().last().map(String::as_str), Some(format!("GET /v2/items?x=1 HTTP/1.1\r\nHost: {other}\r\n\r\n").as_str()));
+    assert_eq!(ok(&["map-remote", "remove", "0"]), format!("removed map_remote#0  {site}/api/* -> http://{other}/v2\n"));
+    assert_eq!(ok(&["map-remote", "add", &format!("{site}/api/*"), &format!("http://{other}"), "--keep-host"]), format!("map_remote#0  on   {site}/api/* -> http://{other}  (keep host)\n"));
+    assert!(get("/api/items").ends_with("ok"));
+    assert_eq!(kept.lock().unwrap().last().map(String::as_str), Some(format!("GET /api/items HTTP/1.1\r\nHost: {site}\r\n\r\n").as_str()));
+    let out = rules(&["map-remote", "add", "*", "ftp://example.com"]);
+    assert!(!out.status.success() && stderr(&out).contains("\"to\""), "{}", stderr(&out));
+    assert_eq!(kept.lock().unwrap().len(), 2);
+
+    // `show` names the rule on each exchange it touched.
+    run.wait_index(6);
+    let listed = stdout(&geist(&["show", run.session.to_str().unwrap()]));
+    assert!(listed.lines().any(|l| l.contains("/local/hello.txt") && l.ends_with("  rules: map_local#0")), "{listed}");
+    assert!(listed.lines().any(|l| l.contains("/api/items?x=1") && l.ends_with("  rules: map_remote#0")), "{listed}");
+    let shown = stdout(&geist(&["show", run.session.to_str().unwrap(), "5"]));
+    assert!(shown.contains(&format!("\nGET http://{site}/api/items?x=1\n")) && shown.contains(&format!("\nGET http://{other}/v2/items?x=1\n")), "{shown}");
+}

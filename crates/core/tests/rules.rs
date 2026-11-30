@@ -621,3 +621,458 @@ async fn a_bad_rule_file_stops_the_start_with_the_rule_id() {
     proxy.running().set_rules(Rules::from_json(&json!({"version": 1, "block_cookies": {"on": true}})).unwrap()).unwrap();
     assert!(Rules::load(&file).unwrap().block_cookies.on);
 }
+
+// ---- Map Local and Map Remote ----
+
+#[path = "common/site.rs"]
+mod site;
+
+/// A request line for `path` of `origin` exactly as given: a client library would tidy a
+/// path with `..` in it before sending, an attacker's would not.
+fn raw_get(origin: &RawOrigin, path: &str) -> String {
+    format!("GET http://{}{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", origin.authority(), origin.authority())
+}
+
+fn notes(proxy: &TestProxy, seq: u64) -> Vec<String> {
+    proxy.reader().raw(seq).unwrap().notes
+}
+
+/// Every file of the session, read whole: what could have leaked into the record.
+fn session_bytes(proxy: &TestProxy) -> Vec<u8> {
+    fn walk(dir: &Path, into: &mut Vec<u8>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() { walk(&path, into) } else { into.extend(std::fs::read(&path).unwrap()) }
+        }
+    }
+    let mut all = Vec::new();
+    walk(&proxy.session_dir(), &mut all);
+    all
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn map_local_serves_a_file_with_its_type() {
+    let origin = origin_raw_h1();
+    let tls = origin_tls(&["h2", "http/1.1"]);
+    let files = tempfile::tempdir().unwrap();
+    let file = |name: &str, content: &[u8]| {
+        std::fs::write(files.path().join(name), content).unwrap();
+        files.path().join(name).to_str().unwrap().to_string()
+    };
+    let big = noise(3 * 1024 * 1024 + 17);
+    let rules = json!({"version": 1, "map_local": [
+        {"match": {"path": "/app.js"}, "path": file("local-app.js", b"console.log('local')\n")},
+        {"match": {"path": "/down"}, "path": file("maintenance.data", b"{\"down\":true}"), "status": 503, "content_type": "application/problem+json"},
+        {"match": {"path": "/big*"}, "path": file("big.bin", &big)},
+        {"match": {"path": "/empty"}, "path": file("empty.txt", b"")},
+        {"on": false, "match": {"path": "/off"}, "path": file("off.txt", b"off")}]});
+    let proxy = proxy_with(rules, |cfg| cfg.upstream.extra_roots_pem = Some(tls.root_pem.clone())).await;
+
+    // The file as it is, with the type of its name, and one connection for it all.
+    let mut client = proxy.connect().await;
+    client.write_all(get(&origin, "/app.js?v=7", "Cookie: k=v\r\n").as_bytes()).await.unwrap();
+    let res = read_response(&mut client, "GET").await.unwrap();
+    assert_eq!((res.status, res.body.as_slice()), (200, &b"console.log('local')\n"[..]), "{}", res.head);
+    assert_eq!((res.header("content-type").as_deref(), res.header("content-length").as_deref(), res.header("cache-control").as_deref(), res.header("connection")), (Some("text/javascript; charset=utf-8"), Some("21"), Some("no-cache"), None));
+    // HEAD: the head alone, with the length the body would have.
+    client.write_all(get(&origin, "/app.js", "").replacen("GET", "HEAD", 1).as_bytes()).await.unwrap();
+    let head = read_response(&mut client, "HEAD").await.unwrap();
+    assert_eq!((head.status, head.header("content-length").as_deref(), head.body.len()), (200, Some("21"), 0));
+    // The rule's status and type.
+    client.write_all(get(&origin, "/down", "").as_bytes()).await.unwrap();
+    let res = read_response(&mut client, "GET").await.unwrap();
+    assert_eq!((res.status, res.header("content-type").as_deref(), res.body.as_slice()), (503, Some("application/problem+json"), &b"{\"down\":true}"[..]));
+    client.write_all(get(&origin, "/empty", "").as_bytes()).await.unwrap();
+    let res = read_response(&mut client, "GET").await.unwrap();
+    assert_eq!((res.status, res.header("content-type").as_deref(), res.header("content-length").as_deref(), res.body.len()), (200, Some("text/plain; charset=utf-8"), Some("0"), 0));
+    // A large file arrives whole (it is read as it is delivered), and a name without a
+    // known extension is `application/octet-stream`.
+    client.write_all(get(&origin, "/big", "").as_bytes()).await.unwrap();
+    let res = read_response(&mut client, "GET").await.unwrap();
+    assert_eq!((res.status, res.header("content-type").as_deref(), res.header("content-length"), res.body == big), (200, Some("application/octet-stream"), Some(big.len().to_string()), true));
+    // A rule that is off, and a path no rule is for, go to the site.
+    client.write_all(get(&origin, "/off", "").as_bytes()).await.unwrap();
+    assert_eq!(read_response(&mut client, "GET").await.unwrap().body, b"ok");
+    assert_eq!(origin.seen().iter().map(|s| s.target.as_str()).collect::<Vec<_>>(), ["/off"], "a mapped request reached the site");
+    // A request with a body is answered without it being read; the connection then ends.
+    let post = format!("POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: 5\r\n\r\nhello", origin.url("/app.js"), origin.authority());
+    let answer = String::from_utf8(raw_bytes(&proxy, post.as_bytes()).await).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.contains("\r\nconnection: close\r\n") && answer.ends_with("console.log('local')\n"), "{answer}");
+
+    // HTTP/2: the same, the large one through the client's windows.
+    let send = h2_connection(&proxy, &tls).await;
+    let (status, headers, body) = h2_get(&send, &tls, "/app.js", &[]).await.unwrap();
+    assert_eq!((status, value_of(&headers, "content-type"), value_of(&headers, "content-length"), body.as_slice()), (200, Some("text/javascript; charset=utf-8"), Some("21"), &b"console.log('local')\n"[..]));
+    let (status, _, body) = h2_get(&send, &tls, "/big/2", &[]).await.unwrap();
+    assert!(status == 200 && body == big, "{status}, {} bytes", body.len());
+    let (status, headers, body) = h2_get(&send, &tls, "/empty", &[]).await.unwrap();
+    assert_eq!((status, value_of(&headers, "content-length"), body.len()), (200, Some("0"), 0));
+    assert!(tls.seen().is_empty(), "a mapped request reached the site");
+
+    // The record: the rule, the file's bytes as the response, where they came from.
+    proxy.entries(10).await;
+    let raw = proxy.reader().raw(1).unwrap();
+    assert_eq!((raw.status, raw.outcome.as_str(), raw.rules.as_slice(), &raw.sent, &raw.remote_addr, raw.res_bytes), (200, "complete", &strings(&["map_local#0"])[..], &None, &None, 21));
+    assert!(raw.notes.iter().any(|note| note.contains("rule map_local#0 answered 200") && note.contains("nothing was sent to the site")), "{:?}", raw.notes);
+    assert!(raw.notes.iter().any(|note| note.contains("local-app.js")), "{:?}", raw.notes);
+    assert_eq!(std::fs::read(proxy.reader().response_body_path(1)).unwrap(), b"console.log('local')\n");
+    assert_eq!((proxy.reader().raw(2).unwrap().res_bytes, proxy.reader().raw(3).unwrap().status, proxy.reader().raw(3).unwrap().rules), (0, 503, strings(&["map_local#1"])));
+    assert_eq!(std::fs::read(proxy.reader().response_body_path(5)).unwrap(), big);
+    assert_eq!((proxy.reader().raw(9).unwrap().res_bytes, proxy.reader().raw(9).unwrap().rules), (big.len() as u64, strings(&["map_local#2"])));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn map_local_serves_from_a_directory_by_the_rest_of_the_path() {
+    let origin = origin_raw_h1();
+    let tls = origin_tls(&["h2", "http/1.1"]);
+    let files = tempfile::tempdir().unwrap();
+    let site = files.path().join("site");
+    std::fs::create_dir_all(site.join("css/themes")).unwrap();
+    std::fs::write(site.join("index.html"), "<h1>local</h1>").unwrap();
+    std::fs::write(site.join("css/site.css"), "body{}").unwrap();
+    std::fs::write(site.join("css/themes/dark.css"), "body{color:#fff}").unwrap();
+    std::fs::write(site.join("a b.txt"), "spaced").unwrap();
+    std::fs::write(site.join("app-1a2b.js"), "hashed").unwrap();
+    std::os::unix::fs::symlink("css/site.css", site.join("alias.css")).unwrap();
+    let dir = site.to_str().unwrap();
+    let rules = json!({"version": 1, "map_local": [
+        {"match": {"path": "/static/*"}, "path": dir},
+        {"match": {"path": "/assets/app-*.js"}, "path": dir},
+        {"match": {"path": "/override/site.css"}, "path": site.join("css").to_str().unwrap()}]});
+    let proxy = proxy_with(rules, |cfg| cfg.upstream.extra_roots_pem = Some(tls.root_pem.clone())).await;
+
+    let fetch = |path: &'static str| {
+        let request = get(&origin, path, "");
+        let addr = proxy.addr;
+        async move { raw_exchange(addr, "GET", request.as_bytes()).await }
+    };
+    for (path, kind, body) in [
+        // What follows the pattern's fixed part is looked up under the directory.
+        ("/static/index.html", "text/html; charset=utf-8", "<h1>local</h1>"),
+        ("/static/css/site.css?v=3", "text/css; charset=utf-8", "body{}"),
+        ("/static/css/themes/dark.css", "text/css; charset=utf-8", "body{color:#fff}"),
+        // A name is percent-decoded; a link that stays inside the directory is followed.
+        ("/static/a%20b.txt", "text/plain; charset=utf-8", "spaced"),
+        ("/static/alias.css", "text/css; charset=utf-8", "body{}"),
+        // The fixed part is whole segments: the rest of the file's name is part of the name.
+        ("/assets/app-1a2b.js", "text/javascript; charset=utf-8", "hashed"),
+        ("/override/site.css", "text/css; charset=utf-8", "body{}"),
+    ] {
+        let res = fetch(path).await;
+        assert_eq!((res.status, res.header("content-type").as_deref(), String::from_utf8_lossy(&res.body).as_ref()), (200, Some(kind), body), "{path}: {}", res.head);
+    }
+    // A directory is not listed, and no file is guessed for it.
+    for path in ["/static/", "/static/css", "/static/css/", "/static/missing.css"] {
+        let res = fetch(path).await;
+        assert_eq!(res.status, 404, "{path}: {}", String::from_utf8_lossy(&res.body));
+        assert!(!String::from_utf8_lossy(&res.body).contains("index.html") && !String::from_utf8_lossy(&res.body).contains("site.css"), "{path} was listed");
+    }
+    // What no rule is for goes to the site.
+    assert_eq!(fetch("/other/index.html").await.body, b"ok");
+    assert_eq!(origin.seen().len(), 1);
+
+    let send = h2_connection(&proxy, &tls).await;
+    let (status, headers, body) = h2_get(&send, &tls, "/static/css/themes/dark.css", &[]).await.unwrap();
+    assert_eq!((status, value_of(&headers, "content-type"), body.as_slice()), (200, Some("text/css; charset=utf-8"), &b"body{color:#fff}"[..]));
+    assert_eq!(h2_get(&send, &tls, "/static/css/", &[]).await.unwrap().0, 404);
+    assert!(tls.seen().is_empty());
+    proxy.entries(14).await;
+    assert_eq!((proxy.reader().raw(6).unwrap().rules, proxy.reader().raw(7).unwrap().rules), (strings(&["map_local#1"]), strings(&["map_local#2"])));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn map_local_never_leaves_its_directory() {
+    let origin = origin_raw_h1();
+    let tls = origin_tls(&["h2", "http/1.1"]);
+    let files = tempfile::tempdir().unwrap();
+    let site = files.path().join("site");
+    std::fs::create_dir_all(site.join("css")).unwrap();
+    std::fs::write(site.join("css/site.css"), "body{}").unwrap();
+    // Beside the directory, not in it: what must never be served.
+    const SECRET: &[u8] = b"-----BEGIN PRIVATE KEY----- hunter2 -----END PRIVATE KEY-----";
+    std::fs::write(files.path().join("secret.txt"), SECRET).unwrap();
+    std::fs::create_dir(files.path().join("private")).unwrap();
+    std::fs::write(files.path().join("private/secret.txt"), SECRET).unwrap();
+    // Links inside the directory that lead out of it: to a file, to a directory, by a
+    // relative and by an absolute path.
+    std::os::unix::fs::symlink("../secret.txt", site.join("link.txt")).unwrap();
+    std::os::unix::fs::symlink(files.path().join("secret.txt"), site.join("abs.txt")).unwrap();
+    std::os::unix::fs::symlink(files.path().join("private"), site.join("vault")).unwrap();
+    std::os::unix::fs::symlink("..", site.join("up")).unwrap();
+    let rules = json!({"version": 1, "map_local": [{"match": {"path": "/static/*"}, "path": site.to_str().unwrap()}]});
+    let proxy = proxy_with(rules, |cfg| cfg.upstream.extra_roots_pem = Some(tls.root_pem.clone())).await;
+    let abs = files.path().join("secret.txt");
+    let abs = abs.to_str().unwrap();
+
+    let refused = [
+        "/static/../secret.txt".to_string(),
+        "/static/css/../../secret.txt".to_string(),
+        "/static/%2e%2e/secret.txt".to_string(),
+        "/static/%2E%2E/secret.txt".to_string(),
+        "/static/.%2e/secret.txt".to_string(),
+        "/static/css/%2e%2e/%2e%2e/secret.txt".to_string(),
+        "/static/%2e%2e%2fsecret.txt".to_string(),
+        "/static/..%2fsecret.txt".to_string(),
+        "/static/..%5csecret.txt".to_string(),
+        "/static/link.txt".to_string(),
+        "/static/abs.txt".to_string(),
+        "/static/vault/secret.txt".to_string(),
+        "/static/up/secret.txt".to_string(),
+        "/static/css/site.css%00.txt".to_string(),
+        "/static/%00".to_string(),
+        "/static/css%2fsite.css".to_string(),
+        // The absolute path, percent-encoded so that it is one segment.
+        format!("/static/{}", abs.replace('/', "%2f")),
+    ];
+    for path in &refused {
+        let answer = raw_bytes(&proxy, raw_get(&origin, path).as_bytes()).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{path} was answered:\n{text}");
+        assert!(!contains(&answer, b"hunter2") && !text.contains(files.path().to_str().unwrap()), "{path} leaked:\n{text}");
+    }
+    // An absolute path written out is a path under the directory like any other: not there.
+    let answer = raw_bytes(&proxy, raw_get(&origin, &format!("/static/{abs}")).as_bytes()).await;
+    assert!(answer.starts_with(b"HTTP/1.1 404 ") && !contains(&answer, b"hunter2"), "{}", String::from_utf8_lossy(&answer));
+    // What is inside is served, also right after a refusal — and what matters is where a
+    // path ends, not how it gets there: a link out and a way back in ends inside.
+    for path in ["/static/css/site.css", "/static/up/site/css/site.css"] {
+        let answer = raw_bytes(&proxy, raw_get(&origin, path).as_bytes()).await;
+        assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n") && answer.ends_with(b"body{}"), "{path}: {}", String::from_utf8_lossy(&answer));
+    }
+
+    // HTTP/2 the same.
+    let send = h2_connection(&proxy, &tls).await;
+    for path in ["/static/%2e%2e/secret.txt", "/static/link.txt", "/static/vault/secret.txt", "/static/a%00b"] {
+        let (status, _, body) = h2_get(&send, &tls, path, &[]).await.unwrap();
+        assert!(status == 403 && !contains(&body, b"hunter2"), "{path}: {status} {}", String::from_utf8_lossy(&body));
+    }
+    assert!(origin.seen().is_empty() && tls.seen().is_empty(), "a refused request was sent to the site instead");
+
+    // The record says why, and holds nothing of the file either.
+    proxy.entries(refused.len() + 3 + 4).await;
+    let raw = proxy.reader().raw(1).unwrap();
+    assert_eq!((raw.status, raw.rules.as_slice()), (403, &strings(&["map_local#0"])[..]));
+    assert!(raw.notes.iter().any(|note| note.contains("refused") && note.contains("..") && note.contains("nothing was opened")), "{:?}", raw.notes);
+    assert!(notes(&proxy, 10).iter().any(|note| note.contains("refused") && note.contains("link.txt") && note.contains("leads out of")), "{:?}", notes(&proxy, 10));
+    assert!(notes(&proxy, 15).iter().any(|note| note.contains("refused") && note.contains("NUL")), "{:?}", notes(&proxy, 15));
+    assert!(!contains(&session_bytes(&proxy), b"hunter2"), "the secret is in the session");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn map_local_missing_file_is_404() {
+    let origin = origin_raw_h1();
+    let files = tempfile::tempdir().unwrap();
+    std::fs::create_dir(files.path().join("site")).unwrap();
+    let gone = files.path().join("gone.json");
+    let rules = json!({"version": 1, "map_local": [
+        {"match": {"path": "/config.json"}, "path": gone.to_str().unwrap()},
+        {"match": {"path": "/static/*"}, "path": files.path().join("site").to_str().unwrap()},
+        {"match": {"path": "/nowhere/*"}, "path": files.path().join("no-such-dir").to_str().unwrap()}]});
+    let proxy = proxy_with(rules, |_| {}).await;
+
+    for path in ["/config.json", "/static/app.js", "/nowhere/app.js"] {
+        let res = h1(&proxy, &get(&origin, path, "")).await;
+        let said = String::from_utf8_lossy(&res.body).into_owned();
+        assert_eq!((res.status, res.header("content-type").as_deref()), (404, Some("text/plain; charset=utf-8")), "{path}");
+        // The client is told that there is nothing, not where on this machine there is nothing.
+        assert!(said.starts_with("geist: Map Local") && !said.contains(files.path().to_str().unwrap()), "{said}");
+    }
+    assert!(origin.seen().is_empty(), "a request for a missing file went to the site");
+    proxy.entries(3).await;
+    let raw = proxy.reader().raw(1).unwrap();
+    assert_eq!((raw.status, raw.outcome.as_str(), raw.rules.as_slice()), (404, "complete", &strings(&["map_local#0"])[..]));
+    // The record names the path that was looked for.
+    assert!(raw.notes.iter().any(|note| note.contains("gone.json") && note.contains("not there")), "{:?}", raw.notes);
+    assert!(notes(&proxy, 2).iter().any(|note| note.contains("app.js") && note.contains("not there")), "{:?}", notes(&proxy, 2));
+    assert!(notes(&proxy, 3).iter().any(|note| note.contains("no-such-dir")), "{:?}", notes(&proxy, 3));
+
+    // The file appears: the next request has it. Nothing was remembered.
+    std::fs::write(&gone, b"{}").unwrap();
+    let res = h1(&proxy, &get(&origin, "/config.json", "")).await;
+    assert_eq!((res.status, res.header("content-type").as_deref(), res.body.as_slice()), (200, Some("application/json"), &b"{}"[..]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn map_remote_sends_the_request_to_the_other_site_with_its_host_header() {
+    let (first, other) = (origin_raw_h1(), origin_raw_h1());
+    other.respond_with(&b"HTTP/1.1 200 OK\r\nX-Site: other\r\nContent-Length: 5\r\n\r\nother"[..]);
+    let rules = json!({"version": 1, "map_remote": [
+        {"match": {"host": "127.0.0.1", "port": first.addr.port(), "path": "/api/*"}, "to": format!("http://{}/v2", other.authority())},
+        {"match": {"host": "127.0.0.1", "port": first.addr.port(), "path": "/same/*"}, "to": format!("http://{}", other.authority())}]});
+    let proxy = proxy_with(rules, |_| {}).await;
+
+    let lines = format!("X-First: 1\r\nOrigin: http://{0}\r\nReferer: http://{0}/page\r\nCookie: k=v\r\n", first.authority());
+    let res = h1(&proxy, &get(&first, "/api/items?x=1&y=%20", &lines)).await;
+    assert_eq!((res.status, res.header("x-site").as_deref(), res.body.as_slice()), (200, Some("other"), &b"other"[..]));
+    // The other site: the target's path in place of the pattern's fixed part, the query
+    // kept, `Host` the target's — and every other line as the client sent it, where it
+    // stood: `Origin` and `Referer` still name the site the client asked.
+    let seen = other.seen();
+    assert_eq!(
+        String::from_utf8_lossy(&seen[0].head),
+        format!("GET /v2/items?x=1&y=%20 HTTP/1.1\r\nHost: {}\r\n{lines}\r\n", other.authority())
+    );
+    // A target without a path: the request's path stays.
+    let post = format!("POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: 5\r\n\r\nhello", first.url("/same/a/b"), first.authority());
+    assert_eq!(h1(&proxy, &post).await.status, 200);
+    let seen = other.seen();
+    assert_eq!((String::from_utf8_lossy(&seen[1].head).into_owned(), seen[1].body.as_slice()), (format!("POST /same/a/b HTTP/1.1\r\nHost: {}\r\nContent-Length: 5\r\n\r\n", other.authority()), &b"hello"[..]));
+    // What the rule is not for goes where it was addressed.
+    assert_eq!(h1(&proxy, &get(&first, "/web", "")).await.body, b"ok");
+    assert_eq!(first.seen().iter().map(|s| s.target.as_str()).collect::<Vec<_>>(), ["/web"]);
+
+    proxy.entries(3).await;
+    assert_eq!((proxy.reader().raw(1).unwrap().rules, proxy.reader().raw(2).unwrap().rules, proxy.reader().raw(3).unwrap().rules), (strings(&["map_remote#0"]), strings(&["map_remote#1"]), Vec::new()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn map_remote_keep_host_keeps_the_original_host_header() {
+    let (first, other) = (origin_raw_h1(), origin_raw_h1());
+    let (tls_first, tls_other) = (origin_tls(&["h2", "http/1.1"]), origin_tls(&["h2", "http/1.1"]));
+    let rules = json!({"version": 1, "map_remote": [
+        {"match": {"port": first.addr.port()}, "to": format!("http://{}", other.authority()), "keep_host": true},
+        {"match": {"port": tls_first.addr.port(), "path": "/kept/*"}, "to": format!("https://{}", tls_other.authority()), "keep_host": true},
+        {"match": {"port": tls_first.addr.port()}, "to": format!("https://{}", tls_other.authority())}]});
+    let proxy = proxy_with(rules, |cfg| cfg.upstream.extra_roots_pem = Some(format!("{}{}", tls_first.root_pem, tls_other.root_pem))).await;
+
+    assert_eq!(h1(&proxy, &get(&first, "/x", "X-A: 1\r\n")).await.status, 200);
+    assert_eq!(String::from_utf8_lossy(&other.seen()[0].head), format!("GET /x HTTP/1.1\r\nHost: {}\r\nX-A: 1\r\n\r\n", first.authority()));
+    assert!(first.seen().is_empty());
+
+    // HTTP/2: `:authority` is what `Host` is to HTTP/1. The record says what was asked for
+    // of the upstream client, and the site what arrived.
+    let send = h2_connection(&proxy, &tls_first).await;
+    assert_eq!(h2_get(&send, &tls_first, "/kept/1", &[("x-a", "1")]).await.unwrap().0, 200);
+    assert_eq!(h2_get(&send, &tls_first, "/moved/1", &[("x-a", "1")]).await.unwrap().0, 200);
+    assert!(tls_first.seen().is_empty());
+    let seen = tls_other.seen();
+    assert_eq!(seen.iter().map(|s| (s.version.as_str(), s.target.as_str())).collect::<Vec<_>>(), [("HTTP/2.0", "/kept/1"), ("HTTP/2.0", "/moved/1")]);
+    proxy.entries(3).await;
+    let authority = |seq: u64| {
+        let raw = proxy.reader().raw(seq).unwrap();
+        let sent = raw.sent.expect("the request that left differs");
+        (sent.url, sent.headers.iter().find(|h| h.name == ":authority").map(|h| String::from_utf8_lossy(&h.value).into_owned()))
+    };
+    assert_eq!(authority(3), (tls_other.url("/moved/1"), Some(tls_other.authority())));
+    assert_eq!(authority(2).0, tls_other.url("/kept/1"));
+    // Over HTTP/2 the upstream client makes `:authority` from the URL: a host that is
+    // kept is sent as a `host` line beside it, and the record says so.
+    assert_eq!(seen[0].header("host"), Some(tls_first.authority().as_bytes()), "{:?}", seen[0].headers);
+    assert_eq!(seen[1].header("host"), None, "{:?}", seen[1].headers);
+    assert!(notes(&proxy, 2).iter().any(|note| note.contains("keep_host") && note.contains(":authority")), "{:?}", notes(&proxy, 2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn map_remote_to_https_from_an_http_request_and_back() {
+    let plain = origin_raw_h1();
+    let (tls, tls_asked) = (origin_tls(&["http/1.1"]), origin_tls(&["h2", "http/1.1"]));
+    let rules = json!({"version": 1, "map_remote": [
+        // What is asked of the plain site over http goes to the TLS site, and the other way round.
+        {"match": {"scheme": "http", "port": plain.addr.port(), "path": "/up/*"}, "to": format!("https://{}/secure", tls.authority())},
+        {"match": {"scheme": "https", "port": tls_asked.addr.port()}, "to": format!("http://{}/plain", plain.authority())}]});
+    let proxy = proxy_with(rules, |cfg| cfg.upstream.extra_roots_pem = Some(format!("{}{}", tls.root_pem, tls_asked.root_pem))).await;
+
+    // http → https: the proxy speaks TLS to the target; the client never did.
+    assert_eq!(h1(&proxy, &get(&plain, "/up/a?b=1", "X-A: 1\r\n")).await.status, 200);
+    let seen = tls.seen();
+    assert_eq!((seen.len(), seen[0].version.as_str(), seen[0].target.as_str()), (1, "HTTP/1.1", "/secure/a?b=1"));
+    assert_eq!(seen[0].lines(), [format!("Host: {}", tls.authority()), "X-A: 1".to_string()]);
+    assert!(plain.seen().is_empty());
+
+    // https → http, from an HTTP/1 client and from an HTTP/2 client: the target is asked
+    // in HTTP/1.1, which is all there is without TLS, and each client is answered in the
+    // version it speaks.
+    let tcp = connect_through(proxy.addr, &tls_asked.authority()).await;
+    let mut client = BufReader::new(tls_connect(tcp, &proxy.ca_pem(), "127.0.0.1", &["http/1.1"]).await.unwrap());
+    client.write_all(format!("GET /one HTTP/1.1\r\nHost: {}\r\nX-B: 2\r\n\r\n", tls_asked.authority()).as_bytes()).await.unwrap();
+    assert_eq!(read_response(&mut client, "GET").await.unwrap().body, b"ok");
+    let send = h2_connection(&proxy, &tls_asked).await;
+    let (status, _, body) = h2_get(&send, &tls_asked, "/two?q=1", &[("x-b", "2")]).await.unwrap();
+    assert_eq!((status, body.as_slice()), (200, &b"ok"[..]));
+    let seen = plain.seen();
+    assert_eq!(String::from_utf8_lossy(&seen[0].head), format!("GET /plain/one HTTP/1.1\r\nHost: {}\r\nX-B: 2\r\n\r\n", plain.authority()));
+    assert_eq!((seen[1].version.as_str(), seen[1].target.as_str(), seen[1].header("x-b")), ("HTTP/1.1", "/plain/two?q=1", Some(&b"2"[..])));
+    assert_eq!(seen[1].header("host"), Some(plain.authority().as_bytes()));
+    assert!(tls_asked.seen().is_empty());
+
+    proxy.entries(3).await;
+    let raw = proxy.reader().raw(3).unwrap();
+    assert_eq!((raw.proto.as_str(), raw.rules.as_slice(), raw.sent.as_ref().map(|s| s.url.as_str())), ("HTTP/2.0", &strings(&["map_remote#1"])[..], Some(plain.url("/plain/two?q=1").as_str())));
+    assert!(raw.notes.iter().any(|note| note.contains("HTTP/1.1") && note.contains("http://")), "{:?}", raw.notes);
+    // No identity is claimed for a request that sent no ClientHello; one is for the one that did.
+    assert_eq!(raw.identity, None);
+    assert!(proxy.reader().raw(1).unwrap().identity.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn map_remote_keeps_the_client_identity() {
+    use site::*;
+    use geist_core::upstream::Identity;
+    let (asked, other) = (site(&["h2", "http/1.1"]), site(&["h2", "http/1.1"]));
+    let roots = format!("{}{}", asked.root_pem, other.root_pem);
+    let rules = json!({"version": 1, "map_remote": [{"match": {"host": "localhost", "port": asked.port}, "to": format!("https://localhost:{}", other.port)}]});
+    let proxy = proxy_with(rules, |cfg| {
+        cfg.upstream.extra_roots_pem = Some(roots);
+        cfg.upstream.identity = Identity::Mirror;
+    })
+    .await;
+
+    let chrome = browser(&proxy, "chrome_149").build().unwrap();
+    let res = chrome.get(asked.url("/x?y=1")).header("x-test", "1").send().await.unwrap();
+    assert_eq!((res.status(), res.version()), (wreq::StatusCode::OK, wreq::Version::HTTP_2));
+    proxy.entries(1).await;
+
+    // The site the request was mapped to sees the client, not the proxy: the same hello
+    // (JA4 and all) and the same HTTP/2 opening as the client showed the proxy.
+    let raw = proxy.reader().raw(1).unwrap();
+    assert_eq!((raw.identity.as_deref(), raw.rules.as_slice()), (Some("mirrored"), &strings(&["map_remote#0"])[..]), "{:?}", raw.notes);
+    let record = conn_record(&proxy, 1, |r| !r["identity"].is_null()).await;
+    assert_eq!(record["identity"]["kind"], "mirrored", "{}", record["identity"]);
+    let visits = other.visits();
+    assert_eq!(visits.len(), 1, "{visits:#?}");
+    assert_same_client(&record, &visits[0]);
+    let client = recorded_hello(&record);
+    assert_eq!(visits[0].hello.ja4().ja4, client.ja4().ja4, "the other site saw another JA4 than the client's");
+    assert_eq!(visits[0].h2.as_ref().unwrap().akamai(), "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p");
+    // The site that was asked for got no request at all.
+    assert_eq!((asked.requests(), asked.visits().len()), (0, 0));
+    assert_eq!(raw.sent.as_ref().map(|s| s.url.clone()), Some(other.url("/x?y=1")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_record_shows_both_urls() {
+    let (first, other) = (origin_raw_h1(), origin_raw_h1());
+    let rules = json!({"version": 1, "map_remote": [{"match": {"port": first.addr.port(), "path": "/api/*"}, "to": format!("http://{}/v2", other.authority())}], "block_cookies": {"on": true}});
+    let proxy = proxy_with(rules, |cfg| cfg.api = Some("127.0.0.1:0".parse().unwrap())).await;
+    assert_eq!(h1(&proxy, &get(&first, "/api/items?x=1", "Cookie: k=v\r\nAccept: */*\r\n")).await.status, 200);
+    proxy.entries(1).await;
+    let (asked, sent_to) = (first.url("/api/items?x=1"), other.url("/v2/items?x=1"));
+
+    // The exchange is the client's: its URL and host are the ones it asked for.
+    let raw = proxy.reader().raw(1).unwrap();
+    assert_eq!((raw.url.as_str(), raw.host.as_str(), raw.rules.as_slice()), (asked.as_str(), "127.0.0.1", &strings(&["map_remote#0", "block_cookies"])[..]));
+    let pairs = |headers: &[geist_core::http1::Header]| headers.iter().map(|h| format!("{}: {}", h.name, String::from_utf8_lossy(&h.value))).collect::<Vec<_>>();
+    assert_eq!(pairs(&raw.req_headers), [format!("Host: {}", first.authority()), "Cookie: k=v".into(), "Accept: */*".into()]);
+    // Beside it, where it went and as what.
+    let sent = raw.sent.as_ref().expect("the request that left differs");
+    assert_eq!((sent.method.as_str(), sent.url.as_str()), ("GET", sent_to.as_str()));
+    assert_eq!(pairs(&sent.headers), [format!("Host: {}", other.authority()), "Accept: */*".into()]);
+    assert_eq!(raw.remote_addr.as_deref(), Some(other.authority().as_str()), "where the request really went");
+    assert!(raw.notes.iter().any(|note| note.contains("map_remote#0") && note.contains(&sent_to)), "{:?}", raw.notes);
+
+    let text = proxy.reader().detail(1).unwrap();
+    let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what:?} is not in:\n{text}"));
+    assert!(at(&format!("\nGET {asked}\n")) < at("\n>>> REQUEST AS SENT (") && at("\n>>> REQUEST AS SENT (") < at(&format!("\nGET {sent_to}\n")), "{text}");
+    assert!(at("\nrules: map_remote#0, block_cookies\n") < at("\n>>> REQUEST ("));
+    let index = index_text(&proxy);
+    let line = index.lines().find(|l| l.contains("\"kind\":\"http\"")).unwrap();
+    assert!(line.contains(&format!("\"url\":\"{asked}\"")) && line.contains("\"rules\":[\"map_remote#0\",\"block_cookies\"]"), "{line}");
+    let api = proxy.running().api_addr().unwrap();
+    let res = raw_exchange(api, "GET", format!("GET /sessions/active/entries/1?bodies=0 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", api.port()).as_bytes()).await;
+    let entry: Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!((entry["url"].as_str(), entry["sent"]["url"].as_str(), entry["remoteAddr"]["port"].as_u64()), (Some(asked.as_str()), Some(sent_to.as_str()), Some(u64::from(other.addr.port()))), "{entry}");
+}

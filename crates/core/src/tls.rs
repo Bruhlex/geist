@@ -1085,11 +1085,11 @@ pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, head: RequestHead, scheme
                 }
                 record.note(&format!("answered by the proxy: rule {id} answered 403; nothing was sent to the site"));
                 let mut canned = crate::rules::Canned::text(403, &format!("blocked by rule {id}; the request was not sent to the site"));
-                crate::rules::apply::record_canned(&mut record, &canned, false);
+                let mut answer = canned.body.clone();
+                let _ = crate::rules::apply::record_canned(&mut record, &mut canned, false).await;
                 canned.headers.push(Header::new("connection", b"close"));
                 let head = http1::ResponseHead { status: 403, reason: "Forbidden".to_string(), version: 1, headers: canned.headers };
-                let mut answer = http1::write_response_head(&head);
-                answer.extend_from_slice(&canned.body);
+                answer.splice(0..0, http1::write_response_head(&head));
                 let delivered = io.write_all(&answer).await.is_ok() && io.flush().await.is_ok();
                 let _ = record.finish(if delivered { Outcome::Complete } else { Outcome::Incomplete });
                 return;

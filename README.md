@@ -247,6 +247,11 @@ geist rules block add '*.ads.example'    # answer 403 to every request for those
 geist rules block add 'example.com/track/*' --drop   # close the connection instead
 geist rules block list                   # block#0  on   403   *.ads.example
 geist rules block remove 0               # by the number in the list; the later ones move up
+geist rules map-local add 'example.com/static/*' ./build        # answer from a directory of this machine
+geist rules map-local add 'example.com/api/config' ./config.json --status 200 --content-type application/json
+geist rules map-remote add 'api.example.com/v1/*' http://127.0.0.1:3000/v1   # send it to another site
+geist rules map-remote add 'example.com' https://staging.example.com --keep-host
+geist rules map-local list               # and `map-remote list`; `remove N` as for block
 geist rules no-caching on|off
 geist rules block-cookies on|off
 ```
@@ -310,9 +315,11 @@ does not start; a `set` on a running proxy is refused whole, and the rules that 
 force stay in force and stay in the file. Regular expressions are compiled once, when the
 rules are set; nothing is compiled per request.
 
-**What each kind does** (this build: the block list and the two switches; Map Local, Map
-Remote, rewrite rules and breakpoints are read, checked and kept, and **not applied
-yet**):
+**What each kind does** (this build: the block list, Map Local, Map Remote and the two
+switches; rewrite rules and breakpoints are read, checked and kept, and **not applied
+yet**). In this order: a block rule that matches ends the exchange; otherwise a Map Local
+rule that matches answers it, and no other rule touches an exchange a rule answered;
+otherwise a Map Remote rule that matches says where it goes, and then the switches act.
 
 - **Block.** The first block rule that matches ends the exchange: nothing is sent to the
   site, and no other rule touches it. `"403"`: the proxy answers `403 Forbidden` with one
@@ -321,6 +328,7 @@ yet**):
   gets no answer. Over HTTP/1 its connection is closed; over HTTP/2 the stream is reset
   (`CANCEL`) and the connection with its other streams goes on. The exchange is recorded
   as `failed`, with `dropped by rule block#N: …` as its error.
+- **Map Local** and **Map Remote**: see below.
 - **No Caching**, as Charles does it. From the request `If-Modified-Since` and
   `If-None-Match` are removed, and `Cache-Control: no-cache` and `Pragma: no-cache` are
   set. From the response `ETag`, `Last-Modified` and `Expires` are removed, and
@@ -338,7 +346,84 @@ yet**):
   blocked URL is answered by the rule, and nothing leaves.
 - **WebSocket and other upgrades**: the proxy sends an upgrade itself, as the client wrote
   it, and of the rules only the block list is applied to it. A rule that would have
-  changed the request is named in a note (`not applied: block_cookies …`).
+  changed or answered the request (a map rule too) is named in a note (`not applied:
+  block_cookies …`).
+
+**Map Local: an answer from this machine's disk.** `{"match":M,"path":"/abs/path","status":200,"content_type":null}`.
+The request is not sent anywhere; the answer is a file.
+
+- `path` is absolute (`rules map-local add` makes it so). When it is a **file**, that
+  file answers every request the rule matches. When it is a **directory**, the request's
+  path is looked up under it: what follows the *fixed part* of the rule's path pattern —
+  the pattern up to its first wildcard, cut back to whole segments. With
+  `"path":"/static/*"` and the directory `/work/build`, `/static/css/app.css?v=3` is
+  `/work/build/css/app.css`; with `/assets/app-*.js` the fixed part is `/assets/`, and
+  `/assets/app-1a2b.js` is `/work/build/app-1a2b.js`; a rule without a path pattern looks
+  up the whole path. Names are percent-decoded (`a%20b.txt` is `a b.txt`); the query is
+  not part of the name.
+- The answer has the rule's `status`, `content-type` (the rule's `content_type`; else by
+  the file's extension — `.html`, `.css`, `.js`, `.json`, `.svg`, `.png`, `.woff2`, … —
+  else `application/octet-stream`), `content-length`, and `cache-control: no-cache`: a
+  file that is mapped is a file that is being changed. Nothing else: no header the site
+  would have sent. A `HEAD` gets the head alone. A request with a body is answered
+  without its body being read, and its connection ends.
+- The file is read as it is delivered — one piece (64 KiB) in memory at a time, over
+  HTTP/1 and over HTTP/2 alike — and is opened anew for every request: change it, reload.
+- **No listings, no guessing.** A directory is `404`, with or without a trailing `/`;
+  no `index.html` is tried. A file that is not there is `404`. The answer says `Map
+  Local: there is no file for this request` and nothing of this machine's paths; the
+  path that was looked for is in a note on the exchange.
+- **Nothing outside the rule's directory is served, or opened.** The request's path comes
+  from the client, and through it from any page it loads. A path with a `..` segment —
+  written out or percent-encoded (`%2e%2e`, `.%2e`) —, with an encoded `/` or `\` inside
+  a segment, or with a NUL (`%00`) is refused before anything is looked at. What is left
+  is resolved by the file system, every symbolic link followed, and must lie inside the
+  resolved directory: a link in the directory that points out of it is refused, one that
+  ends inside it is served. Only a regular file is opened (not a pipe, not a device),
+  and only if the handle is the file that was resolved. Refused is `403`, the reason in a
+  note on the exchange; the file outside is never opened. (Everything *inside* the
+  directory can be asked for, hidden files too: map a directory you would publish.)
+- The exchange is recorded with the file's bytes as its response body, the rule in
+  `rules`, and the notes `answered by the proxy: rule map_local#0 answered 200; nothing
+  was sent to the site` and `Map Local served /work/build/css/app.css (1234 bytes)`.
+
+**Map Remote: the same request, to another site.** `{"match":M,"to":"https://host[:port][/prefix]","keep_host":false}`.
+
+- The request goes to the scheme, host and port of `to`. When `to` has **no path**, the
+  request's path stays as it is (`"to":"http://127.0.0.1:3000"`: `/api/items?x=1` goes to
+  `http://127.0.0.1:3000/api/items?x=1`). When it **has a path** — a bare `/` too — that
+  path takes the place of the fixed part of the rule's path pattern (`"path":"/api/*"`,
+  `"to":"http://127.0.0.1:3000/v2"`: it goes to `http://127.0.0.1:3000/v2/items?x=1`).
+  The query is kept. `to` carries no query, no fragment and no user name.
+- `Host` (HTTP/2: `:authority`) names the new target, changed where it stands. With
+  `"keep_host":true` the site is shown the host the client named. Over HTTP/1 that is the
+  `Host` line, untouched. Over HTTP/2 the upstream client makes `:authority` from the URL
+  and cannot be told otherwise: the kept host is then sent as a `host` line beside it,
+  and a note on the exchange says so.
+- **Nothing else of the request changes.** `Origin` and `Referer` still name the site the
+  client asked; so do cookies, which the client chose for that site. A target that checks
+  `Origin`, or a response that redirects to the target's own name, behaves accordingly:
+  rewrite rules (not yet applied) are for that.
+- **The target sees the client, as the site would have.** The request goes out through
+  the same upstream client with the connection's identity: a mirrored browser is
+  mirrored at the target. (A mirror is the client's hello only for the host name that
+  hello names: mapped to *another host name*, the request is shown the stand-in profile,
+  and the exchange says so, as for any request whose URL names another host than its
+  connection's hello.)
+- **Across schemes.** `http://` → `https://`: the proxy speaks TLS to the target; the
+  client's connection had no ClientHello to mirror, so the site is shown what a request
+  without a TLS connection always is, and a note says so. `https://` → `http://`: the
+  target is asked without TLS; an HTTP/2 client is answered in HTTP/2 while the target
+  is asked in HTTP/1.1 (there is no HTTP/2 without TLS here), which a note says. An
+  HTTP/1 client mapped to a target that only speaks HTTP/2 fails as such a pair always
+  does: the proxy translates in that one direction only.
+- The local-target rule holds: a client from the network is not taken to `127.0.0.1` by
+  a Map Remote rule either, unless `--allow-local-targets`.
+- **The record shows both URLs.** The exchange stays the client's: `url`, `host` and
+  `req_headers` are what it asked. `sent` has the URL and head that left, `remote_addr`
+  where it really went, `http/NNNNNN.txt` both requests one after the other, and a note
+  says `map_remote#0: the request was sent to http://127.0.0.1:3000/v2/items?x=1, not to
+  the URL the client asked for`.
 
 **Only what is read can be changed.** A tunnel that is passed through unread
 (`--passthrough`, outside `--focus`, not TLS) shows no requests. It can be blocked, and
@@ -1303,6 +1388,8 @@ What follows from mirroring:
   memory.
 - The helpers for trusting the CA are macOS only, and so are naming the client's process
   and the system proxy. The iOS profile is unsigned.
-- **Rules**: Map Local, Map Remote, rewrite rules and breakpoints can be written into the
-  rule file and are checked, and are not applied yet. Rules do not reach inside WebSocket messages, and of
+- **Rules**: rewrite rules and breakpoints can be written into the rule file and are
+  checked, and are not applied yet. Map Local answers with the file alone: no header of
+  the site's, no `index.html` for a directory, no range requests (a `Range` header gets
+  the whole file). Rules do not reach inside WebSocket messages, and of
   an upgrade request only the block list is asked.

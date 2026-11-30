@@ -11,7 +11,7 @@ use geist_core::api;
 use geist_core::http1::Header;
 use geist_core::marks::{self, Mark, Marks};
 use geist_core::replay::{self, ComposeRequest};
-use geist_core::rules::{Block, BlockAction, Match, Rules, Toggle};
+use geist_core::rules::{Block, BlockAction, MapLocal, MapRemote, Match, Rules, Toggle};
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
@@ -64,8 +64,8 @@ enum Command {
     /// Have a running proxy send a request of your making: a recorded one with changes, one
     /// written down in a file, or one made of flags alone; prints the new exchange's number
     Compose(ComposeArgs),
-    /// The rules by which the proxy changes traffic: the block list, No Caching, Block
-    /// Cookies. They are a running proxy's (set at once, and written to its rule file),
+    /// The rules by which the proxy changes traffic: the block list, Map Local, Map
+    /// Remote, No Caching, Block Cookies. They are a running proxy's (set at once, and written to its rule file),
     /// or, with --file, a rule file's
     Rules {
         #[command(subcommand)]
@@ -185,6 +185,17 @@ enum RulesCommand {
         #[command(subcommand)]
         command: BlockCommand,
     },
+    /// Map Local: requests that are answered with a file of this machine instead of
+    /// being sent
+    MapLocal {
+        #[command(subcommand)]
+        command: MapLocalCommand,
+    },
+    /// Map Remote: requests that are sent to another site than the one they name
+    MapRemote {
+        #[command(subcommand)]
+        command: MapRemoteCommand,
+    },
     /// No Caching: requests go out without their validators and ask for a fresh answer,
     /// responses come back without what a cache keeps them by
     NoCaching {
@@ -219,6 +230,71 @@ enum BlockCommand {
         at: RulesAt,
     },
     /// Remove the block rule `block#N`. The rules after it move up by one
+    Remove {
+        #[arg(value_name = "N")]
+        n: usize,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+}
+
+#[derive(Subcommand)]
+enum MapLocalCommand {
+    /// Answer what matches a pattern (`[scheme://]host[:port][/path][?query]`, `*` any run
+    /// of characters) from PATH: a file, or a directory under which what follows the
+    /// pattern's fixed part is looked up (`example.com/static/*` and `./build`:
+    /// `/static/css/app.css` is `./build/css/app.css`)
+    Add {
+        #[arg(value_name = "PATTERN")]
+        pattern: String,
+        /// A file or a directory; kept as an absolute path
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// The status of the answer
+        #[arg(long, value_name = "N", default_value_t = 200)]
+        status: u16,
+        /// The content type of the answer [default: by the file's extension]
+        #[arg(long, value_name = "T")]
+        content_type: Option<String>,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the Map Local rules, each with its id (`map_local#N`)
+    List {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Remove the rule `map_local#N`. The rules after it move up by one
+    Remove {
+        #[arg(value_name = "N")]
+        n: usize,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+}
+
+#[derive(Subcommand)]
+enum MapRemoteCommand {
+    /// Send what matches a pattern to TO instead (`http[s]://host[:port][/prefix]`): its
+    /// scheme, host and port; a path in it takes the place of the pattern's fixed part,
+    /// without one the request's path stays
+    Add {
+        #[arg(value_name = "PATTERN")]
+        pattern: String,
+        #[arg(value_name = "TO")]
+        to: String,
+        /// Leave the Host header (HTTP/2: :authority) as the client sent it
+        #[arg(long)]
+        keep_host: bool,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the Map Remote rules, each with its id (`map_remote#N`)
+    List {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Remove the rule `map_remote#N`. The rules after it move up by one
     Remove {
         #[arg(value_name = "N")]
         n: usize,
@@ -679,6 +755,31 @@ fn block_line(rule: &Block) -> String {
     format!("{action:<4}  {}", rule.r#match.describe())
 }
 
+/// One Map Local rule as `rules map-local` lists it: status, pattern, where the answer
+/// comes from, and the content type when the rule names one.
+fn map_local_line(rule: &MapLocal) -> String {
+    let kind = rule.content_type.as_deref().map(|kind| format!("  ({kind})")).unwrap_or_default();
+    format!("{}  {} -> {}{kind}", rule.status, rule.r#match.describe(), rule.path)
+}
+
+fn map_remote_line(rule: &MapRemote) -> String {
+    format!("{} -> {}{}", rule.r#match.describe(), rule.to, if rule.keep_host { "  (keep host)" } else { "" })
+}
+
+/// A list of rules as the `list` commands print it: `<list>#N  on|off  <rule>`.
+fn rule_lines(list: &str, lines: impl Iterator<Item = (bool, String)>, none: &str) -> String {
+    let lines: String = lines.enumerate().map(|(n, (on, line))| format!("{list}#{n}  {:<3}  {line}\n", if on { "on" } else { "off" })).collect();
+    if lines.is_empty() { format!("{none}\n") } else { lines }
+}
+
+/// Takes rule `n` out of `list`, or says that there is none.
+fn remove_rule<T>(rules: &mut Vec<T>, n: usize, list: &str, command: &str) -> io::Result<T> {
+    if n >= rules.len() {
+        return Err(io::Error::other(format!("there is no {list}#{n}: `rules {command} list` shows the {} there are", rules.len())));
+    }
+    Ok(rules.remove(n))
+}
+
 fn switch_line(name: &str, toggle: &Toggle) -> String {
     match (toggle.on, toggle.r#match.len()) {
         (false, _) => format!("{name} off\n"),
@@ -757,21 +858,50 @@ fn rules(command: RulesCommand) -> io::Result<()> {
             print(&format!("block#{n}  on   {}\n", block_line(rule)))
         }
         RulesCommand::Block { command: BlockCommand::List { at } } => {
-            let rules = rules_get(&at)?;
-            if rules.block.is_empty() {
-                return print("no block rules\n");
-            }
-            let lines: String = rules.block.iter().enumerate().map(|(n, rule)| format!("block#{n}  {:<3}  {}\n", if rule.on { "on" } else { "off" }, block_line(rule))).collect();
-            print(&lines)
+            print(&rule_lines("block", rules_get(&at)?.block.iter().map(|rule| (rule.on, block_line(rule))), "no block rules"))
         }
         RulesCommand::Block { command: BlockCommand::Remove { n, at } } => {
             let mut rules = rules_get(&at)?;
-            if n >= rules.block.len() {
-                return Err(io::Error::other(format!("there is no block#{n}: `rules block list` shows the {} there are", rules.block.len())));
-            }
-            let removed = rules.block.remove(n);
+            let removed = remove_rule(&mut rules.block, n, "block", "block")?;
             rules_put(&at, &rules)?;
             print(&format!("removed block#{n}  {}\n", block_line(&removed)))
+        }
+        RulesCommand::MapLocal { command: MapLocalCommand::Add { pattern, path, status, content_type, at } } => {
+            let matching = Match::from_pattern(&pattern).map_err(io::Error::other)?;
+            // A rule outlives the directory this command was run in.
+            let path = std::path::absolute(&path)?;
+            let path = path.to_str().ok_or_else(|| io::Error::other(format!("the path {} is not text, and a rule file is", path.display())))?.to_string();
+            let mut rules = rules_get(&at)?;
+            rules.map_local.push(MapLocal { on: true, r#match: matching, path, status, content_type });
+            rules_put(&at, &rules)?;
+            let n = rules.map_local.len() - 1;
+            print(&format!("map_local#{n}  on   {}\n", map_local_line(&rules.map_local[n])))
+        }
+        RulesCommand::MapLocal { command: MapLocalCommand::List { at } } => {
+            print(&rule_lines("map_local", rules_get(&at)?.map_local.iter().map(|rule| (rule.on, map_local_line(rule))), "no map local rules"))
+        }
+        RulesCommand::MapLocal { command: MapLocalCommand::Remove { n, at } } => {
+            let mut rules = rules_get(&at)?;
+            let removed = remove_rule(&mut rules.map_local, n, "map_local", "map-local")?;
+            rules_put(&at, &rules)?;
+            print(&format!("removed map_local#{n}  {}\n", map_local_line(&removed)))
+        }
+        RulesCommand::MapRemote { command: MapRemoteCommand::Add { pattern, to, keep_host, at } } => {
+            let matching = Match::from_pattern(&pattern).map_err(io::Error::other)?;
+            let mut rules = rules_get(&at)?;
+            rules.map_remote.push(MapRemote { on: true, r#match: matching, to, keep_host });
+            rules_put(&at, &rules)?;
+            let n = rules.map_remote.len() - 1;
+            print(&format!("map_remote#{n}  on   {}\n", map_remote_line(&rules.map_remote[n])))
+        }
+        RulesCommand::MapRemote { command: MapRemoteCommand::List { at } } => {
+            print(&rule_lines("map_remote", rules_get(&at)?.map_remote.iter().map(|rule| (rule.on, map_remote_line(rule))), "no map remote rules"))
+        }
+        RulesCommand::MapRemote { command: MapRemoteCommand::Remove { n, at } } => {
+            let mut rules = rules_get(&at)?;
+            let removed = remove_rule(&mut rules.map_remote, n, "map_remote", "map-remote")?;
+            rules_put(&at, &rules)?;
+            print(&format!("removed map_remote#{n}  {}\n", map_remote_line(&removed)))
         }
         RulesCommand::NoCaching { state, at } => {
             let mut rules = rules_get(&at)?;

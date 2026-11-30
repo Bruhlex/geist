@@ -559,10 +559,10 @@ async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWrit
     let ruled = match crate::rules::apply::request(shared, &mut record, &prepared.method, &prepared.url, &prepared.sent) {
         crate::rules::apply::Request::Untouched => None,
         crate::rules::apply::Request::Forward(ruled) => Some(ruled),
-        crate::rules::apply::Request::Answer(canned) => {
+        crate::rules::apply::Request::Answer(mut canned) => {
             let _ = record.request_body(&prepared.body);
-            crate::rules::apply::record_canned(&mut record, &canned, prepared.method.eq_ignore_ascii_case("HEAD"));
-            let _ = record.finish(Outcome::Complete);
+            let read = crate::rules::apply::record_canned(&mut record, &mut canned, prepared.method.eq_ignore_ascii_case("HEAD")).await;
+            let _ = record.finish(read.map_or_else(Outcome::Failed, |()| Outcome::Complete));
             return;
         }
         crate::rules::apply::Request::Drop(why) => {
@@ -575,10 +575,20 @@ async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWrit
         Some(ruled) => (ruled.out.method.clone(), ruled.out.url.clone(), ruled.out.headers.clone()),
         None => (prepared.method.clone(), prepared.url.clone(), prepared.sent.clone()),
     };
+    // A rule that sent the request elsewhere (Map Remote): what the site is shown is
+    // judged by where it really goes, and without TLS there is no HTTP/2 to speak.
+    let mut version = expected;
+    if url != prepared.url {
+        claim_identity(&mut record, Some(&prepared.identity), &url);
+        if version == HttpVersion::H2 && !url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:")) {
+            version = HttpVersion::H1;
+            record.note("the rules sent this request to an http:// URL: without TLS the site was asked in HTTP/1.1, which is all the upstream client speaks there");
+        }
+    }
     let request = UpstreamRequest {
         method,
         url,
-        version: expected,
+        version,
         headers,
         body: (!prepared.body.is_empty()).then(|| body_from(prepared.body.clone())),
         allow_local: prepared.allow_local,

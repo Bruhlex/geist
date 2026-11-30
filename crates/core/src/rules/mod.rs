@@ -8,16 +8,20 @@
 //! them through the same two functions ([`apply`]), and nowhere else is anything changed.
 //!
 //! **Which rules there are in this stage's first two tasks:** the block list (answer 403,
-//! or drop the connection), No Caching and Block Cookies. Rewrite rules and breakpoints
-//! are read, checked and kept — a regular expression is compiled when the rules are set,
-//! under a size limit, never per request — and applied by the tasks that follow.
+//! or drop the connection), Map Local and Map Remote ([`map`]), No Caching and Block
+//! Cookies. Rewrite rules and breakpoints are read, checked and kept — a regular
+//! expression is compiled when the rules are set, under a size limit, never per request —
+//! and applied by the tasks that follow.
 //!
 //! **What a rule is matched against** is the request as the client asked for it: its
 //! method and its URL ([`Outgoing::asked_url`]), on the request side and on the response
 //! side alike, whatever an earlier rule has made of the URL since.
 //!
-//! **Order.** The first block rule that matches ends the exchange. Otherwise No Caching,
-//! then Block Cookies. Within a list the first rule that matches is the one applied.
+//! **Order.** The first block rule that matches ends the exchange. Otherwise the first Map
+//! Local rule that matches answers it, and no other rule touches an exchange a rule
+//! answered. Otherwise the first Map Remote rule that matches says where it goes; then No
+//! Caching, then Block Cookies. Within a list the first rule that matches is the one
+//! applied.
 //!
 //! **Never silent.** Every rule that changed something is named in the exchange's record
 //! (`"rules": ["block#0"]`), by its id `<list>#<index>`; the two switches are `no_caching`
@@ -28,6 +32,7 @@
 
 pub(crate) mod apply;
 pub mod file;
+pub mod map;
 pub mod matcher;
 
 pub use file::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Op, REGEX_SIZE_LIMIT, Rewrite, Rules, Step, Toggle, What, Where};
@@ -49,11 +54,13 @@ pub struct Outgoing {
     /// The URL as the client asked for it: what rules are matched against, on both sides
     /// of the exchange. `url` is this until a rule changes it.
     pub asked_url: String,
+    /// What the exchange's record must say about what the rules did, beside their ids.
+    pub notes: Vec<String>,
 }
 
 impl Outgoing {
     pub fn new(method: &str, url: &str, headers: Vec<Header>) -> Outgoing {
-        Outgoing { method: method.to_string(), url: url.to_string(), headers, applied: Vec::new(), asked_url: url.to_string() }
+        Outgoing { method: method.to_string(), url: url.to_string(), headers, applied: Vec::new(), asked_url: url.to_string(), notes: Vec::new() }
     }
 }
 
@@ -67,12 +74,19 @@ pub struct Incoming {
 }
 
 /// An answer the proxy gives itself, in place of a site's.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Canned {
     pub status: u16,
     /// With `content-length`; without anything that belongs to one connection.
     pub headers: Vec<Header>,
+    /// The body, when it is not `file`.
     pub body: Vec<u8>,
+    /// The body as a file that is open and read as it is delivered (Map Local): as long
+    /// as the `content-length` among `headers` says.
+    pub file: Option<map::CannedFile>,
+    /// What the record says about the answer and the client is not told: the local path
+    /// that was served, or why none was.
+    pub note: Option<String>,
 }
 
 impl Canned {
@@ -80,12 +94,34 @@ impl Canned {
     pub fn text(status: u16, text: &str) -> Canned {
         let body = format!("geist: {text}\n").into_bytes();
         let headers = vec![Header::new("content-type", b"text/plain; charset=utf-8"), Header::new("content-length", body.len().to_string().as_bytes())];
-        Canned { status, headers, body }
+        Canned { status, headers, body, file: None, note: None }
+    }
+
+    /// How long the body is: `body`'s length, or the file's as the head has it.
+    pub fn len(&self) -> u64 {
+        match &self.file {
+            Some(_) => crate::http1::header(&self.headers, "content-length").and_then(|v| std::str::from_utf8(v).ok()).and_then(|v| v.parse().ok()).unwrap_or(0),
+            None => self.body.len() as u64,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The next piece of the body, however it is kept; `None` at its end. An error is a
+    /// file that could not be read to the length its head was given.
+    pub async fn chunk(&mut self) -> std::io::Result<Option<bytes::Bytes>> {
+        match &mut self.file {
+            Some(file) => file.chunk().await,
+            None if self.body.is_empty() => Ok(None),
+            None => Ok(Some(bytes::Bytes::from(std::mem::take(&mut self.body)))),
+        }
     }
 }
 
 /// What becomes of a request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum RequestVerdict {
     /// It goes to the site, as [`Outgoing`] now has it.
     Forward,
@@ -160,6 +196,8 @@ pub struct Active {
     rules: Rules,
     /// Of every list: the rules that are switched on, each with its id.
     block: Vec<CompiledBlock>,
+    map_local: Vec<(String, Matcher, MapLocal)>,
+    map_remote: Vec<(String, Matcher, MapRemote)>,
     rewrite: Vec<CompiledRewrite>,
     breakpoints: Vec<CompiledBreakpoint>,
     /// `None`: off. An empty list: every request.
@@ -171,7 +209,7 @@ pub struct Active {
 
 impl Default for Active {
     fn default() -> Active {
-        Active { rules: Rules::default(), block: Vec::new(), rewrite: Vec::new(), breakpoints: Vec::new(), no_caching: None, block_cookies: None, hosts: Vec::new() }
+        Active { rules: Rules::default(), block: Vec::new(), map_local: Vec::new(), map_remote: Vec::new(), rewrite: Vec::new(), breakpoints: Vec::new(), no_caching: None, block_cookies: None, hosts: Vec::new() }
     }
 }
 
@@ -300,7 +338,8 @@ impl Active {
                 return Err(format!("{id}: content_type {content_type:?} cannot be a header value"));
             }
             if rule.on {
-                active.hosts.push((id, matcher));
+                active.hosts.push((id.clone(), matcher.clone()));
+                active.map_local.push((id, matcher, rule.clone()));
             }
         }
         for (i, rule) in rules.map_remote.iter().enumerate() {
@@ -308,7 +347,8 @@ impl Active {
             let matcher = named(&id, &rule.r#match)?;
             check_target(&rule.to).map_err(|e| format!("{id}: {e}"))?;
             if rule.on {
-                active.hosts.push((id, matcher));
+                active.hosts.push((id.clone(), matcher.clone()));
+                active.map_remote.push((id, matcher, rule.clone()));
             }
         }
         for (i, rule) in rules.rewrite.iter().enumerate() {
@@ -385,6 +425,20 @@ impl Active {
                 BlockAction::Forbidden => RequestVerdict::Answer(Canned::text(403, &format!("blocked by rule {} ({}); the request was not sent to the site", rule.id, rule.pattern))),
                 BlockAction::Drop => RequestVerdict::Drop,
             };
+        }
+        // Map Local: answered from this machine's disk; no site is asked.
+        if let Some((id, _, rule)) = self.map_local.iter().find(|(_, matcher, _)| matcher.matches(&method, &asked)) {
+            name(&mut req.applied, id);
+            return RequestVerdict::Answer(map::local(rule, &asked, map::fixed_prefix(rule.r#match.path.as_deref())));
+        }
+        // Map Remote: the same request, to another site.
+        if let Some((id, _, rule)) = self.map_remote.iter().find(|(_, matcher, _)| matcher.matches(&method, &asked)) {
+            let target = map::remote(rule, &asked);
+            req.notes.push(format!("{id}: the request was sent to {target}, not to the URL the client asked for"));
+            if let Some(note) = map::retarget(req, &target, rule.keep_host) {
+                req.notes.push(format!("{id}: {note}"));
+            }
+            name(&mut req.applied, id);
         }
         if switched(&self.no_caching, &method, &asked) {
             // What makes a request conditional goes; what asks for a fresh answer is set.
@@ -480,7 +534,7 @@ mod tests {
         assert!(off.is_empty());
         let mut req = Outgoing::new("GET", "http://a.test/", headers(&[("Cookie", "a=b"), ("If-None-Match", "\"x\"")]));
         let before = req.clone();
-        assert_eq!(off.on_request(&mut req), RequestVerdict::Forward);
+        assert!(matches!(off.on_request(&mut req), RequestVerdict::Forward));
         assert_eq!(req, before);
         assert!(!active(json!({"version": 1, "block_cookies": {"on": true}})).is_empty());
     }
@@ -498,7 +552,7 @@ mod tests {
             (rules.on_request(&mut req), req)
         };
         let (verdict, req) = ask("GET", "http://ads.test/pixel.gif");
-        assert_eq!((verdict, req.applied.as_slice()), (RequestVerdict::Drop, &["block#1".to_string()][..]));
+        assert!(matches!(verdict, RequestVerdict::Drop) && req.applied == ["block#1"], "{verdict:?} {:?}", req.applied);
         // A request that is blocked is changed by nothing else.
         assert_eq!(req.headers, headers(&[("Accept", "*/*")]));
         let (verdict, req) = ask("POST", "https://shop.test/buy");
@@ -511,7 +565,7 @@ mod tests {
         assert_eq!(rules.blocked("GET", "http://ads.test/banner"), Some(("block#3", BlockAction::Forbidden)));
         // Not blocked: on its way, with what No Caching does to it.
         let (verdict, req) = ask("GET", "https://shop.test/buy");
-        assert_eq!((verdict, req.applied.as_slice()), (RequestVerdict::Forward, &["no_caching".to_string()][..]));
+        assert!(matches!(verdict, RequestVerdict::Forward) && req.applied == ["no_caching"], "{verdict:?} {:?}", req.applied);
         assert_eq!(rules.blocked("GET", "https://shop.test/buy"), None);
     }
 
@@ -520,7 +574,7 @@ mod tests {
         let rules = active(json!({"version": 1, "no_caching": {"on": true, "match": [{"host": "a.test"}, {"path": "/fresh/*"}]}}));
         // A head spelled in capitals keeps its style; what was there is changed where it stood.
         let mut req = Outgoing::new("GET", "http://a.test/x", headers(&[("Host", "a.test"), ("If-None-Match", "\"v1\""), ("Cache-Control", "max-age=0"), ("if-modified-since", "Sat, 1 Jan 2000 00:00:00 GMT"), ("Accept", "*/*"), ("cache-control", "x")]));
-        assert_eq!(rules.on_request(&mut req), RequestVerdict::Forward);
+        assert!(matches!(rules.on_request(&mut req), RequestVerdict::Forward));
         assert_eq!(req.headers, headers(&[("Host", "a.test"), ("Cache-Control", "no-cache"), ("Accept", "*/*"), ("Pragma", "no-cache")]));
         assert_eq!(req.applied, ["no_caching"]);
         // A head in lower case (HTTP/2) gets lower-case lines, after the others.
