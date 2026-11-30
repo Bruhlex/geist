@@ -922,7 +922,7 @@ fn rules_get(at: &RulesAt) -> io::Result<Rules> {
             loaded => loaded,
         };
     }
-    let reply = asked(&at.control.path(), &serde_json::json!({"cmd": "rules", "op": "get"}))
+    let reply = asked_soon(&at.control.path(), &serde_json::json!({"cmd": "rules", "op": "get"}))
         .map_err(|e| io::Error::new(e.kind(), format!("{e}. To work on a rule file without a running proxy, say --file PATH")))?;
     Rules::from_json(&reply["rules"]).map_err(|e| io::Error::other(format!("the proxy's rules cannot be read ({e}): is it a newer build than this command?")))
 }
@@ -935,7 +935,7 @@ fn rules_put(at: &RulesAt, rules: &Rules) -> io::Result<()> {
             rules.validate().map_err(io::Error::other)?;
             rules.save(file)
         }
-        None => asked(&at.control.path(), &serde_json::json!({"cmd": "rules", "op": "set", "rules": rules.to_json()})).map(|_| ()),
+        None => asked_soon(&at.control.path(), &serde_json::json!({"cmd": "rules", "op": "set", "rules": rules.to_json()})).map(|_| ()),
     }
 }
 
@@ -1069,7 +1069,7 @@ fn breakpoint(command: BreakpointCommand) -> io::Result<()> {
             print(&format!("removed breakpoints#{n}  {}\n", breakpoint_line(&removed)))
         }
         BreakpointCommand::Held { json, control } => {
-            let reply = asked(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "list"}))?;
+            let reply = asked_soon(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "list"}))?;
             let held = reply["held"].as_array().cloned().unwrap_or_default();
             if json {
                 let mut text = serde_json::to_string_pretty(&held).map_err(io::Error::other)?;
@@ -1096,11 +1096,11 @@ fn breakpoint(command: BreakpointCommand) -> io::Result<()> {
                 }
             };
             let edited = !edit.is_null();
-            asked(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "resume", "id": id, "edit": edit}))?;
+            asked_soon(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "resume", "id": id, "edit": edit}))?;
             print(&format!("resumed {id}{}\n", if edited { " with the edit" } else { "" }))
         }
         BreakpointCommand::Abort { id, control } => {
-            asked(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "abort", "id": id}))?;
+            asked_soon(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "abort", "id": id}))?;
             print(&format!("aborted {id}\n"))
         }
     }
@@ -1345,7 +1345,25 @@ fn record(args: &ControlArgs, on: bool) -> io::Result<()> {
 /// is `ok`, else its `error` as the error.
 fn asked(path: &Path, command: &serde_json::Value) -> io::Result<serde_json::Value> {
     // `repeat` answers when the last repetition has begun, which is as long as was asked for.
-    let reply = control::request_json_within(path, command, None)?;
+    asked_within(path, command, None)
+}
+
+/// [`asked`], for a command the proxy answers at once (`rules`, `breakpoints`, the bridge's
+/// `status`): a proxy that is bound and says nothing is an error after the control
+/// socket's timeout, not a wait without end.
+fn asked_soon(path: &Path, command: &serde_json::Value) -> io::Result<serde_json::Value> {
+    asked_within(path, command, Some(control::REQUEST_TIMEOUT))
+}
+
+/// [`asked`], for a command the proxy relays to the Chrome extension: the bridge gives up
+/// on an extension that says nothing and answers that; a proxy that has not answered a
+/// while after that is stuck.
+fn asked_of_chrome(path: &Path, command: &serde_json::Value) -> io::Result<serde_json::Value> {
+    asked_within(path, command, Some(bridge::REPLY_TIMEOUT + control::REQUEST_TIMEOUT))
+}
+
+fn asked_within(path: &Path, command: &serde_json::Value, within: Option<Duration>) -> io::Result<serde_json::Value> {
+    let reply = control::request_json_within(path, command, within)?;
     if reply["ok"] == true {
         return Ok(reply);
     }
@@ -1838,7 +1856,7 @@ fn cookie_line(cookie: &serde_json::Value) -> String {
 /// else is asked of the running proxy, which asks the extension.
 fn bridge_command(command: BridgeCommand) -> io::Result<()> {
     match command {
-        BridgeCommand::Status(args) => print(&format!("{}\n", asked(&args.path(), &serde_json::json!({"cmd": "bridge", "op": "status"}))?)),
+        BridgeCommand::Status(args) => print(&format!("{}\n", asked_soon(&args.path(), &serde_json::json!({"cmd": "bridge", "op": "status"}))?)),
         BridgeCommand::Token { new, ca, control } => {
             let dir = ca.path();
             let token = match new {
@@ -1856,7 +1874,7 @@ fn bridge_command(command: BridgeCommand) -> io::Result<()> {
             print_exact(&format!("{token}\n"))
         }
         BridgeCommand::Cookies { url, header, control } => {
-            let reply = asked(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "cookies", "url": url}))?;
+            let reply = asked_of_chrome(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "cookies", "url": url}))?;
             if header {
                 return print(&format!("{}\n", reply["header"].as_str().unwrap_or_default()));
             }
@@ -1881,7 +1899,7 @@ fn bridge_command(command: BridgeCommand) -> io::Result<()> {
             if let Some(bad) = hosts.iter().find(|host| !bridge::is_host_pattern(host)) {
                 return Err(io::Error::other(format!("--host {bad:?} is not a host name: write shop.example.com or *.example.com")));
             }
-            let reply = asked(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "proxy", "on": state == OnOff::On, "hosts": hosts}))?;
+            let reply = asked_of_chrome(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "proxy", "on": state == OnOff::On, "hosts": hosts}))?;
             let proxy = &reply["proxy"];
             let said = match (proxy["on"] == true, proxy["server"].as_str(), proxy["restored"].as_bool()) {
                 (true, server, _) => {

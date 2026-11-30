@@ -1188,7 +1188,8 @@ impl Drop for ExchangeWriter {
 /// As much of a body's file as the readable layer may show; nothing when it is not there.
 fn body_prefix(path: &Path) -> Vec<u8> {
     let mut prefix = Vec::new();
-    let _ = File::open(path).and_then(|f| f.take(BODY_PREFIX as u64).read_to_end(&mut prefix));
+    // Read from a session that may be somebody else's: only what is a regular file.
+    let _ = crate::files::open_regular(path).and_then(|f| f.take(BODY_PREFIX as u64).read_to_end(&mut prefix));
     prefix
 }
 

@@ -608,7 +608,11 @@ impl WinState {
                     if self.feed.control() == Some(control.as_path()) {
                         match result {
                             Ok(said) => self.apply_status(Some(&said)),
-                            Err(why) => self.status.error = why,
+                            Err(why) => {
+                                // A proxy that does not say how it stands has no bridge to ask through.
+                                self.status.bridge = None;
+                                self.status.error = why;
+                            }
                         }
                     }
                 }

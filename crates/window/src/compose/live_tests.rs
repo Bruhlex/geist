@@ -749,3 +749,34 @@ fn an_answer_chrome_got_past_the_proxy_is_shown_and_marked_as_not_recorded() {
     assert_eq!(s.model.len(), 0);
     runtime.block_on(running.stop());
 }
+
+/// How the bridge stands is asked on a worker where the window must not wait (the panel,
+/// the look every two seconds): what the proxy said last stands until it has answered
+/// again, and a proxy that is bound and says nothing holds nothing up and has no bridge.
+#[test]
+fn asking_how_the_bridge_stands_does_not_wait_for_a_proxy_that_says_nothing() {
+    let Bench { tmp, runtime, running, mut s, .. } = bridged();
+    s.refresh_status();
+    let known = s.status.bridge.clone().expect("the proxy has a bridge");
+    s.refresh_status_soon();
+    assert_eq!(s.status.bridge.as_ref(), Some(&known), "the bridge was forgotten while the proxy was being asked");
+    let _ext = FakeExtension::pair(running.bridge_addr().unwrap(), &tmp.path().join("ca"), |_| serde_json::json!({"ok": false, "error": "not asked"}));
+    s.refresh_status_soon();
+    pump_until(&mut s, "the worker's answer", |s| s.status.bridge.as_ref().is_some_and(|bridge| bridge.connected));
+
+    // From now on whoever connects there is not answered. (The window's feed keeps its connection.)
+    let at = tmp.path().join("c.sock");
+    std::fs::remove_file(&at).unwrap();
+    let _deaf = std::os::unix::net::UnixListener::bind(&at).unwrap();
+    let began = Instant::now();
+    s.open_extension();
+    let press = began.elapsed();
+    assert!(press < Duration::from_millis(500), "opening the panel took {press:?}");
+    assert!(s.extension.is_some() && s.status.bridge.is_some());
+    pump_until(&mut s, "what came of asking for the status", |s| !s.status.error.is_empty());
+    assert!(s.status.error.contains("did not answer within"), "{}", s.status.error);
+    assert_eq!(s.status.bridge, None);
+    assert!(began.elapsed() >= Duration::from_secs(2));
+    drop(_deaf);
+    runtime.block_on(running.stop());
+}

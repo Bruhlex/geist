@@ -364,6 +364,10 @@ impl WinState {
             self.status.error = e.to_string();
         }
         let said = asked.and_then(Result::ok).filter(|said| said["ok"] == true);
+        if said.is_none() {
+            // Asked and not answered: nothing is known of a bridge.
+            self.status.bridge = None;
+        }
         self.apply_status(said.as_ref());
     }
 
@@ -397,12 +401,20 @@ impl WinState {
             let text = |key: &str| said[key].as_str().map(str::to_string);
             (self.status.api, self.status.socks) = (text("api"), text("socks"));
         }
-        // Without a proxy to ask there is no bridge either.
-        self.status.bridge = said.as_ref().map(|said| &said["bridge"]).filter(|bridge| bridge.is_object()).map(|bridge| BridgeStatus {
-            addr: bridge["addr"].as_str().unwrap_or_default().to_string(),
-            connected: bridge["connected"] == true,
-            browser: bridge["browser"].as_str().map(str::to_string),
-        });
+        match &said {
+            Some(said) => {
+                self.status.bridge = Some(&said["bridge"]).filter(|bridge| bridge.is_object()).map(|bridge| BridgeStatus {
+                    addr: bridge["addr"].as_str().unwrap_or_default().to_string(),
+                    connected: bridge["connected"] == true,
+                    browser: bridge["browser"].as_str().map(str::to_string),
+                });
+            }
+            // Without a proxy to ask there is no bridge either.
+            None if self.proxy().is_none() => self.status.bridge = None,
+            // A proxy that is being asked on a worker: what it said last stands until it
+            // has answered ([`WinState::refresh_status_soon`]).
+            None => {}
+        }
         if said.is_some() || saved.is_some() {
             self.status.system_proxy = said.is_some_and(|said| said["system_proxy"] == true) || saved == Some(true);
         }
@@ -817,7 +829,8 @@ impl WinState {
     /// Menu, Chrome extension…: how the extension is connected, and whether one is.
     pub fn open_extension(&mut self) {
         self.menu = false;
-        self.refresh_status();
+        // Asked on a worker: the panel opens whether or not the proxy answers.
+        self.refresh_status_soon();
         self.extension = Some(Extension::of(self.config_dir.as_deref()));
     }
 
@@ -1073,12 +1086,11 @@ pub fn poll(s: &mut WinState, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(400));
     }
     // Whether an extension is connected changes without the window's doing: while that is
-    // on show (the panel, a draft in Compose), the proxy is asked now and then.
+    // on show (the panel, a draft in Compose), the proxy is asked now and then: on a worker,
+    // so that a proxy that says nothing does not hold the window (what it answers wakes it).
     if (s.extension.is_some() || s.screen == Screen::Compose) && s.proxy().is_some() && clock - s.bridge_read >= 2.0 {
         s.bridge_read = clock;
-        let before = s.status.bridge.clone();
-        s.refresh_status();
-        changed |= s.status.bridge != before;
+        s.refresh_status_soon();
         tx.wake_after(std::time::Duration::from_secs(2));
     }
     // The marks are the command line's to change too; a look now and then is enough.
