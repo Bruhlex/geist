@@ -165,6 +165,14 @@ pub enum Col {
     Identity,
 }
 
+/// Where the content of a column stands across its cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellAlign {
+    Start,
+    Middle,
+    End,
+}
+
 /// The widest a column is made.
 pub const COL_MAX: f32 = 480.0;
 /// What stands between two columns.
@@ -248,9 +256,15 @@ impl Col {
         }
     }
 
-    /// Numbers stand at the right of their column.
-    pub fn numeric(self) -> bool {
-        matches!(self, Col::Seq | Col::Time | Col::Size | Col::Sent)
+    /// Where its content stands in a cell, the title above it alike: words at the start,
+    /// numbers and times at the end (their figures line up), and the short tags, the status
+    /// code and the protocol, in the middle.
+    pub fn align(self) -> CellAlign {
+        match self {
+            Col::Seq | Col::Start | Col::Time | Col::Size | Col::Sent => CellAlign::End,
+            Col::Status | Col::Via => CellAlign::Middle,
+            Col::Method | Col::Host | Col::Path | Col::Type | Col::Client | Col::Identity => CellAlign::Start,
+        }
     }
 
     /// Left of the path a column is resized by its right edge, right of it by its left:

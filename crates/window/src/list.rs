@@ -11,11 +11,11 @@ use std::rc::Rc;
 use rune::{Align, Color, Cursor, El, GrowthSpec, Key, KeyEvent, Side, Span, Tx, col, el, icon, row, text, text_input};
 
 use crate::find::{HIT_CAP, Place};
-use crate::layout::{COL_GAP, Col};
+use crate::layout::{COL_GAP, CellAlign, Col};
 use crate::layout_ui::{self, Handle};
 use crate::model::{Entry, Row, View};
-use crate::parts;
-use crate::theme::{self, R_M, Ui, scroll};
+use crate::parts::{self, GRIP};
+use crate::theme::{self, CELL_CLEAR, CELL_INSET, R_M, SetIn, Ui, scroll};
 use crate::window::{FIND_KEY, Find, RunState, WinState, duration_label, outcome_ink, size_label, summary};
 
 /// The height of a line of the list.
@@ -47,28 +47,69 @@ fn indent(depth: u8) -> f32 {
 /// How deep the exchanges stand in the structure view: under a client and a host.
 const ENTRY_DEPTH: u8 = 2;
 
-/// The columns the list shows now, each with its width: what is switched on, as far as it
-/// fits beside the path.
-fn fitted(s: &WinState) -> Vec<(Col, f32)> {
+/// The columns a list `width` wide shows, each with its width: what is switched on, as far
+/// as it fits beside the path.
+fn fitted(s: &WinState, width: f32) -> Vec<(Col, f32)> {
     let depth = if s.view == View::Structure { ENTRY_DEPTH } else { 0 };
-    let width = s.sizes.left[0];
     let room = if width > 0.0 { (width - indent(depth) - STAR_W - RULE_W - TAIL_W).max(1.0) } else { 0.0 };
     s.layout.columns.fitted(room)
 }
 
-/// The box of one cell of a column, in the header and in every line: as wide as the column,
-/// with half the gap between two columns on either side. The path takes what is left.
-fn cell(col: Col, width: f32) -> El {
-    let cell = row().h_full().px(COL_GAP / 2.0).center_y();
+/// Where the edges of a column stand in the box of its cell, from the box's left and in
+/// from its right. The box is the column's width and the gap between two columns; the
+/// edge is the hairline in the header. A column left of the path is resized by its right
+/// edge, whose grip is pinned to the box's right: the hairline's inner side stands
+/// `(GRIP + 1) / 2` in. A column right of the path is resized by its left edge, the same
+/// way round. On a side where a column has no grip, its neighbour's hairline is the edge,
+/// `(GRIP - 1) / 2` outside the box; the gutter before the first column and the end of the
+/// line after the last stand where such a hairline would.
+fn edges(col: Col) -> (f32, f32) {
+    let (own, neighbour) = ((GRIP + 1.0) / 2.0, -(GRIP - 1.0) / 2.0);
+    let left = if col.before_path() || col == Col::Path { neighbour } else { own };
+    let right = if col.before_path() { own } else { neighbour };
+    (left, right)
+}
+
+/// What a cell keeps free inside its box, on its left and on its right, by where the
+/// column's content stands: [`CELL_INSET`] from the edge it is aligned to, at least
+/// [`CELL_CLEAR`] from the other; a tag in the middle keeps as much from both. The title
+/// and every line's cell are the same box, so the two line up.
+pub fn insets(col: Col) -> (f32, f32) {
+    let (left, right) = edges(col);
+    match col.align() {
+        CellAlign::Start => (left + CELL_INSET, right + CELL_CLEAR),
+        CellAlign::Middle => (left + CELL_CLEAR, right + CELL_CLEAR),
+        CellAlign::End => (left + CELL_CLEAR, right + CELL_INSET),
+    }
+}
+
+/// Whether the Host column is among the columns shown: switched on and with room beside the
+/// path. Where it has none, the path says the host again.
+fn shows_host(shown: &[(Col, f32)]) -> bool {
+    shown.iter().any(|(col, _)| *col == Col::Host)
+}
+
+/// One cell of a column, in the header and in every line: as wide as the column with the
+/// gap between two columns, `content` placed in it by [`insets`]. The path takes what is
+/// left.
+fn cell(col: Col, width: f32, content: El) -> El {
+    let (left, right) = insets(col);
+    let cell = row().h_full().pl(left).pr(right).center_y();
     let cell = if col == Col::Path { cell.grow(1.0).min_w(0.0) } else { cell.w(width + COL_GAP) };
-    if col.numeric() { cell.justify_end() } else { cell }
+    let cell = match col.align() {
+        CellAlign::Start => cell,
+        CellAlign::Middle => cell.justify_center(),
+        CellAlign::End => cell.justify_end(),
+    };
+    // What is too long for its cell is cut there, not drawn over the next.
+    cell.child(content.shrink().min_w(0.0))
 }
 
 /// The titles above the list, lined up with the cells of the lines that are exchanges: in
 /// the structure view those stand in, under their client and host. The edge of a column
 /// is dragged to resize it; a right-click chooses which columns there are.
 fn columns(s: &WinState, ui: &Ui, shown: &[(Col, f32)]) -> El {
-    let title = |t: &str| text(t.to_uppercase()).font(theme::caption()).color(ui.text_muted).truncate();
+    let title = |t: &str| text(t.to_uppercase()).set_in(theme::caption()).color(ui.text_muted).truncate();
     let mut head = row().key("list-columns").w_full().h(26.0).pl(indent(if s.view == View::Structure { ENTRY_DEPTH } else { 0 })).center_y()
         .fill(ui.bg_secondary).border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
         .role("row").label("Columns").help("Right-click to choose the columns. Drag the edge of a column to resize it")
@@ -76,10 +117,10 @@ fn columns(s: &WinState, ui: &Ui, shown: &[(Col, f32)]) -> El {
         .child(el().w(STAR_W + RULE_W));
     for &(col, width) in shown {
         let name = match col {
-            Col::Path if s.view == View::Sequence && !s.layout.columns.is_on(Col::Host) => "URL",
+            Col::Path if s.view == View::Sequence && !shows_host(shown) => "URL",
             col => col.title(),
         };
-        let mut one = cell(col, width).key(format!("list-column-{}", col.title().to_ascii_lowercase())).child(title(name));
+        let mut one = cell(col, width, title(name)).key(format!("list-column-{}", col.title().to_ascii_lowercase()));
         if col != Col::Path {
             // Left of the path a column ends at its right edge; right of it, it begins at its left.
             let grip = layout_ui::grip(s, ui, Handle::Column(col));
@@ -94,12 +135,12 @@ fn columns(s: &WinState, ui: &Ui, shown: &[(Col, f32)]) -> El {
 }
 
 /// The menu of the list's columns: each one on or off, and back to how they come.
-pub fn columns_menu(s: &WinState, ui: &Rc<Ui>, at: Option<rune::PointerPress>) -> Vec<El> {
+pub fn columns_menu(s: &WinState, ui: &Rc<Ui>, at: Option<rune::PointerPress>, width: f32) -> Vec<El> {
     let mut menu = parts::menu_surface(ui, "columns-menu", 228.0).role("menu").label("Columns")
         .modal(true, |s: &mut WinState| s.columns_menu = None)
         .child(el().h(24.0).px(10.0).center_y().child(parts::section_title(ui, "Columns")));
     // A column that is on and has no room beside the path says so, where it was switched on.
-    let fitted = fitted(s);
+    let fitted = fitted(s, width);
     for col in Col::ALL.into_iter().filter(|col| *col != Col::Path) {
         let on = s.layout.columns.is_on(col);
         let note = if on && !fitted.iter().any(|(have, _)| *have == col) { "no room" } else { "" };
@@ -135,10 +176,10 @@ fn hint(s: &WinState) -> (&'static str, String) {
     }
 }
 
-/// The scrolling list of either view, under its column titles.
-pub fn list(s: &WinState, ui: &Rc<Ui>) -> El {
+/// The scrolling list of either view, under its column titles, `width` wide in this frame.
+pub fn list(s: &WinState, ui: &Rc<Ui>, width: f32) -> El {
     let rows = s.rows();
-    let shown = Rc::new(fitted(s));
+    let shown = Rc::new(fitted(s, width));
     let body = if rows.is_empty() {
         let (title, says) = hint(s);
         let filtered = s.model.len() > 0;
@@ -197,9 +238,9 @@ fn hit_line(s: &WinState, ui: &Ui, at: usize) -> El {
         .cursor(Cursor::Pointer).hover(theme::ink().alpha(0.035))
         .help(format!("{} · {of}", hit.place.title()))
         .on_press(move |s: &mut WinState| s.open_hit(at))
-        .child(row().w(40.0).justify_end().child(text(hit.seq.to_string()).font(theme::data_small()).color(ui.text_muted)))
-        .child(el().w(62.0).child(text(tag).font(theme::caption()).color(ink)))
-        .child(text(hit.line.clone()).font(theme::data()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
+        .child(row().w(40.0).justify_end().child(text(hit.seq.to_string()).set_in(theme::data_small()).color(ui.text_muted)))
+        .child(el().w(62.0).child(text(tag).set_in(theme::caption()).color(ink)))
+        .child(text(hit.line.clone()).set_in(theme::data()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
 }
 
 /// Find, under the list: the field, and what was found in the whole session, the newest
@@ -234,7 +275,7 @@ pub fn find_panel(ui: &Rc<Ui>, find: &Find) -> El {
     let head = row().w_full().h(42.0).pl(12.0).pr(8.0).gap(8.0).center_y()
         .child(field)
         .child(case)
-        .child(text(find_says(find)).font(theme::small()).color(ui.text_muted))
+        .child(text(find_says(find)).set_in(theme::small()).color(ui.text_muted))
         .child(close);
     let body = if find.hits.is_empty() {
         let (title, hint) = match (find.query.text.is_empty(), find.done()) {
@@ -272,8 +313,8 @@ fn node(ui: &Ui, key: &str, label: &str, count: usize, open: bool, depth: u8, de
     if device {
         line = line.help(format!("{label}: a device that joined through WireGuard")).child(icon(&parts::DEVICE, 13.0).color(ui.text_secondary));
     }
-    line.child(text(label.to_string()).font(if depth == 0 { theme::label_strong() } else { theme::data() }).color(if depth == 0 { ui.text_primary } else { ui.text_secondary }).truncate().grow(1.0).min_w(0.0))
-        .child(el().h(16.0).px(6.0).center().radius(8.0).fill(theme::ink().alpha(0.06)).child(text(count.to_string()).font(theme::data_small()).color(ui.text_muted)))
+    line.child(text(label.to_string()).set_in(if depth == 0 { theme::label_strong() } else { theme::data() }).color(if depth == 0 { ui.text_primary } else { ui.text_secondary }).truncate().grow(1.0).min_w(0.0))
+        .child(el().h(16.0).px(6.0).center().radius(8.0).fill(theme::ink().alpha(0.06)).child(text(count.to_string()).set_in(theme::data_small()).color(ui.text_muted)))
 }
 
 /// What stands in the status column.
@@ -320,8 +361,8 @@ fn exchange(s: &WinState, ui: &Ui, e: &Entry, depth: u8, shown: &[(Col, f32)]) -
     let highlight = mark.and_then(|m| m.highlight.as_deref()).map(|colour| ui.highlight(colour));
     let selected = s.selected == Some(seq) || s.also.contains(&seq);
     let stopped = s.model.stopped();
-    let quiet = |t: String| text(t).font(theme::small()).color(ui.text_muted).truncate();
-    let number = |t: String| text(t).font(theme::data_small()).color(ui.text_secondary);
+    let quiet = |t: String| text(t).set_in(theme::small()).color(ui.text_muted).truncate();
+    let number = |t: String| text(t).set_in(theme::data_small()).color(ui.text_secondary);
     // What the rules did to it: held now (which counts for more), or touched by a rule.
     let held = s.model.held(seq).filter(|_| s.proxy().is_some());
     let ruled = match held {
@@ -344,20 +385,20 @@ fn exchange(s: &WinState, ui: &Ui, e: &Entry, depth: u8, shown: &[(Col, f32)]) -
     for &(col, width) in shown {
         let inner = match col {
             Col::Seq => number(seq.to_string()).color(ui.text_muted),
-            Col::Start => text(time_of_day(&e.start).to_string()).font(theme::data_small()).color(ui.text_muted).truncate(),
+            Col::Start => text(time_of_day(&e.start).to_string()).set_in(theme::data_small()).color(ui.text_muted).truncate(),
             Col::Method => parts::method_word(ui, &e.method),
-            Col::Host => text(e.host.clone()).font(theme::data_small()).color(ui.text_secondary).truncate(),
+            Col::Host => text(e.host.clone()).set_in(theme::data_small()).color(ui.text_secondary).truncate(),
             Col::Path => {
                 // Under its host, or beside the Host column, a line says the path; standing
                 // alone it says where it went too, in a quieter ink.
-                let host = if s.view == View::Structure || e.proto == "tunnel" || s.layout.columns.is_on(Col::Host) { "" } else { e.host.as_str() };
+                let host = if s.view == View::Structure || e.proto == "tunnel" || shows_host(shown) { "" } else { e.host.as_str() };
                 let name = format!("{host}{}", e.path);
                 let len = name.len();
                 let mut spans = Vec::new();
                 if !host.is_empty() && len > host.len() {
                     spans.push(Span::new(0, host.len()).color(ui.text_secondary));
                 }
-                let mut name = text(name).font(theme::data()).color(if selected { theme::ink() } else { ui.text_primary }).truncate().grow(1.0).min_w(0.0);
+                let mut name = text(name).set_in(theme::data()).color(if selected { theme::ink() } else { ui.text_primary }).truncate().grow(1.0).min_w(0.0);
                 if !spans.is_empty() {
                     name = name.spans(spans);
                 }
@@ -378,7 +419,7 @@ fn exchange(s: &WinState, ui: &Ui, e: &Entry, depth: u8, shown: &[(Col, f32)]) -
             Col::Client => quiet(e.process.clone().or_else(|| e.peer.clone()).unwrap_or_else(|| e.client.clone())),
             Col::Identity => quiet(e.identity.clone()),
         };
-        cells = cells.child(cell(col, width).child(inner));
+        cells = cells.child(cell(col, width, inner));
     }
 
     // Flat lines with a hairline between them, as the app's lists: no boxes. A highlight is

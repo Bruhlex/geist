@@ -11,9 +11,9 @@ use rune::{Align, Color, Cursor, El, FileDialogOptions, FileDialogResult, Key, K
 use super::draft::{Body, Draft, Field, Identity};
 use super::{AnswerState, BodyKind, Compose, DirectAnswer, List, OpenDraft, Popup, RowEdit, Section, Slot, Target, now};
 use crate::detail;
-use crate::layout_ui::{self, Handle};
+use crate::layout_ui::{self, Handle, Sizes};
 use crate::parts::{self, GRIP};
-use crate::theme::{self, PAD, R_M, R_S, Ui, scroll, tool_button};
+use crate::theme::{self, PAD, R_M, R_S, SetIn, Ui, scroll, tool_button};
 use crate::window::{Tab, WinState, outcome_ink, size_label, summary_chips, url_text};
 
 /// The methods the picker offers.
@@ -45,7 +45,7 @@ pub fn method_ink(ui: &Ui, method: &str) -> Color {
 }
 
 pub(crate) fn small(ui: &Ui, t: impl Into<String>) -> El {
-    text(t).font(theme::small()).color(ui.text_muted)
+    text(t).set_in(theme::small()).color(ui.text_muted)
 }
 
 pub(crate) fn title(ui: &Ui, t: &str) -> El {
@@ -114,7 +114,7 @@ fn method_tag(ui: &Ui, method: &str) -> El {
         "PATCH" => "PTCH".into(),
         other => other.chars().take(4).collect(),
     };
-    el().w(34.0).child(text(short).font(theme::caption()).color(method_ink(ui, method)))
+    el().w(34.0).child(text(short).set_in(theme::caption()).color(method_ink(ui, method)))
 }
 
 /// A line of the left column.
@@ -183,8 +183,8 @@ fn sidebar(s: &WinState, ui: &Rc<Ui>, width: f32) -> El {
         head = match &c.renaming {
             Some((renamed, edit)) if *renamed == target => head.child(rename_field(ui, edit)),
             _ => head
-                .child(text(folder.name.clone()).font(theme::label_strong()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
-                .child(small(ui, folder.drafts.len().to_string()).pr(6.0)),
+                .child(text(folder.name.clone()).set_in(theme::label_strong()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
+                .child(text(folder.drafts.len().to_string()).set_beside(theme::small(), theme::label_strong()).color(ui.text_muted).pr(6.0)),
         };
         list = list.child(head);
         if folded {
@@ -200,7 +200,7 @@ fn sidebar(s: &WinState, ui: &Rc<Ui>, width: f32) -> El {
                 .child(method_tag(ui, &draft.method));
             line = match &c.renaming {
                 Some((renamed, edit)) if *renamed == target => line.child(rename_field(ui, edit)),
-                _ => line.child(text(draft.title()).font(theme::body()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
+                _ => line.child(text(draft.title()).set_in(theme::body()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
                     .child(mini(ui, "⋯", "Rename, duplicate, move, delete").group_opacity(0.0, 1.0).on_press(move |s: &mut WinState| s.compose.popup = Some(Popup::Item(target, None)))),
             };
             list = list.child(line);
@@ -224,8 +224,8 @@ fn sidebar(s: &WinState, ui: &Rc<Ui>, width: f32) -> El {
             .help(format!("{} {} · exchange {} · press to open it as a new draft", sent.draft.method, sent.draft.url, sent.seq))
             .on_press(move |s: &mut WinState| s.compose.open_sent(at))
             .child(method_tag(ui, &sent.draft.method))
-            .child(text(super::draft::short_url(&sent.draft.url)).font(theme::data_small()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
-            .child(el().w(28.0).child(text(status).font(theme::small_strong().mono()).color(ink)))
+            .child(text(super::draft::short_url(&sent.draft.url)).set_in(theme::data_small()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
+            .child(el().w(28.0).child(text(status).set_in(theme::small_strong().mono()).color(ink)))
             .child(row().w(40.0).justify_end().pr(6.0).child(small(ui, ago(sent.at, moment)))));
     }
 
@@ -277,8 +277,8 @@ fn draft_tabs(s: &WinState, ui: &Ui) -> El {
                 s.compose.touch();
             })
             .on_middle_press(move |s: &mut WinState, _: &mut Tx| s.compose.close(at))
-            .child(text(open.draft.method.clone()).font(theme::caption()).color(method_ink(ui, &open.draft.method)))
-            .child(text(shown).font(theme::label()).color(if active { theme::ink() } else { ui.text_muted }).truncate().grow(1.0).min_w(0.0))
+            .child(text(open.draft.method.clone()).set_in(theme::caption()).color(method_ink(ui, &open.draft.method)))
+            .child(text(shown).set_in(theme::label()).color(if active { theme::ink() } else { ui.text_muted }).truncate().grow(1.0).min_w(0.0))
             // A dot for what the saved requests do not have yet.
             .child(el().size(6.0, 6.0).radius(3.0).fill(if open.unsaved() { ui.accent_amber } else { Color::TRANSPARENT }))
             .child(mini(ui, "×", "Close (⌘W)").size(22.0, 22.0).on_press(move |s: &mut WinState| s.compose.close(at))));
@@ -294,15 +294,15 @@ fn nothing_open(ui: &Ui) -> El {
     let way = |keys: &str, what: &str| {
         row().gap(12.0).center_y()
             .child(row().w(92.0).justify_end().child(parts::key_cap(ui, keys)))
-            .child(text(what).font(theme::body()).color(ui.text_muted))
+            .child(text(what).set_in(theme::body()).color(ui.text_muted))
     };
     col().w_full().grow(1.0).min_h(0.0).center().gap(22.0)
         .child(col().items_center().gap(6.0)
             .child(el().size(40.0, 40.0).center().radius(theme::R_XL).fill(theme::ink().alpha(0.04)).border(1.0, ui.border_subtle.alpha(0.6)).mb(6.0)
                 .child(icon(&parts::SEND, 18.0).color(ui.text_muted)))
-            .child(text("No request open").font(theme::title()).color(ui.text_primary))
+            .child(text("No request open").set_in(theme::title()).color(ui.text_primary))
             .child(text("Build a request and the proxy sends it, as the client you choose. What comes back is recorded like everything else.")
-                .font(theme::body()).color(ui.text_muted).wrap().align(Align::Center).max_w(430.0)))
+                .set_in(theme::body()).color(ui.text_muted).wrap().align(Align::Center).max_w(430.0)))
         .child(row().gap(10.0)
             .child(primary(ui, "New request", "⌘T").on_press_tx(|s: &mut WinState, tx: &mut Tx| {
                 s.compose.new_draft();
@@ -326,7 +326,7 @@ fn url_line(s: &WinState, ui: &Ui, open: &OpenDraft, layer: &mut Vec<El>) -> El 
         .fill(ui.bg_tertiary).border(1.0, ui.border_subtle).hover(theme::ink().alpha(0.05))
         .cursor(Cursor::Pointer).role("combobox").label("Method").no_window_drag()
         .on_press(move |s: &mut WinState| s.compose.popup = if picking { None } else { Some(Popup::Method) })
-        .child(text(if method.is_empty() { "METHOD".to_string() } else { method.clone() }).font(theme::label_strong()).color(method_ink(ui, &method)).truncate().grow(1.0).min_w(0.0))
+        .child(text(if method.is_empty() { "METHOD".to_string() } else { method.clone() }).set_in(theme::label_strong()).color(method_ink(ui, &method)).truncate().grow(1.0).min_w(0.0))
         .child(icon(&parts::CHEVRON_DOWN, 12.0).color(ui.text_muted));
     if picking {
         layer.push(method_list(ui, open));
@@ -355,7 +355,7 @@ fn method_list(ui: &Ui, open: &OpenDraft) -> El {
                 with(s, |open| open.draft.method = method.to_string());
                 s.compose.popup = None;
             })
-            .child(text(method).font(theme::label_strong()).color(method_ink(ui, method))));
+            .child(text(method).set_in(theme::label_strong()).color(method_ink(ui, method))));
     }
     // Any other word is a method too.
     list.child(parts::menu_rule(ui))
@@ -380,8 +380,8 @@ fn paste_offer(ui: &Ui, command: &str) -> El {
     let first: String = command.split_whitespace().take(4).collect::<Vec<_>>().join(" ");
     parts::banner(ui.accent)
         .child(col().grow(1.0).min_w(0.0)
-            .child(text("The clipboard holds a cURL command.").font(theme::label()).color(ui.text_primary))
-            .child(text(format!("{first} …")).font(theme::data_small()).color(ui.text_muted).truncate()))
+            .child(text("The clipboard holds a cURL command.").set_in(theme::label()).color(ui.text_primary))
+            .child(text(format!("{first} …")).set_in(theme::data_small()).color(ui.text_muted).truncate()))
         .child(tool_button(ui, "Paste as cURL", true).key("compose-offer-curl").on_press(|s: &mut WinState| {
             if let Some(command) = s.compose.paste_offer.take()
                 && let Err(why) = s.compose.paste_curl(&command)
@@ -542,7 +542,10 @@ fn body_text(ui: &Ui, open: &OpenDraft) -> El {
 
 fn body(ui: &Ui, open: &OpenDraft) -> El {
     let kind = open.body_kind();
-    let mut switch = row().w_full().gap(8.0).center_y();
+    // In an editor too narrow for all of it, what stands at the end goes on in a second row,
+    // at its end still.
+    let switch = row().w_full().gap(8.0).center_y().flex_wrap();
+    let mut end = row().grow(1.0).gap(8.0).center_y().justify_end();
     let mut kinds = parts::track(ui);
     let offered: &[BodyKind] = if kind == BodyKind::Binary {
         &[BodyKind::None, BodyKind::Text, BodyKind::Json, BodyKind::Form, BodyKind::File, BodyKind::Binary]
@@ -552,7 +555,6 @@ fn body(ui: &Ui, open: &OpenDraft) -> El {
     for &choice in offered {
         kinds = kinds.child(parts::segment(ui, choice.title(), choice == kind).on_press(move |s: &mut WinState| with(s, |open| open.set_body_kind(choice))));
     }
-    switch = switch.child(kinds).child(el().grow(1.0));
     let size = match &open.draft.body {
         Body::None => None,
         Body::File(path) => std::fs::metadata(path).ok().map(|meta| meta.len()),
@@ -561,10 +563,10 @@ fn body(ui: &Ui, open: &OpenDraft) -> El {
         Body::Form(fields) => Some(super::draft::form_encode(fields).len() as u64),
     };
     if let Some(size) = size {
-        switch = switch.child(text(size_label(size)).font(theme::data_small()).color(ui.text_muted).pr(4.0));
+        end = end.child(text(size_label(size)).set_in(theme::data_small()).color(ui.text_muted).pr(4.0));
     }
     if kind == BodyKind::Json {
-        switch = switch.child(tool_button(ui, "Format JSON", false).key("compose-format").help("Indent the body; it is sent as it then stands")
+        end = end.child(tool_button(ui, "Format JSON", false).key("compose-format").help("Indent the body; it is sent as it then stands")
             .on_press(|s: &mut WinState| {
                 let mut said = String::new();
                 with(s, |open| said = open.format_json().err().unwrap_or_default());
@@ -603,7 +605,7 @@ fn body(ui: &Ui, open: &OpenDraft) -> El {
         }
         Body::Bytes(bytes) => middle(&format!("A body of {} that is not text, as it was recorded. It is sent untouched; choose another kind to replace it.", size_label(bytes.len() as u64))),
     };
-    col().w_full().h_full().gap(10.0).child(switch).child(content)
+    col().w_full().h_full().gap(10.0).child(switch.child(kinds).child(end)).child(content)
 }
 
 /// One way of being someone: a round mark, what it is called, what it means.
@@ -611,7 +613,7 @@ fn way(ui: &Ui, on: bool, name: &str, means: String, extra: Option<El>) -> El {
     let mark = el().size(16.0, 16.0).center().radius(8.0).border(1.5, if on { ui.accent } else { ui.border_subtle }).mt(1.0)
         .child(el().size(8.0, 8.0).radius(4.0).fill(if on { ui.accent } else { Color::TRANSPARENT }));
     let mut said = col().grow(1.0).min_w(0.0).gap(3.0)
-        .child(text(name).font(theme::body_strong()).color(if on { theme::ink() } else { ui.text_primary }))
+        .child(text(name).set_in(theme::body_strong()).color(if on { theme::ink() } else { ui.text_primary }))
         .child(small(ui, means).wrap());
     if let Some(extra) = extra.filter(|_| on) {
         said = said.child(extra.mt(4.0));
@@ -637,7 +639,7 @@ fn chrome_way(s: &WinState, ui: &Ui, open: &OpenDraft) -> El {
     let mut limits = col().w_full().gap(4.0).child(small(ui, "Chrome will not send this request exactly as written:").color(ui.text_primary));
     for line in open.draft.chrome_limits() {
         limits = limits.child(row().w_full().gap(7.0).items_start()
-            .child(text("•").font(theme::small()).color(ui.accent_amber))
+            .child(text("•").set_in(theme::small()).color(ui.accent_amber))
             .child(small(ui, line).wrap().selectable(true).grow(1.0).min_w(0.0)));
     }
     if let Some(why) = unavailable.as_ref().filter(|_| on) {
@@ -798,18 +800,18 @@ const DIRECT_SHOWN: usize = 256 * 1024;
 fn direct_answer(ui: &Ui, direct: &DirectAnswer, draft: u64) -> El {
     let mut lines = col().w_full().gap(2.0);
     if !direct.url.is_empty() {
-        lines = lines.child(text(direct.url.clone()).font(theme::data_small()).color(ui.text_muted).wrap_anywhere().selectable(true));
+        lines = lines.child(text(direct.url.clone()).set_in(theme::data_small()).color(ui.text_muted).wrap_anywhere().selectable(true));
     }
     for (name, value) in &direct.headers {
         lines = lines.child(row().w_full().gap(8.0).items_start()
-            .child(text(format!("{name}:")).font(theme::data_small()).color(ui.accent_purple))
-            .child(text(value.clone()).font(theme::data_small()).color(ui.text_primary).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0)));
+            .child(text(format!("{name}:")).set_in(theme::data_small()).color(ui.accent_purple))
+            .child(text(value.clone()).set_in(theme::data_small()).color(ui.text_primary).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0)));
     }
     lines = lines.child(small(ui, "As fetch shows a response to an extension: names in lower case, and never Set-Cookie.").wrap().pt(4.0));
     let shown = &direct.body[..direct.body.len().min(DIRECT_SHOWN)];
     let body = match shown {
         [] => small(ui, "The answer has no body."),
-        bytes if super::draft::is_text(bytes) => text(String::from_utf8_lossy(bytes).into_owned()).font(theme::data()).color(theme::ink()).wrap_anywhere().selectable(true).w_full(),
+        bytes if super::draft::is_text(bytes) => text(String::from_utf8_lossy(bytes).into_owned()).set_in(theme::data()).color(theme::ink()).wrap_anywhere().selectable(true).w_full(),
         bytes => small(ui, format!("The body is not text ({}).", crate::window::size_label(bytes.len() as u64))),
     };
     let mut all = col().key(format!("compose-direct-{draft}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(PAD).gap(12.0)
@@ -859,7 +861,7 @@ fn answer(s: &WinState, ui: &Rc<Ui>, width: f32) -> El {
     }
     head = head.child(first);
     if let AnswerState::Direct(direct) = &answer.state {
-        head = head.child(text(line).font(theme::heading()).color(theme::ink()).wrap().selectable(true))
+        head = head.child(text(line).set_in(theme::heading()).color(theme::ink()).wrap().selectable(true))
             .child(small(ui, "Switch the extension's proxy switch on (its popup) and send again to have it recorded, with the request as it really went out.").color(ui.accent_amber).wrap());
         if let Some(said) = &answer.said {
             head = head.child(small(ui, said.clone()).wrap().selectable(true));
@@ -879,7 +881,7 @@ fn answer(s: &WinState, ui: &Rc<Ui>, width: f32) -> El {
                 .child(parts::method_tag(ui, &entry.method))
                 .child(el().grow(1.0).min_w(0.0).pt(1.0).child(url_text(ui, &entry.url))))
             .child(el().w_full().help(line).child(summary_chips(ui, entry, s.model.stopped()))),
-        None => head.child(text(line).font(theme::heading()).color(ink).wrap().selectable(true)),
+        None => head.child(text(line).set_in(theme::heading()).color(ink).wrap().selectable(true)),
     };
     if let Some(said) = &answer.said {
         head = head.child(small(ui, said.clone()).color(ui.accent_amber).wrap().selectable(true));
@@ -957,12 +959,13 @@ fn item_menu(c: &Compose, ui: &Ui, target: Target, at: Option<rune::PointerPress
 }
 
 /// The Compose tab.
-pub fn screen(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
+pub fn screen(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>, sizes: &Sizes) -> El {
     if let Some(Popup::Item(target, at)) = s.compose.popup {
         layer.extend(item_menu(&s.compose, ui, target, at));
     }
-    // Three columns, and a divider over each of the two boundaries between them.
-    let (side, wide) = (s.split_size(Handle::ComposeSide), s.split_size(Handle::ComposeAnswer));
+    // Three columns, and a divider over each of the two boundaries between them, divided in
+    // the window as it is in this frame.
+    let (side, wide) = (s.split_size_in(Handle::ComposeSide, sizes), s.split_size_in(Handle::ComposeAnswer, sizes));
     el().w_full().grow(1.0).min_h(0.0)
         .child(row().w_full().h_full()
             .child(sidebar(s, ui, side))

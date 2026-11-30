@@ -19,7 +19,7 @@ use rune::{Color, Cursor, El, GrowthSpec, Span, SurfaceFit, Tx, col, el, memo, r
 use geist_core::session::Session;
 
 use crate::parts;
-use crate::theme::{self, PAD, Ui, scroll, tool_button};
+use crate::theme::{self, PAD, SetIn, Ui, scroll, tool_button};
 use crate::viewers::{self, Content, Group, LIGHT, Page, Phase, ViewState, Viewer, WORKER_ABOVE, WsMessage};
 use crate::window::{Tab, WinState, size_label};
 
@@ -262,7 +262,7 @@ pub fn tab_bar(ui: &Ui, tabs: &[Tab], active: Tab, choose: fn(&mut WinState, Tab
 }
 
 fn small(ui: &Ui, t: impl Into<String>) -> El {
-    text(t).font(theme::small()).color(ui.text_muted)
+    text(t).set_in(theme::small()).color(ui.text_muted)
 }
 
 /// What there is to say when there is nothing to show, in the middle of the pane.
@@ -337,7 +337,7 @@ pub fn tab_body(ui: &Rc<Ui>, pane: &Pane, name: &str, dir: &Path, seq: u64, conn
     let mut notes = page.notes.clone();
     // Which version anybody else saw is not a footnote: it is said in the rules' colour.
     if page.changed.is_some() && !notes.is_empty() {
-        top = top.child(text(notes.remove(0)).font(theme::small_strong()).color(ui.accent_light).wrap().selectable(true));
+        top = top.child(text(notes.remove(0)).set_in(theme::small_strong()).color(ui.accent_light).wrap().selectable(true));
     }
     let content = match &page.content {
         Content::Nothing(why) => centred(ui, why.clone()),
@@ -381,12 +381,12 @@ fn head_table(ui: &Ui, key: &str, pane: &Pane, page: &Arc<Page>, lines: &str) ->
             // A pseudo-header's name begins with a colon: the one that ends it comes after.
             let colon = line.get(1..).and_then(|rest| rest.find(':')).map(|colon| colon + 1);
             all = match colon {
-                _ if number == 0 => all.child(text(line.to_string()).font(theme::data()).color(ui.text_primary).wrap_anywhere().selectable(true)
+                _ if number == 0 => all.child(text(line.to_string()).set_in(theme::data()).color(ui.text_primary).wrap_anywhere().selectable(true)
                     .spans(vec![Span::new(0, line.len()).weight(600.0)]).pb(8.0)),
                 _ if line.is_empty() => all.child(el().h(8.0)),
                 Some(colon) => all.child(row().w_full().py(2.0).gap(12.0).items_start()
-                    .child(el().w(NAME_W).child(text(line[..colon].to_string()).font(theme::data()).color(ui.text_muted).wrap_anywhere().selectable(true)))
-                    .child(text(line[colon + 1..].trim_start().to_string()).font(theme::data()).color(ui.text_primary).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0))),
+                    .child(el().w(NAME_W).child(text(line[..colon].to_string()).set_in(theme::data()).color(ui.text_muted).wrap_anywhere().selectable(true)))
+                    .child(text(line[colon + 1..].trim_start().to_string()).set_in(theme::data()).color(ui.text_primary).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0))),
                 // A title between two lists of fields ("Trailers").
                 None => all.child(parts::section_title(ui, line).pt(10.0).pb(4.0)),
             };
@@ -448,7 +448,7 @@ fn json_spans(ui: &Ui, body: &str) -> Vec<Span> {
 /// each page: a quarter of a megabyte is not copied again with every frame.
 fn long_text(ui: &Ui, key: &str, pane: &Pane, page: &Arc<Page>, body: &str, json: bool) -> El {
     memo(format!("{key}-text"), pane.identity(page), || {
-        let mut shown = text(body).font(theme::data()).color(ui.text_primary).wrap_anywhere().selectable(true);
+        let mut shown = text(body).set_in(theme::data()).color(ui.text_primary).wrap_anywhere().selectable(true);
         if json {
             shown = shown.spans(json_spans(ui, body));
         }
@@ -469,12 +469,12 @@ fn tables(ui: &Ui, groups: &[Group]) -> El {
         }
         for [name, value, extra] in &group.rows {
             let mut said = col().grow(1.0).min_w(0.0).gap(2.0)
-                .child(text(value.clone()).font(theme::data()).color(ui.text_primary).wrap_anywhere().selectable(true));
+                .child(text(value.clone()).set_in(theme::data()).color(ui.text_primary).wrap_anywhere().selectable(true));
             if !extra.is_empty() {
                 said = said.child(small(ui, extra.clone()).wrap_anywhere().selectable(true));
             }
             list = list.child(row().w_full().py(5.0).gap(12.0).items_start().border_sides([1.0, 0.0, 0.0, 0.0], ui.border.alpha(0.7))
-                .child(el().w(NAME_W).child(text(name.clone()).font(theme::body()).color(ui.text_muted).wrap_anywhere().selectable(true)))
+                .child(el().w(NAME_W).child(text(name.clone()).set_in(theme::body()).color(ui.text_muted).wrap_anywhere().selectable(true)))
                 .child(said));
         }
         all = all.child(list);
@@ -524,11 +524,11 @@ fn message_line(ui: &Ui, m: &WsMessage, selected: bool, at: usize, lens: Lens) -
         .cursor(Cursor::Pointer).hover(theme::ink().alpha(0.035))
         .help(format!("#{} {who}", m.index))
         .on_press(move |s: &mut WinState| lens(s).view.message = Some(at))
-        .child(el().w(86.0).child(text(m.time.clone()).font(theme::data_small()).color(ui.text_muted)))
+        .child(el().w(86.0).child(text(m.time.clone()).set_in(theme::data_small()).color(ui.text_muted)))
         .child(el().w(12.0).child(rune::icon(if m.from_client { &parts::UP } else { &parts::DOWN }, 12.0).color(ink)))
-        .child(el().w(46.0).child(text(m.opcode.clone()).font(theme::small_strong()).color(ui.text_muted)))
-        .child(row().w(58.0).justify_end().child(text(size_label(m.length)).font(theme::data_small()).color(ui.text_secondary)))
-        .child(text(m.preview.clone()).font(theme::data()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
+        .child(el().w(46.0).child(text(m.opcode.clone()).set_in(theme::small_strong()).color(ui.text_muted)))
+        .child(row().w(58.0).justify_end().child(text(size_label(m.length)).set_in(theme::data_small()).color(ui.text_secondary)))
+        .child(text(m.preview.clone()).set_in(theme::data()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
 }
 
 /// The messages of a WebSocket, and under them the one that is open.
@@ -558,7 +558,7 @@ fn messages_view(ui: &Rc<Ui>, pane: &Pane, key: &str, page: &Arc<Page>, messages
     let as_hex = pane.view.message_hex;
     let mut top = col().w_full().px(PAD).pt(8.0).pb(8.0).gap(6.0).fill(ui.bg_secondary).child(
         row().w_full().gap(8.0).center_y()
-            .child(text(title).font(theme::label()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
+            .child(text(title).set_in(theme::label()).color(ui.text_primary).truncate().grow(1.0).min_w(0.0))
             .child(parts::track(ui)
                 .child(choice(ui, "Text", !as_hex).on_press(move |s: &mut WinState| lens(s).view.message_hex = false))
                 .child(choice(ui, "Hex", as_hex).on_press(move |s: &mut WinState| lens(s).view.message_hex = true)))
@@ -568,7 +568,7 @@ fn messages_view(ui: &Rc<Ui>, pane: &Pane, key: &str, page: &Arc<Page>, messages
         top = top.child(small(ui, note.clone()).wrap());
     }
     let shown = memo(format!("{key}-payload"), (pane.identity(page), at, as_hex), || {
-        text(body.as_str()).font(theme::data()).color(ui.text_primary).wrap_anywhere().selectable(true)
+        text(body.as_str()).set_in(theme::data()).color(ui.text_primary).wrap_anywhere().selectable(true)
     });
     col().w_full().grow(1.0).min_h(0.0)
         .child(list)
@@ -597,14 +597,14 @@ fn timing(ui: &Ui, phases: &[Phase], total: f64, facts: &[[String; 3]]) -> El {
         }
         let known = phase.ms.is_some();
         bars = bars.child(row().w_full().h(26.0).gap(14.0).center_y()
-            .child(el().w(70.0).child(text(phase.name).font(theme::label()).color(if known { ui.text_primary } else { ui.text_muted })))
+            .child(el().w(70.0).child(text(phase.name).set_in(theme::label()).color(if known { ui.text_primary } else { ui.text_muted })))
             .child(track)
-            .child(row().w(110.0).justify_end().child(text(phase.label()).font(theme::data()).color(if known { ui.text_primary } else { ui.text_muted }).selectable(true))));
+            .child(row().w(110.0).justify_end().child(text(phase.label()).set_in(theme::data()).color(if known { ui.text_primary } else { ui.text_muted }).selectable(true))));
     }
     bars = bars.child(row().w_full().h(30.0).gap(14.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], ui.border).mt(4.0)
-        .child(el().w(70.0).child(text("Total").font(theme::label_strong()).color(ui.text_primary)))
+        .child(el().w(70.0).child(text("Total").set_in(theme::label_strong()).color(ui.text_primary)))
         .child(el().grow(1.0))
-        .child(row().w(110.0).justify_end().child(text(format!("{total:.1} ms")).font(theme::data()).color(ui.text_primary).selectable(true))));
+        .child(row().w(110.0).justify_end().child(text(format!("{total:.1} ms")).set_in(theme::data()).color(ui.text_primary).selectable(true))));
     col().w_full().gap(22.0).selection_group(true)
         .child(bars)
         .child(tables(ui, &[Group { title: "On the proxy's clock".into(), rows: facts.to_vec(), empty: "" }]))

@@ -2,7 +2,7 @@
 //! surfaces and inks, the scale every size and every gap is a step of, and the type scale
 //! by name. The controls built from them are in `parts`.
 
-use rune::{Align, Color, Cursor, El, PointerPress, Side, TextStyle, el, text};
+use rune::{Align, Color, Cursor, El, Family, PointerPress, Side, TextStyle, el, text};
 use rune_kit::{Kit, PaletteSeed, ScrollBar, ScrollBarStyle};
 
 /// Inter, which Rune embeds. No extra font files.
@@ -65,6 +65,12 @@ pub const S4: f32 = 16.0;
 pub const S5: f32 = 24.0;
 /// What a pane keeps between its edge and its content.
 pub const PAD: f32 = S4;
+/// What a cell of a table keeps between the edge of its column and its content, on the
+/// side the content is aligned to: words after the column's start, numbers before its end.
+pub const CELL_INSET: f32 = S2;
+/// The least a cell keeps on the other side, where its content ends wherever it ends (and a
+/// tag in the middle of its column on both).
+pub const CELL_CLEAR: f32 = S1;
 /// The height of a button, a tab of a switch, a chip: nothing pressed is lower than 24.
 pub const CONTROL_H: f32 = 26.0;
 /// The height of a field one types into.
@@ -259,6 +265,61 @@ pub fn data_small() -> TextStyle {
     font(400.0, 11.0, 16.0).mono()
 }
 
+// Where the capitals stand in a line. Every one-line text is centred in its control by its
+// line box, and Inter's metrics put its capitals in the middle of that box. But the line is
+// laid out in device pixels with its ascent and descent rounded and the leading above the
+// text floored: where the leading is an odd number of pixels, the odd one goes under the
+// text, and the capitals stand above the middle. On a 2x screen that is 0.73 px for the
+// labels (12/16) and 0.64 px for the captions (10.5/14), a pixel to the eye; the other
+// steps are within half a pixel, and the monospaced face stands in the middle.
+
+/// Inter's vertical metrics, in its units per em.
+const INTER_EM: f32 = 2048.0;
+const INTER_ASCENT: f32 = 1984.0;
+const INTER_DESCENT: f32 = 494.0;
+const INTER_CAP: f32 = 1490.0;
+/// What text is moved down by where its capitals stand a pixel above the middle: over half
+/// a pixel of a 2x screen, so that it moves one pixel there, and under half a pixel of a 1x
+/// one, where it rounds away.
+pub const OPTICAL_DROP: f32 = 0.35;
+
+/// How far the middle of the capitals of a line of `style` stands from the middle of its
+/// line box on a screen of `scale`, in device pixels; above it is negative.
+pub fn cap_offset(style: TextStyle, scale: f32) -> f32 {
+    let px = |units: f32| units / INTER_EM * style.size * scale;
+    let (ascent, descent, line) = (px(INTER_ASCENT).round(), px(INTER_DESCENT).round(), style.line_px() * scale);
+    let baseline = ascent + ((line - ascent - descent) / 2.0).floor();
+    baseline - px(INTER_CAP) / 2.0 - line / 2.0
+}
+
+/// How far text of `style` is moved down so that its capitals stand in the middle of its
+/// line on the window's screens: [`OPTICAL_DROP`] where they would stand a pixel above it.
+pub fn cap_drop(style: TextStyle) -> f32 {
+    if style.family == Family::Sans && cap_offset(style, 2.0) <= -0.5 { OPTICAL_DROP } else { 0.0 }
+}
+
+/// Text set in a step of the scale: [`El::font`], and the step's [`cap_drop`].
+pub trait SetIn {
+    fn set_in(self, style: TextStyle) -> Self;
+    /// In `style`, on one line with words in `with` (a shortcut beside a button's word, a
+    /// note at the end of a menu's line): it keeps their baseline, so it takes their drop.
+    fn set_beside(self, style: TextStyle, with: TextStyle) -> Self;
+}
+
+impl SetIn for El {
+    fn set_in(self, style: TextStyle) -> El {
+        self.set_beside(style, style)
+    }
+
+    fn set_beside(self, style: TextStyle, with: TextStyle) -> El {
+        let set = self.font(style);
+        match cap_drop(with) {
+            0.0 => set,
+            down => set.offset(0.0, down),
+        }
+    }
+}
+
 /// Content that takes the place of other content: a page, a tab's body, another exchange.
 /// `key` names what it shows, so that nothing of what was there before is taken for the
 /// same element (the toolkit would move it to its new place, and fade one page through
@@ -290,7 +351,7 @@ pub fn tool_button(ui: &Ui, label: &str, active: bool) -> El {
         .border(1.0, if active { ui.accent.alpha(0.55) } else { ui.border_subtle.alpha(0.7) })
         .hover(ink().alpha(0.06)).press(ink().alpha(0.03))
         .cursor(Cursor::Pointer).role("button").label(label).no_window_drag()
-        .child(text(label).font(self::label()).color(if active { ink() } else { ui.text_primary }))
+        .child(text(label).set_in(self::label()).color(if active { ink() } else { ui.text_primary }))
 }
 
 #[cfg(test)]
@@ -328,6 +389,31 @@ mod tests {
             }
         }
         assert!(contrast(ui.on_accent, ui.accent) >= 7.0, "the primary button's word");
+    }
+
+    #[test]
+    fn capitals_stand_in_the_middle_of_their_line() {
+        let steps = [
+            ("title", title()), ("heading", heading()), ("body", body()), ("body_strong", body_strong()), ("label", label()),
+            ("label_strong", label_strong()), ("small", small()), ("small_strong", small_strong()), ("caption", caption()),
+            ("data", data()), ("data_small", data_small()),
+        ];
+        for (name, style) in steps {
+            // On a 2x screen the drop is one pixel; the capitals end within half a pixel of the
+            // middle of the line (the monospaced face is in the middle of its own).
+            let moved = (cap_drop(style) * 2.0).round();
+            if style.family == Family::Sans {
+                let at = cap_offset(style, 2.0) + moved;
+                assert!(at.abs() <= 0.5, "{name}: {at:+.2} px from the middle");
+            }
+            assert!(moved == 0.0 || moved == 1.0, "{name}: moved {moved} px");
+            // On a 1x screen it rounds away: nothing is moved there.
+            assert_eq!(cap_drop(style).round(), 0.0, "{name}");
+        }
+        // The two steps that stood a pixel high, as the snapshots measured them.
+        assert!((cap_offset(label(), 2.0) + 0.73).abs() < 0.01 && (cap_offset(caption(), 2.0) + 0.64).abs() < 0.01);
+        assert_eq!((cap_drop(label()), cap_drop(label_strong()), cap_drop(caption())), (OPTICAL_DROP, OPTICAL_DROP, OPTICAL_DROP));
+        assert_eq!((cap_drop(small()), cap_drop(heading()), cap_drop(body()), cap_drop(data())), (0.0, 0.0, 0.0, 0.0));
     }
 
     #[test]

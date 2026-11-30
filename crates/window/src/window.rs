@@ -29,7 +29,7 @@ use crate::layout_ui::{self, Grip, Handle, Sizes};
 use crate::list::{self, ROW_H};
 use crate::model::{Entry, Filter, Model, Row, View};
 use crate::parts::{self, GRIP};
-use crate::theme::{self, BAR_H, PAD, R_M, R_S, S2, S3, S4, Ui, tool_button};
+use crate::theme::{self, BAR_H, PAD, R_M, R_S, S2, S3, S4, SetIn, Ui, tool_button};
 
 /// The tabs of the detail pane.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1269,37 +1269,44 @@ pub fn view(s: &WinState, cx: &mut Cx<WinState>) -> El {
     // wide, and as translucent.
     cx.focus_ring(3.0, 0.0, ui.accent.alpha(0.5));
     let mut layer = Vec::new();
-    // How much there is to divide, for the dividers: measured, and drawn again when it changes.
+    // How much there is to divide: the page as layout has it in this frame, so that a window
+    // made smaller is divided anew in the frame it lands in (the view runs again in the same
+    // frame when the page's size has changed), and as last measured for the drags.
+    let page = match s.screen {
+        Screen::Traffic => "page-traffic",
+        Screen::Compose => "page-compose",
+    };
+    let sizes = s.sizes_now(cx.layout_size(page));
     let measured = |page: El| page.on_layout(|s: &mut WinState, rect: [f32; 4]| s.sizes.panes = [rect[2], rect[3]]);
     let panes = match s.screen {
         Screen::Traffic => {
             let below = s.detail_below();
             let mut left = col().key("traffic-left").min_w(0.0).min_h(0.0)
                 .on_layout(|s: &mut WinState, rect: [f32; 4]| s.sizes.left = [rect[2], rect[3]])
-                .child(list::list(s, &ui));
+                .child(list::list(s, &ui, sizes.left[0]));
             if let Some(find) = &s.find {
-                let height = s.split_size(Handle::FindH);
+                let height = s.split_size_in(Handle::FindH, &sizes);
                 left = left.child(list::find_panel(&ui, find).h(height))
                     .child(layout_ui::grip(s, &ui, Handle::FindH).pin(Some(0.0), None, Some(0.0), Some(height - (GRIP + 1.0) / 2.0)));
             }
             // The pane of the selected exchange, beside the list or under it.
             let pane = el().grow(1.0).min_w(0.0).min_h(0.0).child(detail(s, &ui));
             let (split, grip) = if below {
-                let height = s.split_size(Handle::ListH);
+                let height = s.split_size_in(Handle::ListH, &sizes);
                 (col().w_full().h_full().child(left.w_full().h(height)).child(pane.w_full()), layout_ui::grip_at_y(s, &ui, Handle::ListH, height))
             } else {
-                let width = s.split_size(Handle::ListW);
+                let width = s.split_size_in(Handle::ListW, &sizes);
                 (row().w_full().h_full().child(left.w(width).h_full()).child(pane.h_full()), layout_ui::grip_at_x(s, &ui, Handle::ListW, width))
             };
-            measured(theme::swapped("page-traffic", el().w_full().grow(1.0).min_h(0.0).child(split).child(grip)))
+            measured(theme::swapped(page, el().w_full().grow(1.0).min_h(0.0).child(split).child(grip)))
         }
-        Screen::Compose => measured(theme::swapped("page-compose", crate::compose::view::screen(s, &ui, &mut layer))),
+        Screen::Compose => measured(theme::swapped(page, crate::compose::view::screen(s, &ui, &mut layer, &sizes))),
     };
     if let (Screen::Traffic, Some(at)) = (s.screen, s.context) {
         layer.extend(crate::menu::context_menu(s, &ui, at));
     }
     if let (Screen::Traffic, Some(at)) = (s.screen, s.columns_menu) {
-        layer.extend(list::columns_menu(s, &ui, at));
+        layer.extend(list::columns_menu(s, &ui, at, sizes.left[0]));
     }
     if let Some(dialog) = &s.repeat_dialog {
         layer.push(crate::menu::repeat_dialog(&ui, dialog));
@@ -1340,7 +1347,7 @@ fn screen_tab(ui: &Ui, label: &str, screen: Screen, active: bool) -> El {
         .hover(theme::ink().alpha(0.04))
         .cursor(Cursor::Pointer).role("tab").label(label).no_window_drag()
         .on_press(move |s: &mut WinState| s.screen = screen)
-        .child(text(label).font(theme::heading()).color(if active { theme::ink() } else { ui.text_muted }));
+        .child(text(label).set_in(theme::heading()).color(if active { theme::ink() } else { ui.text_muted }));
     if active {
         tab = tab.child(el().pin(Some(10.0), None, Some(10.0), Some(0.0)).h(2.0).radius(1.0).fill(ui.accent));
     }
@@ -1375,7 +1382,7 @@ fn state_chips(s: &WinState, ui: &Ui) -> El {
         chips = chips.child(row().key("address").h(24.0).px(8.0).gap(6.0).center_y().radius(R_M).hover(theme::ink().alpha(0.06)).hover_group()
             .cursor(Cursor::Pointer).role("button").label("Copy the proxy's address").help("Copy the proxy's address").no_window_drag()
             .on_press_tx(|s: &mut WinState, tx: &mut Tx| tx.copy(s.status.address.clone()))
-            .child(text(s.status.address.clone()).font(theme::data()).color(if state == RunState::Stopped { ui.text_muted } else { ui.text_primary }))
+            .child(text(s.status.address.clone()).set_in(theme::data()).color(if state == RunState::Stopped { ui.text_muted } else { ui.text_primary }))
             .child(icon(&parts::COPY, 12.0).color(ui.text_muted).group_opacity(0.0, 1.0)));
     }
     if s.system_busy || s.status.system_proxy {
@@ -1574,9 +1581,10 @@ fn path_start(url: &str) -> usize {
 }
 
 /// A URL to read: where it goes in a quiet ink, the path in the ink of what is read first.
+/// It wraps at the width of what holds it, as narrow as that is made.
 pub fn url_text(ui: &Ui, url: &str) -> El {
     let split = path_start(url);
-    let mut shown = text(url.to_string()).font(theme::data()).color(ui.text_primary).wrap_anywhere().max_lines(3).selectable(true);
+    let mut shown = text(url.to_string()).set_in(theme::data()).color(ui.text_primary).wrap_anywhere().max_lines(3).selectable(true).shrink().min_w(0.0);
     // An address with no path (a tunnel's host) is all there is to read.
     if split > 0 && split < url.len() {
         shown = shown.spans(vec![Span::new(0, split).color(ui.text_muted)]);
@@ -1667,7 +1675,7 @@ fn status_line(s: &WinState, ui: &Rc<Ui>) -> El {
         (shown, total) if shown == total => format!("{total} exchange{}", if total == 1 { "" } else { "s" }),
         (shown, total) => format!("{shown} of {total} shown"),
     };
-    let small = |t: String, ink: Color| text(t).font(theme::small()).color(ink);
+    let small = |t: String, ink: Color| text(t).set_in(theme::small()).color(ink);
     let mut line = row().key("status").w_full().h(24.0).px(S3).gap(S4).center_y()
         .fill(ui.bg_secondary).border_sides([1.0, 0.0, 0.0, 0.0], ui.border)
         .child(small(counts, ui.text_muted));

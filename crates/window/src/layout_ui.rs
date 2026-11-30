@@ -77,21 +77,48 @@ pub struct Grip {
     before: Layout,
 }
 
+impl Sizes {
+    /// How much there is of what `handle` divides. 0 before anything was measured.
+    fn extent(&self, handle: Handle) -> f32 {
+        match handle {
+            Handle::ListW | Handle::ComposeSide | Handle::ComposeAnswer => self.panes[0],
+            Handle::ListH => self.panes[1],
+            Handle::FindH => self.left[1],
+            Handle::HeldBody | Handle::Column(_) => 0.0,
+        }
+    }
+}
+
 impl WinState {
     /// How much there is of what `handle` divides, as last measured. 0 before that.
     fn extent(&self, handle: Handle) -> f32 {
-        match handle {
-            Handle::ListW | Handle::ComposeSide | Handle::ComposeAnswer => self.sizes.panes[0],
-            Handle::ListH => self.sizes.panes[1],
-            Handle::FindH => self.sizes.left[1],
-            Handle::HeldBody | Handle::Column(_) => 0.0,
+        self.sizes.extent(handle)
+    }
+
+    /// The sizes a frame is laid out in: the screen under the toolbar as layout has it in
+    /// this frame (`panes`, read by the view, so that a window that was resized is followed
+    /// in the frame it lands in, not one later), and the list's column as the view divides
+    /// that. Without `panes` (nothing laid out yet), what was last measured.
+    pub fn sizes_now(&self, panes: Option<[f32; 2]>) -> Sizes {
+        let Some(panes) = panes.filter(|[w, h]| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0) else { return self.sizes };
+        let mut now = Sizes { panes, left: panes };
+        if self.detail_below() {
+            now.left[1] = self.split_size_in(Handle::ListH, &now);
+        } else {
+            now.left[0] = self.split_size_in(Handle::ListW, &now);
         }
+        now
     }
 
     /// The size of the pane `handle` resizes, as it is drawn now.
     pub fn split_size(&self, handle: Handle) -> f32 {
+        self.split_size_in(handle, &self.sizes)
+    }
+
+    /// [`Self::split_size`] in a window of `sizes`.
+    pub fn split_size_in(&self, handle: Handle, sizes: &Sizes) -> f32 {
         let layout = &self.layout;
-        let extent = self.extent(handle);
+        let extent = sizes.extent(handle);
         match handle {
             Handle::ListW => layout.list_w.resolve(extent, LIST_W),
             Handle::ListH => layout.list_h.resolve(extent, LIST_H),

@@ -5,7 +5,7 @@
 
 use rune::{Align, Color, Cursor, El, Icon, col, el, icon, row, text};
 
-use crate::theme::{self, CONTROL_H, FIELD_H, R_L, R_M, R_S, R_XL, Ui, ink};
+use crate::theme::{self, CONTROL_H, FIELD_H, R_L, R_M, R_S, R_XL, SetIn, Ui, ink};
 
 // ── Icons ───────────────────────────────────────────────────────────────────────────────────
 //
@@ -56,9 +56,9 @@ pub fn primary(ui: &Ui, label: &str, shortcut: &str) -> El {
     let mut b = row().h(30.0).px(14.0).gap(8.0).center().radius(R_M)
         .fill(ui.accent).hover(ink().alpha(0.10)).press(ui.shadow.alpha(0.14))
         .cursor(Cursor::Pointer).role("button").label(label).no_window_drag()
-        .child(text(label).font(theme::label_strong()).color(ui.on_accent));
+        .child(text(label).set_in(theme::label_strong()).color(ui.on_accent));
     if !shortcut.is_empty() {
-        b = b.child(text(shortcut).font(theme::small_strong()).color(ui.on_accent.alpha(0.78)));
+        b = b.child(text(shortcut).set_beside(theme::small_strong(), theme::label_strong()).color(ui.on_accent.alpha(0.78)));
     }
     b
 }
@@ -69,7 +69,7 @@ pub fn danger(ui: &Ui, label: &str) -> El {
     el().h(30.0).px(14.0).center().radius(R_M)
         .fill(ui.accent_red.alpha(0.08)).border(1.0, ui.accent_red.alpha(0.55)).hover(ui.accent_red.alpha(0.14)).press(ui.shadow.alpha(0.14))
         .cursor(Cursor::Pointer).role("button").label(label).no_window_drag()
-        .child(text(label).font(theme::label_strong()).color(ui.accent_red))
+        .child(text(label).set_in(theme::label_strong()).color(ui.accent_red))
 }
 
 /// A square button that is an icon, and says what it does when pointed at.
@@ -95,7 +95,7 @@ pub fn icon_text_button(ui: &Ui, glyph: &'static Icon, label: &str) -> El {
         .fill(ui.bg_tertiary).border(1.0, ui.border_subtle.alpha(0.7)).hover(ink().alpha(0.06)).press(ink().alpha(0.03))
         .cursor(Cursor::Pointer).role("button").label(label).no_window_drag()
         .child(icon(glyph, 13.0).color(ui.text_secondary))
-        .child(text(label).font(theme::label()).color(ui.text_primary))
+        .child(text(label).set_in(theme::label()).color(ui.text_primary))
 }
 
 // ── Tabs and switches ───────────────────────────────────────────────────────────────────────
@@ -111,7 +111,7 @@ pub fn tab_row() -> El {
 pub fn tab(ui: &Ui, label: &str, active: bool) -> El {
     let mut t = el().h(30.0).px(10.0).center().corners([R_S, R_S, 0.0, 0.0])
         .hover(ink().alpha(0.05)).cursor(Cursor::Pointer).role("tab").label(label).no_window_drag()
-        .child(text(label).font(theme::label()).color(if active { ink() } else { ui.text_muted }));
+        .child(text(label).set_in(theme::label()).color(if active { ink() } else { ui.text_muted }));
     if active {
         t = t.child(el().pin(Some(8.0), None, Some(8.0), Some(0.0)).h(2.0).radius(1.0).fill(ui.accent));
     }
@@ -129,7 +129,7 @@ pub fn segment(ui: &Ui, label: &str, active: bool) -> El {
     el().h(24.0).px(10.0).center().radius(R_S)
         .fill(if active { ui.chosen() } else { Color::TRANSPARENT })
         .hover(ink().alpha(0.06)).cursor(Cursor::Pointer).role("tab").label(label).no_window_drag()
-        .child(text(label).font(theme::small_strong()).color(if active { ink() } else { ui.text_muted }))
+        .child(text(label).set_in(theme::small_strong()).color(if active { ink() } else { ui.text_muted }))
 }
 
 /// A chip that stands alone: something offered to be taken (a profile, a connection).
@@ -138,7 +138,7 @@ pub fn chip(ui: &Ui, label: &str, active: bool) -> El {
         .fill(if active { ui.chosen() } else { ink().alpha(0.04) })
         .border(1.0, if active { ui.accent.alpha(0.6) } else { ui.border_subtle.alpha(0.7) })
         .hover(ink().alpha(0.06)).cursor(Cursor::Pointer).role("tab").label(label)
-        .child(text(label).font(theme::small_strong()).color(if active { ink() } else { ui.text_secondary }))
+        .child(text(label).set_in(theme::small_strong()).color(if active { ink() } else { ui.text_secondary }))
 }
 
 // ── Chips and tags that say how something stands ────────────────────────────────────────────
@@ -152,7 +152,7 @@ pub fn status_chip(ui: &Ui, tone: Option<Color>, label: &str) -> El {
     };
     row().h(24.0).pl(8.0).pr(10.0).gap(7.0).center_y().radius(12.0).fill(fill).border(1.0, edge).no_window_drag()
         .child(el().size(7.0, 7.0).radius(3.5).fill(dot))
-        .child(text(label).font(theme::small_strong()).color(if tone.is_some() { ui.text_primary } else { ui.text_secondary }))
+        .child(text(label).set_in(theme::small_strong()).color(if tone.is_some() { ui.text_primary } else { ui.text_secondary }))
 }
 
 /// One fact of a summary line: `182 ms`, `h2`, `mirrored`. With a tone it is the fact that
@@ -163,7 +163,7 @@ pub fn fact(ui: &Ui, what: impl Into<String>, tone: Option<Color>) -> El {
         None => (ink().alpha(0.05), ui.text_secondary),
     };
     el().h(20.0).px(7.0).center().radius(R_S).fill(fill)
-        .child(text(what).font(if tone.is_some() { theme::small_strong() } else { theme::small() }).color(ink).selectable(true))
+        .child(text(what).set_in(if tone.is_some() { theme::small_strong() } else { theme::small() }).color(ink).selectable(true))
 }
 
 /// The ink a method is written in: what it does to the site, at a glance. Reading is
@@ -181,14 +181,14 @@ pub fn method_ink(ui: &Ui, method: &str) -> Color {
 
 /// A method as a tag of a list: the word in its colour, in the tag's type.
 pub fn method_word(ui: &Ui, method: &str) -> El {
-    text(method.to_string()).font(theme::caption()).color(method_ink(ui, method)).truncate()
+    text(method.to_string()).set_in(theme::caption()).color(method_ink(ui, method)).truncate()
 }
 
 /// A method as a tag with a ground, where it stands alone before a URL.
 pub fn method_tag(ui: &Ui, method: &str) -> El {
     let tone = method_ink(ui, method);
     el().h(20.0).px(7.0).center().radius(R_S).fill(tone.alpha(0.13))
-        .child(text(if method.is_empty() { "—".to_string() } else { method.to_string() }).font(theme::caption()).color(tone))
+        .child(text(if method.is_empty() { "—".to_string() } else { method.to_string() }).set_in(theme::caption()).color(tone))
 }
 
 /// The colour of a status code, by its class. `None` for what is no code.
@@ -206,7 +206,7 @@ pub fn status_ink(ui: &Ui, status: u16) -> Color {
 /// so that a list of answers is scanned for the ones that went wrong.
 pub fn status_tag(word: &str, tone: Color, loud: bool) -> El {
     el().h(18.0).px(5.0).center().radius(R_S).fill(if loud { tone.alpha(0.15) } else { Color::TRANSPARENT })
-        .child(text(word.to_string()).font(theme::small_strong().mono()).color(tone))
+        .child(text(word.to_string()).set_in(theme::small_strong().mono()).color(tone))
 }
 
 // ── Fields and titles ───────────────────────────────────────────────────────────────────────
@@ -220,7 +220,7 @@ pub fn field_box(ui: &Ui, inner: El) -> El {
 
 /// The title of a section, in capitals.
 pub fn section_title(ui: &Ui, t: &str) -> El {
-    text(t.to_uppercase()).font(theme::caption()).color(ui.text_muted)
+    text(t.to_uppercase()).set_in(theme::caption()).color(ui.text_muted)
 }
 
 /// A box that is ticked or not.
@@ -238,7 +238,7 @@ pub fn checkbox(ui: &Ui, on: bool) -> El {
 /// A key or a chord, as a cap.
 pub fn key_cap(ui: &Ui, keys: &str) -> El {
     el().h(20.0).px(7.0).center().radius(R_S).fill(ui.bg_tertiary).border(1.0, ui.border_subtle.alpha(0.7))
-        .child(text(keys).font(theme::small_strong()).color(ui.text_secondary))
+        .child(text(keys).set_in(theme::small_strong()).color(ui.text_secondary))
 }
 
 /// A hairline across.
@@ -248,18 +248,23 @@ pub fn rule(ui: &Ui) -> El {
 
 // ── States that fill a pane ─────────────────────────────────────────────────────────────────
 
+/// The widest the words of an empty pane are set.
+pub const EMPTY_W: f32 = 420.0;
+
 /// What a pane shows when it has nothing to show: a mark, what is the case, and what to do
 /// about it. `actions` are put under the words.
 pub fn empty(ui: &Ui, glyph: &'static Icon, title: &str, says: impl Into<String>, actions: Option<El>) -> El {
     let says = says.into();
-    let mut all = col().items_center().gap(10.0).max_w(420.0)
+    // As wide as the pane leaves it, up to a measure that reads well: in a narrow pane the
+    // words wrap to the pane, in the frame it narrows, and are never cut by its edge.
+    let mut all = col().items_center().gap(10.0).w_full().max_w(EMPTY_W).min_w(0.0)
         .child(el().size(40.0, 40.0).center().radius(R_XL).fill(ink().alpha(0.04)).border(1.0, ui.border_subtle.alpha(0.6))
             .child(icon(glyph, 18.0).color(ui.text_muted)));
     if !title.is_empty() {
-        all = all.child(text(title).font(theme::heading()).color(ui.text_primary).align(Align::Center));
+        all = all.child(text(title).set_in(theme::heading()).color(ui.text_primary).align(Align::Center));
     }
     if !says.is_empty() {
-        all = all.child(text(says).font(theme::body()).color(ui.text_muted).wrap().align(Align::Center).selectable(true));
+        all = all.child(text(says).set_in(theme::body()).color(ui.text_muted).wrap().align(Align::Center).selectable(true));
     }
     if let Some(actions) = actions {
         all = all.child(actions.mt(4.0));
@@ -287,9 +292,9 @@ pub fn menu_surface(ui: &Ui, key: &str, width: f32) -> El {
 /// line that cannot be chosen now is faint and takes no press.
 pub fn menu_item(ui: &Ui, label: &str, note: &str, enabled: bool) -> El {
     let mut item = row().w_full().h(28.0).px(10.0).gap(16.0).center_y().radius(R_S)
-        .child(text(label).font(theme::label()).color(if enabled { ui.text_primary } else { ui.text_faint }).truncate().grow(1.0).min_w(0.0));
+        .child(text(label).set_in(theme::label()).color(if enabled { ui.text_primary } else { ui.text_faint }).truncate().grow(1.0).min_w(0.0));
     if !note.is_empty() {
-        item = item.child(text(note).font(theme::small()).color(if enabled { ui.text_muted } else { ui.text_faint }).truncate().shrink().min_w(0.0));
+        item = item.child(text(note).set_beside(theme::small(), theme::label()).color(if enabled { ui.text_muted } else { ui.text_faint }).truncate().shrink().min_w(0.0));
     }
     if enabled { item.hover(ink().alpha(0.07)).cursor(Cursor::Pointer).role("menuitem").label(label) } else { item.disabled(true) }
 }
@@ -297,7 +302,7 @@ pub fn menu_item(ui: &Ui, label: &str, note: &str, enabled: bool) -> El {
 /// A line of a menu that removes something.
 pub fn menu_danger(ui: &Ui, label: &str) -> El {
     row().w_full().h(28.0).px(10.0).center_y().radius(R_S).hover(ui.accent_red.alpha(0.14)).cursor(Cursor::Pointer).role("menuitem").label(label)
-        .child(text(label).font(theme::label()).color(ui.accent_red).truncate())
+        .child(text(label).set_in(theme::label()).color(ui.accent_red).truncate())
 }
 
 /// A line of a menu that is on or off: ticked when it is on. `note` stands at its end.
@@ -306,9 +311,9 @@ pub fn menu_check(ui: &Ui, label: &str, on: bool, note: &str) -> El {
     let mut item = row().w_full().h(28.0).px(10.0).gap(8.0).center_y().radius(R_S)
         .hover(ink().alpha(0.07)).cursor(Cursor::Pointer).role("menuitemcheckbox").checked(on).label(label)
         .child(tick)
-        .child(text(label).font(theme::label()).color(if on { ui.text_primary } else { ui.text_secondary }).truncate().grow(1.0).min_w(0.0));
+        .child(text(label).set_in(theme::label()).color(if on { ui.text_primary } else { ui.text_secondary }).truncate().grow(1.0).min_w(0.0));
     if !note.is_empty() {
-        item = item.child(text(note).font(theme::small()).color(ui.text_muted));
+        item = item.child(text(note).set_beside(theme::small(), theme::label()).color(ui.text_muted));
     }
     item
 }
@@ -322,9 +327,9 @@ pub fn menu_rule(ui: &Ui) -> El {
 /// it is about. The caller adds its content, says what closes it, and lays it over the
 /// window with [`backdrop`].
 pub fn sheet(ui: &Ui, key: &str, width: f32, title: &str, says: &str) -> El {
-    let mut head = col().w_full().gap(6.0).child(text(title).font(theme::title()).color(ink()));
+    let mut head = col().w_full().gap(6.0).child(text(title).set_in(theme::title()).color(ink()));
     if !says.is_empty() {
-        head = head.child(text(says).font(theme::body()).color(ui.text_muted).wrap());
+        head = head.child(text(says).set_in(theme::body()).color(ui.text_muted).wrap());
     }
     col().key(key.to_string()).w(width).padding(20.0).gap(16.0).radius(R_XL)
         .fill(ui.bg_secondary).border(1.0, ui.border_subtle).hit()

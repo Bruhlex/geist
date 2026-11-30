@@ -26,6 +26,7 @@ use crate::compose::store::{Folder, Sent};
 use crate::compose::{Answer, AnswerState, DirectAnswer, List, Popup, Section, Target, curl, now};
 use crate::devices_ui::{Device, Devices, Page, Profile, WgState};
 use crate::find::Place;
+use crate::layout::{Col, Split};
 use crate::breakpoint_ui::HeldItem;
 use crate::menu::{Certificate, Extension};
 use crate::rules_ui::{Kind, Preset};
@@ -58,6 +59,27 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         fill(s);
         marked(s);
         s.select(Some(3));
+    }),
+    // Every column the list has, beside the path: the titles over their cells.
+    ("proxy-columns", |s| {
+        fill(s);
+        all_columns(s);
+        s.layout.list_w = Split { size: 960.0, of: 1360.0 };
+        s.select(Some(4));
+    }),
+    ("proxy-columns-structure", |s| {
+        fill(s);
+        all_columns(s);
+        s.layout.list_w = Split { size: 960.0, of: 1360.0 };
+        s.view = View::Structure;
+        s.select(Some(7));
+    }),
+    // A narrow list: what has no room is left out, the least needed first.
+    ("proxy-columns-narrow", |s| {
+        fill(s);
+        all_columns(s);
+        s.layout.list_w = Split { size: 420.0, of: 1360.0 };
+        s.select(Some(4));
     }),
     // The proxy the window was attached to has gone; what it recorded is still there.
     ("proxy-stopped", |s| {
@@ -824,6 +846,15 @@ fn show(s: &mut WinState, seq: u64, tab: Tab) {
 /// is attached to would be showing it.
 fn fill(s: &mut WinState) {
     fill_from(s, canned);
+}
+
+/// Every column of the list switched on.
+fn all_columns(s: &mut WinState) {
+    for col in Col::ALL {
+        if !s.layout.columns.is_on(col) {
+            s.layout.columns.toggle(col);
+        }
+    }
 }
 
 /// [`fill`], with the session `write` writes.

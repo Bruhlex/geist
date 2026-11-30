@@ -11,7 +11,7 @@ use geist_core::rules::rewrite::Takes;
 use crate::compose::view::{chip, mini, primary, small, title};
 use crate::rules_ui::{Kind, NO_PROXY, Panel, RuleForm, Slot, StepForm, Switch, WHERES, describe, word};
 use crate::parts;
-use crate::theme::{self, R_L, R_S, S3, Ui, scroll, tool_button};
+use crate::theme::{self, R_L, R_S, S3, SetIn, Ui, scroll, tool_button};
 use crate::window::WinState;
 
 /// The mark of an exchange that is held: two upright bars.
@@ -34,7 +34,7 @@ fn tick(ui: &Ui, on: bool, label: &str) -> El {
 fn ticked(ui: &Ui, on: bool, words: &str) -> El {
     row().gap(8.0).center_y().cursor(Cursor::Pointer)
         .child(tick(ui, on, words))
-        .child(text(words).font(theme::body()).color(ui.text_primary))
+        .child(text(words).set_in(theme::body()).color(ui.text_primary))
 }
 
 /// One list of the bar: its name and how many of its rules are switched on.
@@ -45,7 +45,7 @@ fn bar_list(s: &WinState, ui: &Ui, kind: Kind) -> El {
         .fill(if open { ui.selected() } else { Color::TRANSPARENT })
         .hover(theme::ink().alpha(0.06)).cursor(Cursor::Pointer).role("button").label(kind.title()).help(kind.says())
         .on_press(move |s: &mut WinState| s.open_rules(kind))
-        .child(text(s.rules.label(kind)).font(theme::small_strong()).color(if on { ui.text_primary } else { ui.text_muted }))
+        .child(text(s.rules.label(kind)).set_in(theme::small_strong()).color(if on { ui.text_primary } else { ui.text_muted }))
 }
 
 /// One of the bar's two switches: its name and a light that is on or off.
@@ -59,7 +59,7 @@ fn bar_switch(s: &WinState, ui: &Ui, switch: Switch) -> El {
     let mut item = row().key(format!("rules-bar-{}", switch.name())).h(24.0).px(8.0).gap(7.0).center_y().radius(R_S)
         .role("switch").checked(on == Some(true)).label(switch.title())
         .help(format!("{}. {}", switch.says(), if on == Some(true) { "On: press to switch it off" } else { "Off: press to switch it on" }))
-        .child(text(switch.title()).font(theme::small_strong()).color(if on == Some(true) { ui.text_primary } else { ui.text_muted }))
+        .child(text(switch.title()).set_in(theme::small_strong()).color(if on == Some(true) { ui.text_primary } else { ui.text_muted }))
         .child(light);
     if live {
         item = item.hover(theme::ink().alpha(0.06)).cursor(Cursor::Pointer).on_press(move |s: &mut WinState| s.switch_rules(switch));
@@ -92,12 +92,12 @@ pub fn bar(s: &WinState, ui: &Rc<Ui>) -> El {
             .help("Exchanges a breakpoint holds. Press to go to the next one")
             .on_press(|s: &mut WinState| s.show_next_held())
             .child(pause_mark(ui))
-            .child(text(format!("{held} held")).font(theme::small_strong()).color(ui.text_primary)));
+            .child(text(format!("{held} held")).set_in(theme::small_strong()).color(ui.text_primary)));
     } else if s.proxy().is_none() {
-        bar = bar.child(text("no proxy is running: the rules are not known").font(theme::small()).color(ui.text_muted));
+        bar = bar.child(text("no proxy is running: the rules are not known").set_in(theme::small()).color(ui.text_muted));
     } else if !s.held.error.is_empty() {
         // A hold that could not be let go and has no pane to say it in.
-        bar = bar.child(text(s.held.error.clone()).key("rules-bar-said").font(theme::small()).color(ui.accent_red).truncate().shrink().min_w(0.0).help(s.held.error.clone()));
+        bar = bar.child(text(s.held.error.clone()).key("rules-bar-said").set_in(theme::small()).color(ui.accent_red).truncate().shrink().min_w(0.0).help(s.held.error.clone()));
     }
     bar
 }
@@ -134,8 +134,8 @@ fn rule_line(ui: &Ui, kind: Kind, at: usize, rule: &Value, count: usize, busy: b
     row().key(format!("rule-{}-{at}", kind.list())).w_full().h(34.0).pl(8.0).pr(4.0).gap(10.0).center_y().hover(theme::ink().alpha(0.03))
         .border_sides([0.0, 0.0, 1.0, 0.0], ui.border.alpha(0.7))
         .child(quiet(tick(ui, on, if on { "Switched on. Press to switch it off" } else { "Switched off. Press to switch it on" }).on_press(move |s: &mut WinState| s.toggle_rule(kind, at))))
-        .child(el().w(18.0).child(text(format!("{at}")).font(theme::data_small()).color(ui.text_muted)))
-        .child(text(said.clone()).font(theme::data()).color(if on { ui.text_primary } else { ui.text_muted }).truncate().grow(1.0).min_w(0.0).help(said))
+        .child(el().w(18.0).child(text(format!("{at}")).set_in(theme::data_small()).color(ui.text_muted)))
+        .child(text(said.clone()).set_in(theme::data()).color(if on { ui.text_primary } else { ui.text_muted }).truncate().grow(1.0).min_w(0.0).help(said))
         .child(row().gap(2.0).center_y()
             .child(quiet(mini(ui, "↑", "Move up: it is asked earlier").opacity(if at == 0 { 0.3 } else { 1.0 }).on_press(move |s: &mut WinState| s.move_rule(kind, at, -1))))
             .child(quiet(mini(ui, "↓", "Move down: it is asked later").opacity(if at + 1 == count { 0.3 } else { 1.0 }).on_press(move |s: &mut WinState| s.move_rule(kind, at, 1))))
@@ -161,7 +161,7 @@ fn list(s: &WinState, ui: &Rc<Ui>, kind: Kind) -> El {
     };
     all = all.child(body);
     if !s.rules.error.is_empty() {
-        all = all.child(parts::banner(ui.accent_red).child(text(s.rules.error.clone()).key("rules-error").font(theme::label()).color(ui.accent_red).wrap().selectable(true).grow(1.0).min_w(0.0)));
+        all = all.child(parts::banner(ui.accent_red).child(text(s.rules.error.clone()).key("rules-error").set_in(theme::label()).color(ui.accent_red).wrap().selectable(true).grow(1.0).min_w(0.0)));
     }
     let mut add = parts::icon_text_button(ui, &parts::PLUS, "Add rule").key("rules-add").h(30.0);
     add = if s.rules.known.is_some() { add.on_press(|s: &mut WinState| s.add_rule()) } else { add.opacity(0.4).disabled(true) };
@@ -185,7 +185,7 @@ fn pattern(ui: &Ui, form: &RuleForm) -> El {
     let mut all = col().w_full().gap(8.0)
         .child(named(ui, "Pattern", field(ui, &m.pattern, Slot::Pattern, "*.example.com/api/*   (empty: every request)").autofocus()).w_full());
     if !m.error.is_empty() {
-        all = all.child(text(m.error.clone()).font(theme::small()).color(ui.accent_red).wrap());
+        all = all.child(text(m.error.clone()).set_in(theme::small()).color(ui.accent_red).wrap());
     }
     all.child(row().w_full().gap(8.0).items_end()
             .child(col().gap(4.0).child(title(ui, "Scheme")).child(parts::track(ui).child(scheme("any", None)).child(scheme("http", Some("http"))).child(scheme("https", Some("https")))))
@@ -230,7 +230,7 @@ fn step(ui: &Ui, at: usize, step: &StepForm, count: usize) -> El {
     }
     choices = choices.child(wheres).child(whats).child(ops);
     let head = row().w_full().gap(8.0).center_y()
-        .child(text(format!("{}", at + 1)).font(theme::data_small()).color(ui.text_muted).w(18.0))
+        .child(text(format!("{}", at + 1)).set_in(theme::data_small()).color(ui.text_muted).w(18.0))
         .child(choices)
         .child(row().gap(2.0)
             .child(mini(ui, "↑", "Move up: it runs earlier").opacity(if at == 0 { 0.3 } else { 1.0 }).on_press(move |s: &mut WinState| {
@@ -352,7 +352,7 @@ fn editor(ui: &Rc<Ui>, form: &RuleForm) -> El {
             }
         }));
     if !form.error.is_empty() {
-        all = all.child(parts::banner(ui.accent_red).child(text(form.error.clone()).key("rule-error").font(theme::label()).color(ui.accent_red).wrap().selectable(true).grow(1.0).min_w(0.0)));
+        all = all.child(parts::banner(ui.accent_red).child(text(form.error.clone()).key("rule-error").set_in(theme::label()).color(ui.accent_red).wrap().selectable(true).grow(1.0).min_w(0.0)));
     }
     let save = primary(ui, if form.saving { "Saving…" } else { "Save" }, "⌘↵").key("rule-save").opacity(if form.saving { 0.6 } else { 1.0 })
         .help("Set the rule in the proxy").on_press(|s: &mut WinState| s.save_rule());
@@ -368,7 +368,7 @@ pub fn panel(s: &WinState, ui: &Rc<Ui>, panel: &Panel) -> El {
     let mut body = col().w_full().gap(14.0);
     body = if s.proxy().is_none() {
         // A session that is only read: nothing to show of rules, and nothing to set.
-        body.child(el().w_full().py(18.0).center().child(text(NO_PROXY).key("rules-no-proxy").font(theme::body()).color(ui.text_primary).wrap().align(rune::Align::Center)))
+        body.child(el().w_full().py(18.0).center().child(text(NO_PROXY).key("rules-no-proxy").set_in(theme::body()).color(ui.text_primary).wrap().align(rune::Align::Center)))
             .child(parts::sheet_foot().child(tool_button(ui, "Done", false).key("rules-done").h(30.0).px(14.0).on_press(|s: &mut WinState| s.close_rules())))
     } else {
         match &panel.form {

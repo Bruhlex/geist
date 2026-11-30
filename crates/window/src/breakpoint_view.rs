@@ -15,7 +15,7 @@ use crate::model::HoldPhase;
 use crate::rules_view::pause_mark;
 use crate::layout_ui::{self, Handle};
 use crate::parts;
-use crate::theme::{self, PAD, Ui, scroll, tool_button};
+use crate::theme::{self, PAD, SetIn, Ui, scroll, tool_button};
 use crate::window::{WinState, size_label};
 
 /// The hold the pane is for, by its number; `0` (which no hold has) when none is shown.
@@ -69,7 +69,7 @@ fn boxed(ui: &Ui, inner: El) -> El {
 /// The line that says a hold has ended, where its pane was.
 pub fn notice(ui: &Ui, said: &str) -> El {
     parts::banner(ui.accent_amber).key("held-notice")
-        .child(text(said.to_string()).font(theme::label()).color(theme::ink()).wrap().selectable(true).grow(1.0).min_w(0.0))
+        .child(text(said.to_string()).set_in(theme::label()).color(theme::ink()).wrap().selectable(true).grow(1.0).min_w(0.0))
         .child(mini(ui, "×", "Dismiss").on_press(|s: &mut WinState| s.held.notice = None))
 }
 
@@ -88,7 +88,7 @@ fn body(s: &WinState, ui: &Ui, edit: &BreakEdit) -> El {
         BodyState::Loading => small(ui, format!("The body ({}) is being asked of the proxy. Until it is here it goes on as it is.", size_label(item.body_length.unwrap_or(0)))).wrap().key("held-body-loading"),
         BodyState::Text => {
             if !edit.body.text.is_empty() {
-                head = head.child(text(size_label(edit.body.text.len() as u64)).font(theme::data_small()).color(ui.text_muted));
+                head = head.child(text(size_label(edit.body.text.len() as u64)).set_in(theme::data_small()).color(ui.text_muted));
             }
             if edit.json {
                 head = head.child(tool_button(ui, "Format JSON", false).key("held-format").help("Indent the body; it goes on as it then stands").on_press(|s: &mut WinState| {
@@ -139,10 +139,10 @@ pub fn pane(s: &WinState, ui: &Rc<Ui>, edit: &BreakEdit) -> El {
     let mut head = col().key("held-head").w_full().px(PAD).py(12.0).gap(8.0).border_sides([0.0, 0.0, 1.0, 0.0], ui.border).fill(ui.accent_amber.alpha(0.06))
         .child(row().w_full().gap(9.0).center_y()
             .child(pause_mark(ui))
-            .child(text(if request { "Held at the request" } else { "Held at the response" }).font(theme::heading()).color(theme::ink()).grow(1.0))
+            .child(text(if request { "Held at the request" } else { "Held at the response" }).set_in(theme::heading()).color(theme::ink()).grow(1.0))
             .child(parts::fact(ui, what, None)))
-        .child(text(item.standing()).font(theme::body()).color(ui.text_primary).wrap())
-        .child(text(rule).font(theme::data_small()).color(ui.text_secondary).wrap_anywhere().selectable(true))
+        .child(text(item.standing()).set_in(theme::body()).color(ui.text_primary).wrap())
+        .child(text(rule).set_in(theme::data_small()).color(ui.text_secondary).wrap_anywhere().selectable(true))
         .child(small(ui, when).key("held-when"));
 
     let changed = edit.changed();
@@ -163,7 +163,7 @@ pub fn pane(s: &WinState, ui: &Rc<Ui>, edit: &BreakEdit) -> El {
     head = head.child(buttons);
     let error = [&edit.error, &s.held.error, &s.held.list_error].into_iter().find(|said| !said.is_empty()).unwrap_or(&edit.error);
     if !error.is_empty() {
-        head = head.child(parts::banner(ui.accent_red).child(text(error.clone()).key("held-error").font(theme::label()).color(ui.accent_red).wrap().selectable(true).grow(1.0).min_w(0.0)));
+        head = head.child(parts::banner(ui.accent_red).child(text(error.clone()).key("held-error").set_in(theme::label()).color(ui.accent_red).wrap().selectable(true).grow(1.0).min_w(0.0)));
     }
 
     // The first line of what is held: a request's method and URL, a response's status.
@@ -175,7 +175,7 @@ pub fn pane(s: &WinState, ui: &Rc<Ui>, edit: &BreakEdit) -> El {
         row().w_full().gap(10.0).center_y()
             .child(small(ui, "Status"))
             .child(boxed(ui, field(ui, &edit.status, Slot::Status, "200")).w(84.0))
-            .child(text(format!("{} {}", item.method, item.url)).font(theme::data_small()).color(ui.text_muted).truncate().grow(1.0).min_w(0.0).help("The request this is the response to: it has left and cannot be changed any more"))
+            .child(text(format!("{} {}", item.method, item.url)).set_in(theme::data_small()).color(ui.text_muted).truncate().grow(1.0).min_w(0.0).help("The request this is the response to: it has left and cannot be changed any more"))
     };
     let mut lines = col().w_full().gap(6.0).child(title(ui, if request { "Request headers" } else { "Response headers" }));
     // An HTTP/2 request's pseudo-headers: read-only, as the method and URL above make them.
@@ -183,7 +183,7 @@ pub fn pane(s: &WinState, ui: &Rc<Ui>, edit: &BreakEdit) -> El {
     if !pseudo.is_empty() {
         let mut shown = col().key("held-pseudo").w_full().gap(2.0).px(10.0);
         for (name, value) in pseudo {
-            shown = shown.child(text(format!("{name}: {value}")).font(theme::data_small()).color(ui.text_muted).wrap_anywhere().selectable(true));
+            shown = shown.child(text(format!("{name}: {value}")).set_in(theme::data_small()).color(ui.text_muted).wrap_anywhere().selectable(true));
         }
         lines = lines.child(shown.help("HTTP/2 pseudo-headers: they follow the method and the URL, and are not edited as lines"));
     }

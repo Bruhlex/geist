@@ -10,7 +10,7 @@ use rune::{Cursor, El, FileDialogOptions, FileDialogResult, TextEdit, Tx, canvas
 
 use crate::devices_ui::{self, Device, HOST_KEY, NAME_KEY, Page, Profile, WgState};
 use crate::parts;
-use crate::theme::{self, CONTROL_H, R_L, R_M, Ui, tool_button};
+use crate::theme::{self, CONTROL_H, R_L, R_M, SetIn, Ui, tool_button};
 use crate::window::{WinState, size_label};
 
 /// How wide the QR code may be drawn, quiet zone included: a module is a whole number of
@@ -68,22 +68,22 @@ pub fn panel(s: &WinState, ui: &Rc<Ui>, page: &Page) -> El {
 }
 
 fn small(ui: &Ui, t: impl Into<String>) -> El {
-    text(t.into()).font(theme::small()).color(ui.text_muted).wrap()
+    text(t.into()).set_in(theme::small()).color(ui.text_muted).wrap()
 }
 
 fn heading(ui: &Ui, t: impl Into<String>) -> El {
-    text(t.into()).font(theme::heading()).color(ui.text_primary)
+    text(t.into()).set_in(theme::heading()).color(ui.text_primary)
 }
 
 /// A value to read and copy, in a box.
 fn boxed(ui: &Ui, value: String) -> El {
     row().grow(1.0).min_w(0.0).min_h(30.0).px(10.0).py(6.0).center_y().radius(R_M).fill(ui.bg_primary).border(1.0, ui.border)
-        .child(text(value).font(theme::data()).color(theme::ink()).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0))
+        .child(text(value).set_in(theme::data()).color(theme::ink()).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0))
 }
 
 /// What went wrong, in red.
 fn error_banner(ui: &Ui, said: &str) -> El {
-    parts::banner(ui.accent_red).key("devices-error").child(text(said.to_string()).font(theme::label()).color(ui.accent_red).wrap().grow(1.0).min_w(0.0).selectable(true))
+    parts::banner(ui.accent_red).key("devices-error").child(text(said.to_string()).set_in(theme::label()).color(ui.accent_red).wrap().grow(1.0).min_w(0.0).selectable(true))
 }
 
 /// A button of a sheet's foot.
@@ -97,12 +97,12 @@ fn device_row(s: &WinState, ui: &Ui, device: &Device) -> El {
     let seen = devices_ui::ago(device.last_handshake.as_deref(), s.devices.now_ms());
     let mut facts = col().grow(1.0).min_w(0.0).gap(2.0)
         .child(row().gap(8.0).center_y()
-            .child(text(device.name.clone()).font(theme::body_strong()).color(ui.text_primary).truncate())
-            .child(text(device.address.clone()).font(theme::data_small()).color(ui.text_muted)))
-        .child(text(format!("last handshake {seen} · {} up · {} down", size_label(device.rx), size_label(device.tx))).font(theme::small()).color(ui.text_secondary).truncate());
+            .child(text(device.name.clone()).set_in(theme::body_strong()).color(ui.text_primary).truncate())
+            .child(text(device.address.clone()).set_in(theme::data_small()).color(ui.text_muted)))
+        .child(text(format!("last handshake {seen} · {} up · {} down", size_label(device.rx), size_label(device.tx))).set_in(theme::small()).color(ui.text_secondary).truncate());
     // What it sent past the proxy, unread: UDP other than DNS, as this session's index says.
     if let Some(udp) = s.model.udp(&device.name) {
-        facts = facts.child(text(format!("other UDP, not read: {} packets · {}", udp.packets_out + udp.packets_in, size_label(udp.bytes_out + udp.bytes_in))).font(theme::small()).color(ui.text_muted).truncate());
+        facts = facts.child(text(format!("other UDP, not read: {} packets · {}", udp.packets_out + udp.packets_in, size_label(udp.bytes_out + udp.bytes_in))).set_in(theme::small()).color(ui.text_muted).truncate());
     }
     let (show, gone) = (device.name.clone(), device.name.clone());
     row().key(format!("device-{}", device.name)).w_full().px(12.0).py(theme::S2).gap(theme::S3).center_y().radius(R_M).fill(ui.bg_primary).border(1.0, ui.border)
@@ -140,14 +140,14 @@ fn list(s: &WinState, ui: &Rc<Ui>) -> El {
         .child(row().w_full().gap(10.0).center_y()
             .child(row().grow(1.0).min_w(0.0).gap(7.0).center_y()
                 .child(el().size(7.0, 7.0).radius(3.5).fill(light))
-                .child(text(stands).font(theme::label()).color(ui.text_primary).wrap().grow(1.0).min_w(0.0)))
+                .child(text(stands).set_in(theme::label()).color(ui.text_primary).wrap().grow(1.0).min_w(0.0)))
             .child(switch));
     // Where devices reach the proxy: what every profile names.
     match &s.devices.state {
         WgState::On(devices) => {
             let reached = devices.endpoint.clone().unwrap_or_else(|| "no address: this Mac has none on a network with a default route".to_string());
             let how = devices.endpoint_chosen.clone().map(|how| format!("Chosen: {how}. ")).unwrap_or_default();
-            state = state.child(row().w_full().gap(8.0).center_y().child(text("Devices reach it at").font(theme::label()).color(ui.text_secondary)).child(boxed(ui, reached)))
+            state = state.child(row().w_full().gap(8.0).center_y().child(text("Devices reach it at").set_in(theme::label()).color(ui.text_secondary)).child(boxed(ui, reached)))
                 .child(small(ui, format!("{how}Every profile names it: a device must be on a network from which it is reached. To change it, switch WireGuard off and on again.")));
         }
         WgState::Off if own => {
@@ -157,7 +157,7 @@ fn list(s: &WinState, ui: &Rc<Ui>) -> El {
                 .on_edit(|s: &mut WinState| &mut s.devices.host)
                 .on_submit(|s: &mut WinState, _: &mut Tx| s.switch_wireguard_on());
             state = state.child(row().w_full().gap(8.0).center_y()
-                    .child(text("Devices reach this Mac at").font(theme::label()).color(ui.text_secondary))
+                    .child(text("Devices reach this Mac at").set_in(theme::label()).color(ui.text_secondary))
                     .child(parts::field_box(ui, field).grow(1.0).min_w(0.0).h(30.0)))
                 .child(small(ui, format!("This Mac's address on the network it reaches the internet through, as found now; a name or another address can stand here. Every profile names it, with port {} (UDP, on every interface of this Mac).", s.devices.listen.port())));
         }
@@ -221,13 +221,13 @@ fn code(ui: &Rc<Ui>, name: &str, profile: Option<&Profile>, error: &str) -> El {
             let span = QR_SPAN;
             let says = if error.is_empty() { "Asking the proxy for the code…" } else { "No code." };
             el().key("device-qr").size(span, span).center().radius(R_L).fill(theme::ink().alpha(0.04)).border(1.0, ui.border_subtle)
-                .child(text(says).font(theme::small()).color(ui.text_muted))
+                .child(text(says).set_in(theme::small()).color(ui.text_muted))
         }
     };
     let step = |n: &str, says: String| {
         row().w_full().gap(10.0).items_start()
-            .child(el().size(22.0, 22.0).center().radius(11.0).fill(ui.accent_deep.alpha(0.16)).child(text(n.to_string()).font(theme::small_strong()).color(ui.accent_light)))
-            .child(text(says).font(theme::body()).color(ui.text_primary).wrap().grow(1.0).min_w(0.0).pt(2.0))
+            .child(el().size(22.0, 22.0).center().radius(11.0).fill(ui.accent_deep.alpha(0.16)).child(text(n.to_string()).set_in(theme::small_strong()).color(ui.accent_light)))
+            .child(text(says).set_in(theme::body()).color(ui.text_primary).wrap().grow(1.0).min_w(0.0).pt(2.0))
     };
     let reached = profile.and_then(Profile::endpoint).map(str::to_string);
     let mut steps = col().grow(1.0).min_w(0.0).gap(12.0)
@@ -241,7 +241,7 @@ fn code(ui: &Rc<Ui>, name: &str, profile: Option<&Profile>, error: &str) -> El {
         .child(row().w_full().gap(20.0).items_start().child(card).child(steps))
         .child(parts::banner(ui.accent_amber).key("device-key-warning")
             .child(icon(&parts::WARN, 14.0).color(ui.accent_amber))
-            .child(text(format!("This code is {name}'s private key. Whoever photographs it or has its profile can join the proxy as {name}: show it to that device only, and remove the device if anyone else saw it.")).font(theme::label()).color(ui.text_primary).wrap().grow(1.0).min_w(0.0)));
+            .child(text(format!("This code is {name}'s private key. Whoever photographs it or has its profile can join the proxy as {name}: show it to that device only, and remove the device if anyone else saw it.")).set_in(theme::label()).color(ui.text_primary).wrap().grow(1.0).min_w(0.0)));
     if !error.is_empty() {
         body = body.child(error_banner(ui, error));
     }
@@ -301,7 +301,7 @@ fn warn(s: &WinState, ui: &Rc<Ui>, said: &str) -> El {
     let body = col().w_full().gap(12.0)
         .child(parts::banner(ui.accent_amber).key("devices-network-warning").items_start()
             .child(icon(&parts::WARN, 14.0).color(ui.accent_amber).mt(2.0))
-            .child(text(said.to_string()).font(theme::body()).color(ui.text_primary).wrap().grow(1.0).min_w(0.0).selectable(true)))
+            .child(text(said.to_string()).set_in(theme::body()).color(ui.text_primary).wrap().grow(1.0).min_w(0.0).selectable(true)))
         .child(small(ui, format!("Devices will be told to reach this Mac at {reached}. You are asked once while this window runs.")))
         .child(parts::sheet_foot()
             .child(foot_button(ui, "Cancel", "devices-warn-cancel").on_press(|s: &mut WinState| s.devices_back()))

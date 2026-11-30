@@ -217,6 +217,8 @@ fn a_file_that_is_not_a_layout_is_ignored_and_replaced() {
 // ── In the window ───────────────────────────────────────────────────────────────────────────
 
 use crate::layout_ui::Handle;
+use crate::parts::GRIP;
+use crate::theme::{CELL_CLEAR, CELL_INSET};
 use crate::window::WinState;
 
 /// A window of the usual size, which remembers its layout in `dir`.
@@ -298,6 +300,98 @@ fn every_divider_moves_the_way_the_pointer_goes() {
     let (side, answer) = (s.split_size(Handle::ComposeSide), s.split_size(Handle::ComposeAnswer));
     assert!(1360.0 - side - answer >= EDITOR_MIN - 0.5, "{side} + {answer}");
     assert!(side >= COMPOSE_SIDE.min && answer >= COMPOSE_ANSWER.min);
+}
+
+#[test]
+fn a_window_made_smaller_is_divided_anew_in_the_frame_it_lands_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = window(tmp.path());
+    // The list dragged wide in a window of 1360, the most the detail pane leaves it.
+    s.grip_down(Handle::ListW);
+    s.grip_move(Handle::ListW, 5000.0);
+    s.grip_up(false);
+    assert_eq!(s.split_size(Handle::ListW), 1000.0);
+    // The window is 1100 wide in this frame; what was measured is still the frame before.
+    let now = s.sizes_now(Some([1100.0, 700.0]));
+    assert_eq!(now.panes, [1100.0, 700.0]);
+    assert_eq!(now.left, [1100.0 - LIST_W.rest, 700.0], "the list as the view gives it its width");
+    assert_eq!(s.split_size_in(Handle::ListW, &now), 1100.0 - LIST_W.rest);
+    assert_eq!(s.split_size(Handle::ListW), 1000.0, "the drags still work from what was measured");
+    // Narrower than both minimums: the list keeps its own and never more than there is.
+    assert_eq!(s.sizes_now(Some([500.0, 300.0])).left[0], LIST_W.min);
+    assert!(s.sizes_now(Some([200.0, 300.0])).left[0] <= 200.0);
+    // Compose's three columns, in the window of this frame.
+    let (side, answer) = (s.split_size_in(Handle::ComposeSide, &now), s.split_size_in(Handle::ComposeAnswer, &now));
+    assert!(1100.0 - side - answer >= EDITOR_MIN - 0.5, "{side} + {answer}");
+    // Under the list, the detail pane leaves the list its height; Find's panel is divided
+    // within that.
+    s.toggle_detail_placement();
+    let below = s.sizes_now(Some([1100.0, 700.0]));
+    assert_eq!(below.left, [1100.0, s.split_size_in(Handle::ListH, &below)]);
+    assert!(below.left[1] <= 700.0 - LIST_H.rest + 0.01);
+    // Nothing laid out yet, or nothing that is a size: what was last measured.
+    assert_eq!(s.sizes_now(None), s.sizes);
+    assert_eq!(s.sizes_now(Some([0.0, 700.0])), s.sizes);
+    assert_eq!(s.sizes_now(Some([f32::NAN, 700.0])), s.sizes);
+}
+
+/// Where the hairline of a column's grip stands in the header, as the header pins it: left
+/// of the path at the right of the cell's box, right of it at its left. `(start, end)`.
+fn hairline(col: Col, left: f32, right: f32) -> (f32, f32) {
+    let grip = if col.before_path() { right - GRIP } else { left };
+    (grip + (GRIP - 1.0) / 2.0, grip + (GRIP + 1.0) / 2.0)
+}
+
+#[test]
+fn a_cell_stands_its_inset_from_the_edges_of_its_column_in_the_header_and_every_line() {
+    let mut all = Columns::default();
+    for col in Col::ALL {
+        if !all.is_on(col) {
+            all.toggle(col);
+        }
+    }
+    let lists = [all.fitted(2000.0), Columns::default().fitted(500.0), vec![(Col::Path, 300.0), (Col::Status, 40.0)], vec![(Col::Seq, 40.0), (Col::Path, 300.0)]];
+    for shown in lists {
+        // The boxes side by side after the gutter, as the header and every line lay them out.
+        let mut x = 0.0;
+        let boxes: Vec<(Col, f32, f32)> = shown.iter().map(|&(col, width)| {
+            let w = if col == Col::Path { width } else { width + COL_GAP };
+            x += w;
+            (col, x - w, x)
+        }).collect();
+        let last = boxes.len() - 1;
+        for (i, &(col, left, right)) in boxes.iter().enumerate() {
+            let (pl, pr) = crate::list::insets(col);
+            assert!(pl >= 0.0 && pr >= 0.0, "{col:?}: {pl} {pr}");
+            let (from, to) = (left + pl, right - pr);
+            // The edges of the column: the inner side of a hairline; the gutter before the
+            // first column and the end of the line after the last stand where one would.
+            let edge_left = match i {
+                _ if !col.before_path() && col != Col::Path => hairline(col, left, right).1,
+                0 => left - (GRIP - 1.0) / 2.0,
+                _ => hairline(boxes[i - 1].0, boxes[i - 1].1, boxes[i - 1].2).1,
+            };
+            let edge_right = match i {
+                _ if col.before_path() => hairline(col, left, right).0,
+                _ if i == last => right + (GRIP - 1.0) / 2.0,
+                _ => hairline(boxes[i + 1].0, boxes[i + 1].1, boxes[i + 1].2).0,
+            };
+            let (before, after) = (from - edge_left, edge_right - to);
+            match col.align() {
+                CellAlign::Start => assert!(before == CELL_INSET && after >= CELL_CLEAR, "{col:?}: {before} | {after}"),
+                CellAlign::End => assert!(after == CELL_INSET && before >= CELL_CLEAR, "{col:?}: {before} | {after}"),
+                CellAlign::Middle => assert!(before == after && before >= CELL_CLEAR, "{col:?}: {before} | {after}"),
+            }
+            // And the content keeps about the width the column was given (the path's box has
+            // no gap added: its width is all of it).
+            let width = if col == Col::Path { shown[i].1 - COL_GAP } else { shown[i].1 };
+            assert!(to - from >= width - (GRIP - 1.0) / 2.0, "{col:?}: {} of {width}", to - from);
+        }
+    }
+    // Words at the start, numbers and times at the end, the code and the protocol between.
+    assert_eq!([Col::Method, Col::Host, Col::Path, Col::Type, Col::Client, Col::Identity].map(Col::align), [CellAlign::Start; 6]);
+    assert_eq!([Col::Seq, Col::Start, Col::Time, Col::Size, Col::Sent].map(Col::align), [CellAlign::End; 5]);
+    assert_eq!([Col::Status, Col::Via].map(Col::align), [CellAlign::Middle; 2]);
 }
 
 #[test]
