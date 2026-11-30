@@ -22,6 +22,7 @@ pub mod sysproxy;
 mod tls;
 pub mod trust;
 pub mod upstream;
+pub mod wg;
 pub mod ws;
 
 use std::io;
