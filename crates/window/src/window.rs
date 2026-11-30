@@ -230,6 +230,10 @@ pub struct WinState {
     pub certificate: Option<Certificate>,
     /// "Chrome extension…" is open.
     pub extension: Option<Extension>,
+    /// The proxy's rules as it last reported them, and the panel that shows a list of them.
+    pub rules: crate::rules_ui::RulesUi,
+    /// What the proxy's breakpoints hold, and the panes in which that is changed.
+    pub held: crate::breakpoint_ui::HeldUi,
     /// When the proxy was last asked how its bridge stands.
     bridge_read: f64,
     /// Where the proxy keeps its certificate authority and what it saved of the system's
@@ -282,6 +286,8 @@ impl Default for WinState {
             find: None,
             certificate: None,
             extension: None,
+            rules: Default::default(),
+            held: Default::default(),
             bridge_read: 0.0,
             config_dir: None,
             runners: None,
@@ -300,7 +306,10 @@ impl WinState {
     pub fn of_session(dir: &Path) -> io::Result<WinState> {
         // Said by the core in its own words when `dir` is no session.
         session::Session::open(dir)?;
-        Ok(WinState { model: Model::open(dir)?, status: Status { origin: Origin::Session, ..Status::default() }, ..WinState::default() })
+        let mut model = Model::open(dir)?;
+        // Nobody records into it: whatever its index says began to be held is not held.
+        model.set_holds_nothing(true);
+        Ok(WinState { model, status: Status { origin: Origin::Session, ..Status::default() }, ..WinState::default() })
     }
 
     /// The proxy that answers on `control`: its session, followed as it is recorded.
@@ -536,6 +545,10 @@ impl WinState {
         // What was found was found in the session that was shown.
         self.find = None;
         self.certificate = None;
+        // The rules and what is held are another proxy's now, or nobody's.
+        self.rules = Default::default();
+        self.held = Default::default();
+        self.detail.view.rules = Default::default();
         *self.rows_cache.borrow_mut() = None;
         // The pane's workers go on waking this window.
         self.detail = Pane::with_waker(self.detail.waker());
@@ -651,10 +664,15 @@ impl WinState {
 
     fn set_selected(&mut self, seq: Option<u64>) {
         if self.selected != seq {
-            // Which message of a WebSocket is open is said of one exchange, not of the next.
+            // Which message of a WebSocket is open is said of one exchange, not of the next;
+            // and every exchange is first shown as it came, not as the rules left it.
             self.detail.view.message = None;
+            (self.detail.view.request_changed, self.detail.view.response_changed) = (false, false);
+            // A hold that was shown without a row gives way to the row that was chosen.
+            self.held.pinned = None;
         }
         self.selected = seq;
+        self.sync_hold();
         // Nothing is open: there is no session to write it to.
         if self.model.dir().as_os_str().is_empty() {
             return;
@@ -889,7 +907,11 @@ impl WinState {
             feed::apply(&mut self.model, event);
             changed = true;
         }
-        changed | self.take_done() | self.take_hits()
+        // A hold began or ended: the proxy is asked what it holds now.
+        self.follow_holds();
+        let done = self.take_done();
+        self.sync_hold();
+        changed | done | self.take_hits()
     }
 
     /// The keys of the two tabs: `mod+enter` sends, `mod+s` saves, `mod+t` opens a new
@@ -900,6 +922,14 @@ impl WinState {
         let mods = event.mods;
         if !mods.cmd || mods.alt || self.repeat_dialog.is_some() || self.certificate.is_some() {
             return false;
+        }
+        // Over a rule that is being edited, `mod+enter` saves it and nothing else is asked.
+        if self.rules.panel.is_some() {
+            let saves = !mods.shift && event.key == Key::Enter && self.rules.form().is_some();
+            if saves {
+                self.save_rule();
+            }
+            return saves;
         }
         if mods.shift {
             // With no draft to bring back the key is nobody's.
@@ -913,6 +943,12 @@ impl WinState {
         match (self.screen, &event.key) {
             (_, Key::Command('f')) => self.open_find(),
             (Screen::Compose, Key::Enter) if self.compose.current().is_some() => self.send_draft(),
+            // The held exchange that is shown goes on, with what was changed.
+            (Screen::Traffic, Key::Enter) if self.shown_item().is_some() => {
+                if let Some(id) = self.shown_item().map(|item| item.id) {
+                    self.execute_held(id);
+                }
+            }
             (Screen::Compose, Key::Command('s')) if self.compose.current().is_some() => self.compose.save_current(0),
             (_, Key::Command('t')) => {
                 self.screen = Screen::Compose;
@@ -1093,6 +1129,29 @@ pub fn poll(s: &mut WinState, clock: f64, tx: &mut Tx) -> bool {
         s.refresh_status_soon();
         tx.wake_after(std::time::Duration::from_secs(2));
     }
+    // The rules are the command line's to change too: the proxy is asked for them now and
+    // then while they are on show, more often while a list of them is open. On a worker.
+    if s.proxy().is_some() && (s.rules.panel.is_some() || s.screen == Screen::Traffic) {
+        let every = if s.rules.panel.is_some() { 2.0 } else { 5.0 };
+        if clock - s.rules.read_at >= every {
+            s.rules.read_at = clock;
+            s.read_rules();
+            tx.wake_after(std::time::Duration::from_secs_f64(every));
+        }
+    }
+    // What is held changes without the window's doing (a hold ends by itself, or from the
+    // command line), and an exchange that is not recorded is held without a line to say so.
+    if s.watches_holds() && clock - s.held.read_at >= 2.0 {
+        s.held.read_at = clock;
+        s.read_held();
+        tx.wake_after(std::time::Duration::from_secs(2));
+    }
+    // The pane of a held exchange counts down the time it has left.
+    if s.screen == Screen::Traffic && s.shown_item().is_some() && clock - s.held.ticked_at >= 1.0 {
+        s.held.ticked_at = clock;
+        changed = true;
+        tx.wake_after(std::time::Duration::from_secs(1));
+    }
     // The marks are the command line's to change too; a look now and then is enough.
     if clock - s.marks_read >= 1.0 {
         s.marks_read = clock;
@@ -1118,7 +1177,7 @@ pub fn shortcut(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn on_key(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
     // The arrows are the list's, and the list is not in sight in Compose.
-    if s.screen != Screen::Traffic || s.repeat_dialog.is_some() || !s.key(event) {
+    if s.screen != Screen::Traffic || s.repeat_dialog.is_some() || s.rules.panel.is_some() || !s.key(event) {
         return false;
     }
     let [offset, viewport] = s.scroll.get();
@@ -1156,17 +1215,24 @@ pub fn view(s: &WinState, _: &mut Cx<WinState>) -> El {
     if let Some(panel) = &s.extension {
         layer.push(crate::menu::extension_panel(&ui, panel, s));
     }
+    if let Some(panel) = &s.rules.panel {
+        layer.push(crate::rules_view::panel(s, &ui, panel));
+    }
     // What the window holds lands at once: a page, a tab's body, another exchange or draft
     // takes the place of what was there in the same frame. Left to itself the toolkit fades
     // every element in and out on a press and moves what it takes for the same element, so
     // that one page was seen travelling into the next. (Colours keep their springs, and
     // what is laid over the window, menus and dialogs, its own way of appearing.)
-    let base = col().w_full().h_full().fill(ui.bg_primary).instant_changes()
+    let mut base = col().w_full().h_full().fill(ui.bg_primary).instant_changes()
         // Before any field takes a key: these work wherever the focus is.
         .on_key_preview(shortcut)
         .child(toolbar(s, &ui, &mut layer))
-        .child(panes)
-        .child(status_line(s, &ui));
+        .child(panes);
+    // What changes the traffic stands under the traffic.
+    if s.screen == Screen::Traffic {
+        base = base.child(crate::rules_view::bar(s, &ui));
+    }
+    let base = base.child(status_line(s, &ui));
     rune_kit::root(base, layer)
 }
 
@@ -1363,6 +1429,11 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
 
 /// The right-hand pane: the selected exchange, a tab of it at a time.
 fn detail(s: &WinState, ui: &Rc<Ui>) -> El {
+    // A held exchange is shown as what is held, to be changed and let go: its record has
+    // nothing of that yet.
+    if let Some(edit) = s.shown_hold() {
+        return crate::breakpoint_view::pane(s, ui, edit);
+    }
     let Some(e) = s.selected.and_then(|seq| s.model.entry(seq)) else {
         return theme::swapped("detail-none", el().grow(1.0).min_w(0.0).h_full().center()
             .child(text("Select an exchange to see it in full.").font(font(400.0, 13.0, 18.0)).color(ui.text_muted)));
@@ -1379,7 +1450,12 @@ fn detail(s: &WinState, ui: &Rc<Ui>) -> El {
             .child(tool_button(ui, "Edit in Compose", false).key("detail-edit").help("Open the request in Compose to change it and send it (⌘E)")
                 .on_press(move |s: &mut WinState| s.edit_in_compose(seq)));
     }
-    let head = col().key("detail-head").w_full().px(14.0).py(10.0).gap(8.0).border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
+    let mut head = col().key("detail-head").w_full().px(14.0).py(10.0).gap(8.0).border_sides([0.0, 0.0, 1.0, 0.0], ui.border);
+    // Its hold ended while its pane was open: said where the pane was.
+    if let Some((_, said)) = s.hold_notice().filter(|(of, _)| *of == seq) {
+        head = head.child(crate::breakpoint_view::notice(ui, &said));
+    }
+    let head = head
         .child(text(format!("{} {}", e.method, e.url)).font(mono(12.5)).color(ui.text_primary).wrap_anywhere().max_lines(3).selectable(true))
         .child(row().w_full().gap(10.0).center_y()
             .child(text(summary(e, s.model.stopped())).font(font(500.0, 12.0, 16.0)).color(outcome_ink(ui, e)).selectable(true).truncate().grow(1.0).min_w(0.0))
@@ -1404,6 +1480,11 @@ fn status_line(s: &WinState, ui: &Rc<Ui>) -> El {
         .child(small(counts, ui.text_muted));
     if s.run_state() == RunState::Stopped {
         line = line.child(small("proxy stopped".into(), ui.accent_amber));
+    }
+    // Exchanges that wait for somebody: said where it is seen whatever is on show.
+    let held = s.held_count();
+    if held > 0 {
+        line = line.child(small(format!("{held} held"), ui.accent_amber).key("status-held"));
     }
     // What went wrong, else what was done: in whole when pointed at.
     let said = if s.status.error.is_empty() { (&s.status.notice, ui.text_primary) } else { (&s.status.error, ui.accent_red) };

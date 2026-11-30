@@ -14,7 +14,7 @@ use geist_core::upstream::UpstreamConfig;
 use geist_core::{Config, Control, Limits, LocalTargets, Probe, Proxy};
 
 use crate::feed::{self, Feed, FeedEvent, Source};
-use crate::model::{Filter, IN_FLIGHT, Model, Row, View, reads_fast};
+use crate::model::{Filter, HeldMark, HoldPhase, IN_FLIGHT, Model, Row, View, reads_fast};
 
 fn session() -> (tempfile::TempDir, Arc<Session>) {
     let tmp = tempfile::tempdir().unwrap();
@@ -793,48 +793,132 @@ fn a_hundred_thousand_entries_load_and_filter_quickly() {
 }
 
 /// What the rules put in the index: an exchange a rule touched has `rules` on its line,
-/// and a hold at a breakpoint has lines of its own. The first is read as the exchange it
-/// is, the second changes nothing.
+/// read by either reader into the entry.
 #[test]
-fn the_rules_lines_are_read_as_what_they_are() {
+fn the_rules_of_an_exchange_are_read_from_its_line() {
     let (_tmp, s) = session();
     let mut blocked = begin(&s, "127.0.0.1:50001", None, "GET", "https://example.com/ads/1");
-    blocked.rules(&["block#0".to_string()]);
+    blocked.rules(&["block#0".to_string(), "no_caching".to_string()]);
     end(blocked, 403, b"blocked");
-    let held = begin(&s, "127.0.0.1:50002", None, "GET", "https://example.com/held");
+    let mut cut = begin(&s, "127.0.0.1:50001", None, "GET", "https://example.com/cut");
+    cut.rules(&["rewrite#2".to_string()]);
+    cut.response_head(200, Vec::new());
+    cut.finish(Outcome::Incomplete).unwrap();
+    exchange(&s, "127.0.0.1:50001", None, "GET", "https://example.com/plain", 200);
     let index = lines(s.dir());
-    let ruled = index.iter().find(|line| line.contains("\"kind\":\"http\"")).unwrap();
-    assert!(ruled.ends_with(",\"rules\":[\"block#0\"]}"), "{ruled}");
-    // A field the fast reader does not know: the line is read as JSON, to the same entry.
-    assert!(!reads_fast(ruled));
-    let mut model = Model::open(s.dir()).unwrap();
+    let ruled: Vec<&String> = index.iter().filter(|line| line.contains("\"kind\":\"http\"")).collect();
+    assert!(ruled[0].ends_with(",\"rules\":[\"block#0\",\"no_caching\"]}"), "{}", ruled[0]);
+    assert!(ruled[1].ends_with(",\"incomplete\":true,\"rules\":[\"rewrite#2\"]}"), "{}", ruled[1]);
+    // With No Caching on, every line of a session has rules: they are read fast too.
+    assert!(reads_fast(ruled[0]) && reads_fast(ruled[1]));
+    assert!(!reads_fast(&ruled[0].replace("\"]}", "\"],\"new\":1}")), "a field it does not know");
+    let model = Model::open(s.dir()).unwrap();
     let entry = model.entry(1).unwrap().clone();
     assert_eq!((entry.status, entry.outcome.as_str(), entry.path.as_str(), entry.res_bytes), (Some(403), "complete", "/ads/1", 7));
+    assert_eq!(entry.rules, ["block#0", "no_caching"]);
+    assert_eq!((model.entry(2).unwrap().rules.clone(), model.entry(2).unwrap().outcome.as_str()), (vec!["rewrite#2".to_string()], "incomplete"));
+    assert!(model.entry(3).unwrap().rules.is_empty());
+    // The JSON reader gives the same.
     let (_tmp2, other) = session();
-    let mut plain = Model::open(other.dir()).unwrap();
-    plain.apply_line(&ruled.replace(",\"rules\":[\"block#0\"]", ""));
-    assert_eq!(plain.entry(1), Some(&entry));
+    let mut slow = Model::open(other.dir()).unwrap();
+    for line in &ruled {
+        let spaced = format!("{} }}", &line[..line.len() - 1]);
+        assert!(!reads_fast(&spaced));
+        slow.apply_line(&spaced);
+    }
+    assert_eq!((slow.entry(1), slow.entry(2)), (Some(&entry), model.entry(2)));
 
-    // A hold begins and ends: nothing of the model changes, whichever way it ended, and
-    // the exchange that was held is in flight until its own line.
-    let (version, before) = (model.version(), model.entry(2).unwrap().clone());
-    assert_eq!(before.outcome, IN_FLIGHT);
-    for event in ["hit", "resumed", "edited", "aborted", "timeout"] {
-        for phase in ["request", "response"] {
-            model.apply_line(&format!(r#"{{"kind":"breakpoint","seq":2,"id":1,"phase":"{phase}","event":"{event}"}}"#));
+    // The filter: anything a rule touched, a list's rules, one rule.
+    assert_eq!(filtered(&model, "is:ruled"), [1, 2]);
+    assert_eq!(filtered(&model, "-is:ruled"), [3]);
+    assert_eq!(filtered(&model, "rule:block"), [1]);
+    assert_eq!(filtered(&model, "rule:block#0"), [1]);
+    assert_eq!(filtered(&model, "rule:block#1"), [0u64; 0]);
+    assert_eq!(filtered(&model, "rule:rewrite"), [2]);
+    assert_eq!(filtered(&model, "rule:REWRITE#2"), [2]);
+    assert_eq!(filtered(&model, "rule:rewrite#20"), [0u64; 0]);
+    assert_eq!(filtered(&model, "rule:no_caching"), [1]);
+    assert_eq!(filtered(&model, "-rule:block is:ruled"), [2]);
+    // `rule:` with nothing after it is a word like any other.
+    assert_eq!(filtered(&model, "rule:"), [0u64; 0]);
+}
+
+/// A hold at a breakpoint has lines of its own in the index. The model marks the exchange
+/// as held from `hit` until whatever ends the hold, and says what ended it.
+#[test]
+fn the_models_held_marks_follow_the_breakpoint_lines() {
+    let (_tmp, s) = session();
+    let line = |seq: u64, id: u64, phase: &str, event: &str| format!(r#"{{"kind":"breakpoint","seq":{seq},"id":{id},"phase":"{phase}","event":"{event}"}}"#);
+    let one = begin(&s, "127.0.0.1:50002", None, "GET", "https://example.com/held");
+    let two = begin(&s, "127.0.0.1:50002", None, "POST", "https://example.com/pay");
+    exchange(&s, "127.0.0.1:50002", None, "GET", "https://example.com/free", 200);
+    let mut model = Model::open(s.dir()).unwrap();
+    assert_eq!((model.held_count(), model.held(1)), (0, None));
+
+    // Every way a hold ends, at either phase: held from the hit, not held after.
+    let mut id = 0;
+    for phase in [HoldPhase::Request, HoldPhase::Response] {
+        for event in ["resumed", "edited", "aborted", "timeout"] {
+            id += 1;
+            let version = model.version();
+            model.apply_line(&line(1, id, phase.as_str(), "hit"));
+            assert_eq!(model.held(1), Some(&HeldMark { id, phase }), "{phase:?} {event}");
+            assert_eq!((model.held_count(), model.held(2), model.held(3)), (1, None, None));
+            assert!(model.version() > version, "the rows are built again: the mark is in them");
+            assert_eq!(filtered(&model, "is:held"), [1]);
+            let version = model.version();
+            model.apply_line(&line(1, id, phase.as_str(), event));
+            assert_eq!((model.held(1), model.held_count()), (None, 0), "{phase:?} {event}");
+            assert!(model.version() > version);
+            assert_eq!(model.released(1), Some((id, event)));
+            assert_eq!(filtered(&model, "is:held"), [0u64; 0]);
+            // Said twice, or its beginning said again after its end (the feed and the file
+            // both have the lines): nothing changes.
+            let version = model.version();
+            model.apply_line(&line(1, id, phase.as_str(), "hit"));
+            model.apply_line(&line(1, id, phase.as_str(), event));
+            assert_eq!((model.held(1), model.version()), (None, version));
         }
     }
-    // One for an exchange the model has not seen.
-    model.apply_line(r#"{"kind":"breakpoint","seq":99,"id":2,"phase":"request","event":"hit"}"#);
-    assert_eq!((model.version(), model.len(), model.entry(2)), (version, 2, Some(&before)));
-    assert_eq!(model.entry(99), None);
-    assert_eq!(filtered(&model, ALL), [1, 2]);
+    // The exchange itself is in flight all along: its own line says how it ended.
+    assert_eq!(model.entry(1).unwrap().outcome, IN_FLIGHT);
 
-    // And from the file, between the other lines.
-    append(s.dir(), r#"{"kind":"breakpoint","seq":2,"id":1,"phase":"request","event":"hit"}"#);
-    append(s.dir(), r#"{"kind":"breakpoint","seq":2,"id":1,"phase":"request","event":"resumed"}"#);
-    end(held, 200, b"ok");
+    // Two held at once; one of them at the request and then at the response.
+    model.apply_line(&line(1, 20, "request", "hit"));
+    model.apply_line(&line(2, 21, "request", "hit"));
+    assert_eq!((model.held_count(), filtered(&model, "is:held")), (2, vec![1, 2]));
+    model.apply_line(&line(2, 21, "request", "edited"));
+    model.apply_line(&line(2, 22, "response", "hit"));
+    assert_eq!(model.held(2), Some(&HeldMark { id: 22, phase: HoldPhase::Response }));
+    // An end for another hold of the same exchange is not this one's.
+    model.apply_line(&line(2, 21, "request", "edited"));
+    assert_eq!(model.held_count(), 2);
+    // A line for an exchange the model has not seen marks nothing that is shown, and
+    // makes no entry.
+    model.apply_line(&line(99, 30, "request", "hit"));
+    assert_eq!((model.entry(99), model.len()), (None, 3));
+    // An event this version does not know changes nothing.
+    model.apply_line(&line(1, 20, "request", "pondered"));
+    assert_eq!(model.held(1), Some(&HeldMark { id: 20, phase: HoldPhase::Request }));
+
+    // An exchange that has ended is not held, whatever was (not) said about its hold.
+    end(two, 200, b"ok");
+    let ended = lines(s.dir()).into_iter().rfind(|line| line.contains("\"kind\":\"http\"")).unwrap();
+    model.apply_line(&ended);
+    assert_eq!((model.held(2), model.held_count()), (None, 1 + 1), "the one of exchange 99 is still counted");
+    // A proxy that has stopped holds nothing.
+    model.set_stopped();
+    assert_eq!((model.held_count(), model.held(1)), (0, None));
+
+    // And from the file, between the other lines: read in order, the same comes out.
+    append(s.dir(), &line(1, 1, "request", "hit"));
+    append(s.dir(), &line(1, 1, "request", "resumed"));
+    append(s.dir(), &line(1, 2, "response", "hit"));
     let reopened = Model::open(s.dir()).unwrap();
-    assert_eq!(filtered(&reopened, ALL), [1, 2]);
-    assert_eq!((reopened.entry(2).unwrap().status, reopened.entry(2).unwrap().outcome.as_str()), (Some(200), "complete"));
+    assert_eq!(reopened.held(1), Some(&HeldMark { id: 2, phase: HoldPhase::Response }));
+    assert_eq!(filtered(&reopened, ALL), [1, 2, 3]);
+    append(s.dir(), &line(1, 2, "response", "aborted"));
+    end(one, 200, b"ok");
+    let reopened = Model::open(s.dir()).unwrap();
+    assert_eq!((reopened.held_count(), reopened.entry(1).unwrap().status), (0, Some(200)));
 }

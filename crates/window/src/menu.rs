@@ -9,6 +9,7 @@ use rune::{Color, Cursor, El, TextEdit, Tx, col, el, row, text, text_input};
 use geist_core::marks;
 use geist_core::replay::{REPEAT_CONCURRENCY_MAX, REPEAT_MAX};
 
+use crate::rules_ui::Preset;
 use crate::theme::{self, Ui, at_pointer, font, mono, tool_button};
 use crate::window::{MarkChange, RepeatDialog, WinState};
 
@@ -178,6 +179,20 @@ pub fn context_menu(s: &WinState, ui: &Rc<Ui>, at: rune::PointerPress) -> [El; 2
                 s.edit_in_compose(seq);
             }
         }))
+        .child(el().w_full().h(1.0).my(4.0).fill(ui.border));
+    // A rule made from this exchange: its editor opens filled in, and nothing is set
+    // until it is saved. A tunnel was not read: it can be blocked by its host, no more.
+    let chosen = s.selected.and_then(|seq| s.model.entry(seq));
+    for preset in Preset::ALL {
+        let able = chosen.is_some_and(|e| preset.pattern(&e.url).is_some() && (e.proto != "tunnel" || preset == Preset::BlockHost));
+        let seq = chosen.map(|e| e.seq);
+        menu = menu.child(item(ui, preset.title(), "", able).key(format!("row-menu-{preset:?}")).on_press(move |s: &mut WinState| {
+            if let Some(seq) = seq {
+                s.rule_from_entry(seq, preset);
+            }
+        }));
+    }
+    menu = menu
         .child(el().w_full().h(1.0).my(4.0).fill(ui.border))
         .child(item(ui, "Copy as cURL", "", one.is_some()).on_press_tx(move |s: &mut WinState, tx: &mut Tx| {
             s.context = None;

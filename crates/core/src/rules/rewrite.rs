@@ -367,6 +367,78 @@ pub(crate) fn check_step(step: &super::Step) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a step takes one of its three texts (`name`, `find`, `value`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Takes {
+    /// It is not looked at.
+    No,
+    /// It may be given; left out, the step still says something.
+    May,
+    /// Setting the rules refuses the step without it.
+    Must,
+}
+
+/// What a step of one kind is made of: for whoever builds steps (an editor) and must not
+/// offer what setting the rules would refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepShape {
+    pub name: Takes,
+    pub find: Takes,
+    pub value: Takes,
+}
+
+impl StepShape {
+    /// Whether `find` can be a regular expression: wherever there is a `find`.
+    pub fn regex(&self) -> bool {
+        self.find != Takes::No
+    }
+}
+
+/// The shape of a step that works `where_` on `what` by `op`; `None` when no such step can
+/// be set (a status of a request, a URL that is "added").
+///
+/// Which texts a step looks at is said here, beside the code that looks at them; whether
+/// one of them must be there, and whether the step can be set at all, is asked of the same
+/// check that setting the rules runs ([`super::check_step`]), not said a second time.
+pub fn step_shape(where_: Where, what: What, op: Op) -> Option<StepShape> {
+    // (name, find, value): looked at or not.
+    let (name, find, value) = match (what, op) {
+        (What::Header | What::Query, Op::Set | Op::Add) => (true, false, true),
+        (What::Header | What::Query, Op::Remove) => (true, true, false),
+        (What::Header | What::Query, Op::Replace) => (true, true, true),
+        (What::Url | What::Status | What::Body, Op::Set) | (What::Body, Op::Add) => (false, false, true),
+        (What::Url | What::Status, Op::Add | Op::Remove) => (false, false, false),
+        (What::Body, Op::Remove) => (false, true, false),
+        (What::Url | What::Status | What::Body, Op::Replace) => (false, true, true),
+    };
+    // A text of each kind that is fine wherever one is looked at.
+    let sample = |used: bool, text: &str| used.then(|| text.to_string());
+    let whole = super::Step {
+        r#where: where_,
+        what,
+        op,
+        name: sample(name, "x"),
+        find: sample(find, "x"),
+        regex: false,
+        value: sample(value, match what {
+            What::Url if op == Op::Set => "http://a.test/",
+            What::Status if op == Op::Set => "200",
+            _ => "x",
+        }),
+    };
+    super::check_step(&whole).ok()?;
+    let takes = |used: bool, without: super::Step| match (used, super::check_step(&without)) {
+        (false, _) => Takes::No,
+        (true, Ok(())) => Takes::May,
+        (true, Err(_)) => Takes::Must,
+    };
+    Some(StepShape {
+        name: takes(name, super::Step { name: None, ..whole.clone() }),
+        find: takes(find, super::Step { find: None, ..whole.clone() }),
+        value: takes(value, super::Step { value: None, ..whole.clone() }),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +463,58 @@ mod tests {
 
     fn response() -> Incoming {
         Incoming::new(200, headers(&[("content-type", "text/html"), ("set-cookie", "a=1"), ("server", "nginx/1.25"), ("set-cookie", "b=2")]))
+    }
+
+    #[test]
+    fn a_step_shape_says_what_setting_the_step_would_check() {
+        use crate::rules::Step;
+        let (wheres, whats, ops) = ([Where::Request, Where::Response], [What::Header, What::Url, What::Query, What::Body, What::Status], [Op::Set, Op::Add, Op::Remove, Op::Replace]);
+        let mut possible = 0;
+        for where_ in wheres {
+            for what in whats {
+                for op in ops {
+                    let filled = |name: bool, find: bool, value: bool| Step {
+                        r#where: where_,
+                        what,
+                        op,
+                        name: name.then(|| "X-A".to_string()),
+                        find: find.then(|| "a".to_string()),
+                        regex: false,
+                        value: value.then(|| if what == What::Status { "404" } else if what == What::Url { "https://b.test/x" } else { "v" }.to_string()),
+                    };
+                    let Some(shape) = step_shape(where_, what, op) else {
+                        // Nothing an editor could fill in makes such a step pass.
+                        for bits in 0..8 {
+                            assert!(crate::rules::check_step(&filled(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0)).is_err(), "{where_:?} {what:?} {op:?} has no shape and can be set");
+                        }
+                        continue;
+                    };
+                    possible += 1;
+                    // What must be there and what may be: the step passes with them...
+                    let with = |takes: Takes, optional: bool| takes == Takes::Must || (takes == Takes::May && optional);
+                    for optional in [false, true] {
+                        let step = filled(with(shape.name, optional), with(shape.find, optional), with(shape.value, optional));
+                        assert_eq!(crate::rules::check_step(&step), Ok(()), "{step:?}");
+                    }
+                    // ...and is refused without any one that must be.
+                    for (takes, without) in [(shape.name, filled(false, true, true)), (shape.find, filled(true, false, true)), (shape.value, filled(true, true, false))] {
+                        if takes == Takes::Must {
+                            assert!(crate::rules::check_step(&without).is_err(), "{without:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // header 4 + body 4 on either side, url 2 + query 4 on a request, status 2 on a response.
+        assert_eq!(possible, 2 * 8 + 6 + 2);
+        assert_eq!(step_shape(Where::Request, What::Status, Op::Set), None);
+        assert_eq!(step_shape(Where::Response, What::Url, Op::Set), None);
+        assert_eq!(step_shape(Where::Request, What::Url, Op::Add), None);
+        assert_eq!(step_shape(Where::Request, What::Header, Op::Set), Some(StepShape { name: Takes::Must, find: Takes::No, value: Takes::Must }));
+        assert_eq!(step_shape(Where::Request, What::Header, Op::Remove), Some(StepShape { name: Takes::Must, find: Takes::May, value: Takes::No }));
+        assert_eq!(step_shape(Where::Response, What::Body, Op::Replace), Some(StepShape { name: Takes::No, find: Takes::Must, value: Takes::May }));
+        assert_eq!(step_shape(Where::Request, What::Header, Op::Replace), Some(StepShape { name: Takes::May, find: Takes::Must, value: Takes::May }));
+        assert!(step_shape(Where::Response, What::Body, Op::Replace).unwrap().regex() && !step_shape(Where::Request, What::Url, Op::Set).unwrap().regex());
     }
 
     #[test]

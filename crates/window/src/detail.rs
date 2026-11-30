@@ -44,6 +44,8 @@ struct Key {
     seq: u64,
     tab: Tab,
     viewer: Viewer,
+    /// What else of the pane's choices the page depends on ([`ViewState::variant`]).
+    variant: u64,
     /// The state of the exchange's files ([`viewers::stamp`]).
     stamp: u64,
 }
@@ -51,7 +53,7 @@ struct Key {
 impl Key {
     /// The same page of the same exchange, whatever state its files are in.
     fn same_subject(&self, other: &Key) -> bool {
-        (&self.dir, self.seq, self.tab, self.viewer) == (&other.dir, other.seq, other.tab, other.viewer)
+        (&self.dir, self.seq, self.tab, self.viewer, self.variant) == (&other.dir, other.seq, other.tab, other.viewer, other.variant)
     }
 }
 
@@ -113,7 +115,7 @@ impl Pane {
             Err(e) => return Loaded::Ready(Arc::new(Page::nothing(e.to_string()))),
         };
         let viewer = self.view.viewer(tab);
-        let key = Key { dir: dir.to_path_buf(), seq, tab, viewer, stamp: viewers::stamp(&reader, seq, conn) };
+        let key = Key { dir: dir.to_path_buf(), seq, tab, viewer, variant: self.view.variant(tab), stamp: viewers::stamp(&reader, seq, conn) };
         if let Some((have, page)) = self.shown.borrow().as_ref()
             && *have == key
         {
@@ -293,9 +295,26 @@ pub fn tab_body(ui: &Rc<Ui>, pane: &Pane, name: &str, dir: &Path, seq: u64, conn
     };
     // What keeps its place when this is drawn again, and loses it when another exchange,
     // tab or viewer is shown: the scroll offset, a selection.
-    let key = format!("{name}-{seq}-{tab:?}-{:?}", page.viewer);
+    let key = format!("{name}-{seq}-{tab:?}-{:?}{}", page.viewer, if page.changed == Some(true) { "-changed" } else { "" });
 
     let mut bar = row().w_full().gap(4.0).center_y().flex_wrap();
+    // Where the rules changed this side: as it came, or as it went on.
+    if let Some(shown) = page.changed {
+        let set = move |s: &mut WinState, changed: bool| {
+            let view = &mut lens(s).view;
+            match tab {
+                Tab::Request => view.request_changed = changed,
+                Tab::Response => view.response_changed = changed,
+                _ => {}
+            }
+        };
+        let (was, now) = if tab == Tab::Response { ("What the site sent", "What the client got") } else { ("What the client sent", "What the site saw") };
+        bar = bar
+            .child(row().key(format!("{name}-versions")).center_y()
+                .child(choice(ui, "Original", !shown).corners([4.0, 0.0, 0.0, 4.0]).help(was).on_press(move |s: &mut WinState| set(s, false)))
+                .child(choice(ui, "Changed", shown).corners([0.0, 4.0, 4.0, 0.0]).ml(-1.0).help(now).on_press(move |s: &mut WinState| set(s, true))))
+            .child(el().w(1.0).h(16.0).mx(6.0).fill(ui.border));
+    }
     for &viewer in &page.choices {
         bar = bar.child(choice(ui, viewer.title(), viewer == page.viewer).on_press(move |s: &mut WinState| {
             let view = &mut lens(s).view;
@@ -318,6 +337,10 @@ pub fn tab_body(ui: &Rc<Ui>, pane: &Pane, name: &str, dir: &Path, seq: u64, conn
         top = top.child(bar);
     }
     let mut notes = page.notes.clone();
+    // Which version anybody else saw is not a footnote: it is said in the rules' colour.
+    if page.changed.is_some() && !notes.is_empty() {
+        top = top.child(text(notes.remove(0)).font(font(500.0, 11.5, 16.0)).color(ui.accent_purple).wrap().selectable(true));
+    }
     let content = match &page.content {
         Content::Nothing(why) => centred(ui, why.clone()),
         Content::Text(body) => scrolling(ui, &key, long_text(ui, &key, pane, &page, body, false)),

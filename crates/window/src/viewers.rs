@@ -95,6 +95,15 @@ pub struct ViewState {
     pub message: Option<usize>,
     /// It is shown as hex.
     pub message_hex: bool,
+    /// The Request tab shows the request as it left for the site, where the rules made
+    /// that another one than the client's. Off: the client's own.
+    pub request_changed: bool,
+    /// The Response tab shows the response as the client got it, where the rules made
+    /// that another one than the site's. Off: the site's own.
+    pub response_changed: bool,
+    /// The rules there are now, each id with what the rule is on one line: said beside
+    /// the ids of the rules that touched an exchange.
+    pub rules: Arc<Vec<(String, String)>>,
 }
 
 impl ViewState {
@@ -105,6 +114,26 @@ impl ViewState {
             Tab::Response => self.response,
             _ => Viewer::Headers,
         }
+    }
+
+    /// Whether `tab` is asked for as the rules left it (Changed) rather than as it came.
+    pub fn changed(&self, tab: Tab) -> bool {
+        match tab {
+            Tab::Request => self.request_changed,
+            Tab::Response => self.response_changed,
+            _ => false,
+        }
+    }
+
+    /// What a page of `tab` depends on beside its viewer: a number that differs when the
+    /// page would.
+    pub fn variant(&self, tab: Tab) -> u64 {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        match tab {
+            Tab::Overview => self.rules.hash(&mut hash),
+            tab => self.changed(tab).hash(&mut hash),
+        }
+        hash.finish()
     }
 }
 
@@ -204,11 +233,15 @@ pub struct Page {
     pub content: Content,
     /// What the Copy button copies, under its label: what is shown, uncut.
     pub copy: Option<(&'static str, Arc<str>)>,
+    /// The rules changed this side of the exchange, and the page shows it as it came
+    /// (`false`, Original) or as it went on (`true`, Changed). `None`: there is one
+    /// version only, and no switch.
+    pub changed: Option<bool>,
 }
 
 impl Page {
     pub fn nothing(why: impl Into<String>) -> Page {
-        Page { choices: Vec::new(), viewer: Viewer::Headers, notes: Vec::new(), content: Content::Nothing(why.into()), copy: None }
+        Page { choices: Vec::new(), viewer: Viewer::Headers, notes: Vec::new(), content: Content::Nothing(why.into()), copy: None, changed: None }
     }
 
     /// A page of text that is its own copy.
@@ -217,7 +250,7 @@ impl Page {
         if cut {
             notes.push(cut_note(shown.len(), full.len()));
         }
-        Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Text(shown), copy: Some(("Copy", full.into())) }
+        Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Text(shown), copy: Some(("Copy", full.into())), changed: None }
     }
 }
 
@@ -309,13 +342,14 @@ fn kind(content_type: Option<&str>, bytes: &[u8], whole: bool) -> Kind {
 /// readable files of a session have it (the core's own decoder). A body that does not
 /// decode, or whose coding is not one of gzip, deflate, br and zstd, comes back as it was
 /// sent, with a note that says so.
+#[cfg(test)]
 pub fn decoded(raw: &RawExchange, body: &[u8], response: bool) -> Decoded {
-    decode(raw, body, response, DECODE_CAP)
+    decode_by(if response { &raw.res_headers } else { &raw.req_headers }, body, DECODE_CAP)
 }
 
-/// [`decoded`], up to `limit` bytes of it.
-fn decode(raw: &RawExchange, body: &[u8], response: bool, limit: usize) -> Decoded {
-    let headers = if response { &raw.res_headers } else { &raw.req_headers };
+/// A body with the `content-encoding` of `headers` undone, up to `limit` bytes of it: the
+/// headers of the version that is shown, where the rules made two of them.
+fn decode_by(headers: &[Header], body: &[u8], limit: usize) -> Decoded {
     let coding = header(headers, "content-encoding").map(|value| value.trim_ascii()).filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case(b"identity"));
     let Some(coding) = coding.filter(|_| !body.is_empty()) else {
         return Decoded { bytes: body.to_vec(), note: None };
@@ -482,7 +516,7 @@ fn table_text(groups: &[Group]) -> String {
 
 fn table(groups: Vec<Group>, notes: Vec<String>) -> Page {
     let copy: Arc<str> = table_text(&groups).into();
-    Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Table(groups), copy: Some(("Copy", copy)) }
+    Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Table(groups), copy: Some(("Copy", copy)), changed: None }
 }
 
 /// The time of day of an RFC 3339 stamp, `10:14:02.150`.
@@ -524,9 +558,9 @@ pub fn page(reader: &SessionReader, seq: u64, conn: Option<u64>, tab: Tab, view:
         Err(e) => return unread(reader, seq, tab, &e),
     };
     match tab {
-        Tab::Overview => overview(reader, &raw),
-        Tab::Request => side(reader, &raw, false, view.request),
-        Tab::Response => side(reader, &raw, true, view.response),
+        Tab::Overview => overview(reader, &raw, &view.rules),
+        Tab::Request => side(reader, &raw, false, view.request, view.request_changed),
+        Tab::Response => side(reader, &raw, true, view.response, view.response_changed),
         Tab::Cookies => cookie_page(&raw),
         Tab::Tls => tls(reader, raw.conn),
         Tab::Http2 => http2(reader, &raw),
@@ -556,7 +590,37 @@ fn unread(reader: &SessionReader, seq: u64, tab: Tab, why: &std::io::Error) -> P
     table(vec![Group { title: "Tunnel".into(), rows, empty: "" }], Vec::new())
 }
 
-fn overview(reader: &SessionReader, raw: &RawExchange) -> Page {
+/// The rules that touched an exchange, each with what the rule is now, and what they
+/// changed of it. Empty when none did.
+fn rules_group(reader: &SessionReader, raw: &RawExchange, known: &[(String, String)]) -> Vec<[String; 3]> {
+    let mut rows: Vec<[String; 3]> = raw
+        .rules
+        .iter()
+        .map(|id| match known.iter().find(|(have, _)| have == id) {
+            // Nobody to ask what the rules are: the id is all there is.
+            _ if known.is_empty() => [id.clone(), "touched this exchange".to_string(), String::new()],
+            // A recorded exchange names the rule by its place in the list of then.
+            Some((_, what)) => [id.clone(), what.clone(), "as the rules are now".to_string()],
+            None => [id.clone(), "a rule that is not among the rules now".to_string(), String::new()],
+        })
+        .collect();
+    let exists = |path: PathBuf| path.is_file();
+    let (sent_body, delivered_body) = (exists(reader.sent_body_path(raw.seq)), exists(reader.delivered_body_path(raw.seq)));
+    let what = |head: bool, body: bool| match (head, body) {
+        (true, true) => "head and body",
+        (true, false) => "head",
+        (false, _) => "body",
+    };
+    if raw.sent.is_some() || sent_body {
+        rows.push(["Request".to_string(), format!("changed before it left: {}", what(raw.sent.is_some(), sent_body)), "Request, Changed shows what the site saw".to_string()]);
+    }
+    if raw.delivered.is_some() || delivered_body {
+        rows.push(["Response".to_string(), format!("changed before it was delivered: {}", what(raw.delivered.is_some(), delivered_body)), "Response, Changed shows what the client got".to_string()]);
+    }
+    rows
+}
+
+fn overview(reader: &SessionReader, raw: &RawExchange, known: &[(String, String)]) -> Page {
     let record = connection(reader, raw.conn);
     let record = record.as_ref();
     let mut exchange = vec![row("URL", &raw.url), row("Method", &raw.method)];
@@ -624,6 +688,11 @@ fn overview(reader: &SessionReader, raw: &RawExchange) -> Page {
         Group { title: "Size".into(), rows: sizes, empty: "" },
         Group { title: "Time".into(), rows: times, empty: "" },
     ];
+    let ruled = rules_group(reader, raw, known);
+    if !ruled.is_empty() {
+        // Under the exchange itself: what was done to it comes before who sent it.
+        groups.insert(1, Group { title: "Rules".into(), rows: ruled, empty: "" });
+    }
     // The note an in-flight file carries about itself is for whoever reads that file.
     let notes: Vec<[String; 3]> = raw.notes.iter().filter(|note| !note.starts_with("in flight: ")).map(|note| row("Note", note)).collect();
     if !notes.is_empty() {
@@ -674,18 +743,40 @@ fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-/// The Request or the Response tab.
-fn side(reader: &SessionReader, raw: &RawExchange, response: bool, wanted: Viewer) -> Page {
-    if response && raw.headers_at.is_none() && raw.status == 0 {
+/// The head of one side as the rules left it: the request that went to the site, the
+/// response the client got. `None` when the head went on as it came.
+fn changed_head(raw: &RawExchange, response: bool) -> Option<(String, &[Header])> {
+    if response {
+        raw.delivered.as_ref().map(|head| (format!("{}\n{}", head.status, render::headers_text(&head.headers)), head.headers.as_slice()))
+    } else {
+        raw.sent.as_ref().map(|head| (format!("{} {}\n{}", head.method, head.url, render::headers_text(&head.headers)), head.headers.as_slice()))
+    }
+}
+
+/// The Request or the Response tab. With `changed`, as the rules left that side, where
+/// they changed it; otherwise as it came.
+fn side(reader: &SessionReader, raw: &RawExchange, response: bool, wanted: Viewer, changed: bool) -> Page {
+    // What the rules made of this side: its head, its body, or both.
+    let changed_body = Some(if response { reader.delivered_body_path(raw.seq) } else { reader.sent_body_path(raw.seq) }).filter(|path| path.is_file());
+    let new_head = changed_head(raw, response);
+    let versions = new_head.is_some() || changed_body.is_some();
+    let changed = changed && versions;
+    if response && raw.headers_at.is_none() && raw.status == 0 && !versions {
         return Page::nothing(match (&raw.error, raw.outcome.as_str()) {
             (Some(error), _) => format!("No response: {error}"),
             (None, IN_FLIGHT) => "No response yet.".to_string(),
             (None, _) => "No response head came.".to_string(),
         });
     }
-    let path = if response { reader.response_body_path(raw.seq) } else { reader.request_body_path(raw.seq) };
+    let original = if response { reader.response_body_path(raw.seq) } else { reader.request_body_path(raw.seq) };
+    // A body the rules did not change went on as it came: it is the original's file.
+    let path = changed_body.clone().filter(|_| changed).unwrap_or(original);
     let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
-    let headers = if response { &raw.res_headers } else { &raw.req_headers };
+    let headers: &[Header] = match (&new_head, response) {
+        (Some((_, headers)), _) if changed => headers,
+        (_, true) => &raw.res_headers,
+        (_, false) => &raw.req_headers,
+    };
     let content_type = header(headers, "content-type").map(|value| String::from_utf8_lossy(value).into_owned());
     // All of the body is read where it is shown, and where it is small. Of a large body
     // whose headers are shown, the beginning is enough to say which viewers it has.
@@ -697,12 +788,16 @@ fn side(reader: &SessionReader, raw: &RawExchange, response: bool, wanted: Viewe
         Err(e) => Some(e),
     };
     let sent = read.len();
-    let body = if whole { decoded(raw, &read, response) } else { decode(raw, &read, response, 4096) };
+    let body = decode_by(headers, &read, if whole { DECODE_CAP } else { 4096 });
     drop(read);
     let kind = (sent > 0).then(|| if whole { kind_of(content_type.as_deref(), &body.bytes) } else { kind(content_type.as_deref(), &body.bytes, false) });
 
     let mut choices = vec![Viewer::Headers];
-    let params = if response { Vec::new() } else { query(&raw.url) };
+    let params = match (&raw.sent, response) {
+        (_, true) => Vec::new(),
+        (Some(sent), false) if changed => query(&sent.url),
+        (_, false) => query(&raw.url),
+    };
     if !params.is_empty() {
         choices.push(Viewer::Query);
     }
@@ -718,6 +813,20 @@ fn side(reader: &SessionReader, raw: &RawExchange, response: bool, wanted: Viewe
     let viewer = if choices.contains(&wanted) { wanted } else { choices.iter().copied().find(|choice| choice.of_body()).unwrap_or(Viewer::Headers) };
 
     let mut notes = Vec::new();
+    if versions {
+        // Said first, on either version: which of the two anybody else saw.
+        let (who, what) = if response { ("The client got", "what the site sent") } else { ("The site saw", "what the client sent") };
+        let parts = match (new_head.is_some(), changed_body.is_some()) {
+            (true, true) => "head and body",
+            (true, false) => "the head; the body went on as it came",
+            (false, _) => "the body; the head went on as it came",
+        };
+        notes.push(if changed {
+            format!("Changed: this is what the rules made of it ({parts}). {who} this one.")
+        } else {
+            format!("Original: {what}. {who} the Changed one: the rules changed {parts}.")
+        });
+    }
     if let Some(e) = failed {
         notes.push(format!("the body could not be read: {}: {e}", path.display()));
     }
@@ -726,7 +835,10 @@ fn side(reader: &SessionReader, raw: &RawExchange, response: bool, wanted: Viewe
     }
     let (content, copy): (Content, Option<(&'static str, Arc<str>)>) = match viewer {
         Viewer::Headers => {
-            let (text, said) = head(reader, raw, response);
+            let (text, said) = match &new_head {
+                Some((text, _)) if changed => (text.clone(), Vec::new()),
+                _ => head(reader, raw, response),
+            };
             notes.extend(said);
             notes.push(match kind {
                 None => "no body".to_string(),
@@ -784,7 +896,7 @@ fn side(reader: &SessionReader, raw: &RawExchange, response: bool, wanted: Viewe
             (Content::Image { bytes: body.bytes.into(), format, shown }, None)
         }
     };
-    Page { choices, viewer, notes, content, copy }
+    Page { choices, viewer, notes, content, copy, changed: versions.then_some(changed) }
 }
 
 fn cookie_page(raw: &RawExchange) -> Page {
@@ -906,7 +1018,7 @@ fn http2(reader: &SessionReader, raw: &RawExchange) -> Page {
         notes.push(format!("showing the first {shown} of {} events; all of them are in raw/conn/{conn:06}.events.jsonl", ours.len()));
     }
     let copy: Arc<str> = text.as_str().into();
-    Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Text(text), copy: Some(("Copy", copy)) }
+    Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Text(text), copy: Some(("Copy", copy)), changed: None }
 }
 
 /// The beginning of a message's payload on one line.
@@ -970,7 +1082,7 @@ fn websocket(reader: &SessionReader, raw: &RawExchange) -> Page {
     for m in &list {
         let _ = writeln!(copy, "{}\t{}\t{}\t{}\t{}", m.time, if m.from_client { "client" } else { "site" }, m.opcode, m.length, m.preview);
     }
-    Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Messages(list), copy: Some(("Copy list", copy.into())) }
+    Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Messages(list), copy: Some(("Copy list", copy.into())), changed: None }
 }
 
 /// The payload of a message as the pane shows it under the list, and what is to be said
@@ -1029,7 +1141,7 @@ fn timing(raw: &RawExchange) -> Page {
     } else {
         notes.push("DNS, connect and TLS are not measured: the upstream client does not report them, and where a connection had to be made their time is inside Send and Wait".to_string());
     }
-    Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Timing { phases, total, facts }, copy: Some(("Copy", copy.into())) }
+    Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Timing { phases, total, facts }, copy: Some(("Copy", copy.into())), changed: None }
 }
 
 // ── What a page costs, and when it is out of date ───────────────────────────────────────────
@@ -1037,7 +1149,7 @@ fn timing(raw: &RawExchange) -> Page {
 /// The files of a session a tab of exchange `seq` is made from.
 fn files(reader: &SessionReader, seq: u64, conn: Option<u64>) -> Vec<PathBuf> {
     let dir = reader.dir();
-    let mut files = vec![dir.join(format!("raw/{seq:06}.json")), reader.request_body_path(seq), reader.response_body_path(seq), reader.ws_path(seq)];
+    let mut files = vec![dir.join(format!("raw/{seq:06}.json")), reader.request_body_path(seq), reader.response_body_path(seq), reader.ws_path(seq), reader.sent_body_path(seq), reader.delivered_body_path(seq)];
     if let Some(conn) = conn {
         files.push(dir.join(format!("raw/conn/{conn:06}.json")));
         files.push(reader.connection_events_path(conn));
@@ -1064,8 +1176,9 @@ pub fn stamp(reader: &SessionReader, seq: u64, conn: Option<u64>) -> u64 {
 pub fn weight(reader: &SessionReader, seq: u64, conn: Option<u64>, tab: Tab, viewer: Viewer) -> u64 {
     let size = |path: PathBuf| std::fs::metadata(path).map_or(0, |meta| meta.len());
     match tab {
-        Tab::Request if viewer.of_body() => size(reader.request_body_path(seq)),
-        Tab::Response if viewer.of_body() => size(reader.response_body_path(seq)),
+        // Either version of a body may be the one that is shown: the larger counts.
+        Tab::Request if viewer.of_body() => size(reader.request_body_path(seq)).max(size(reader.sent_body_path(seq))),
+        Tab::Response if viewer.of_body() => size(reader.response_body_path(seq)).max(size(reader.delivered_body_path(seq))),
         Tab::WebSocket => size(reader.ws_path(seq)),
         Tab::Http2 => conn.map_or(0, |conn| size(reader.connection_events_path(conn))),
         _ => 0,

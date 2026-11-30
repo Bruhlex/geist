@@ -20,13 +20,13 @@ use crate::window::{Origin, RunState, Screen, Tab, WinState};
 
 /// A site on loopback: it keeps the head and the body of every request it gets, in the
 /// order they arrive, and answers each with a small JSON body that says its path.
-struct Site {
-    addr: SocketAddr,
-    seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+pub(crate) struct Site {
+    pub(crate) addr: SocketAddr,
+    pub(crate) seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
 }
 
 impl Site {
-    fn start() -> Site {
+    pub(crate) fn start() -> Site {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -61,16 +61,16 @@ impl Site {
         Site { addr, seen }
     }
 
-    fn url(&self, path: &str) -> String {
+    pub(crate) fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.addr)
     }
 
-    fn heads(&self) -> Vec<String> {
+    pub(crate) fn heads(&self) -> Vec<String> {
         self.seen.lock().unwrap().iter().map(|(head, _)| head.clone()).collect()
     }
 }
 
-fn config(dir: &Path) -> Config {
+pub(crate) fn config(dir: &Path) -> Config {
     Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         socks: None,
@@ -110,7 +110,7 @@ fn bench() -> Bench {
 
 /// Takes what the feed and the workers have, as the window does at the start of a frame,
 /// until `done`.
-fn pump_until(s: &mut WinState, what: &str, done: impl Fn(&WinState) -> bool) {
+pub(crate) fn pump_until(s: &mut WinState, what: &str, done: impl Fn(&WinState) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done(s) {
         s.pump();
@@ -139,7 +139,7 @@ fn line(s: &WinState) -> (String, bool) {
 }
 
 /// A GET of `url` in a new draft, sent and waited for. Returns the exchange it made.
-fn get(s: &mut WinState, url: &str) -> u64 {
+pub(crate) fn get(s: &mut WinState, url: &str) -> u64 {
     let open = s.compose.new_draft();
     open.draft.set_url(url);
     open.draft.headers = vec![Field::new("X-Demo", "1"), Field::new("accept", "*/*")];

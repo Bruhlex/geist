@@ -57,11 +57,11 @@ pub fn method_ink(ui: &Ui, method: &str) -> Color {
     }
 }
 
-fn small(ui: &Ui, t: impl Into<String>) -> El {
+pub(crate) fn small(ui: &Ui, t: impl Into<String>) -> El {
     text(t).font(font(400.0, 11.5, 16.0)).color(ui.text_muted)
 }
 
-fn title(ui: &Ui, t: &str) -> El {
+pub(crate) fn title(ui: &Ui, t: &str) -> El {
     text(t.to_uppercase()).font(font(500.0, 10.0, 14.0)).color(ui.text_muted)
 }
 
@@ -76,21 +76,21 @@ fn field(ui: &Ui, edit: &TextEdit, slot: Slot, hint: &str, plain: bool) -> El {
 }
 
 /// The box a field stands in.
-fn boxed(ui: &Ui, inner: El) -> El {
+pub(crate) fn boxed(ui: &Ui, inner: El) -> El {
     row().h(28.0).px(9.0).center_y().radius(5.0).no_window_drag()
         .fill(ui.bg_primary).border(1.0, ui.border_subtle).hover_border(ui.accent_blue)
         .child(inner)
 }
 
 /// A small square button that says what it does when pointed at.
-fn mini(ui: &Ui, glyph: &str, tip: &str) -> El {
+pub(crate) fn mini(ui: &Ui, glyph: &str, tip: &str) -> El {
     el().size(22.0, 22.0).center().radius(4.0).hover(theme::ink().alpha(0.08))
         .cursor(Cursor::Pointer).role("button").label(tip).help(tip)
         .child(text(glyph).font(font(500.0, 12.0, 14.0)).color(ui.text_muted))
 }
 
 /// One choice of a switch.
-fn chip(ui: &Ui, label: &str, active: bool) -> El {
+pub(crate) fn chip(ui: &Ui, label: &str, active: bool) -> El {
     el().h(24.0).px(10.0).center().radius(5.0)
         .fill(if active { ui.accent_blue.alpha(0.22) } else { Color::TRANSPARENT })
         .border(1.0, if active { ui.accent_blue } else { ui.border })
@@ -100,7 +100,7 @@ fn chip(ui: &Ui, label: &str, active: bool) -> El {
 }
 
 /// The one button of the tab that is not quiet.
-fn primary(ui: &Ui, label: &str, shortcut: &str) -> El {
+pub(crate) fn primary(ui: &Ui, label: &str, shortcut: &str) -> El {
     row().h(30.0).px(14.0).gap(8.0).center().radius(5.0)
         .fill(ui.accent_blue).hover(theme::ink().alpha(0.10)).press(Color::BLACK.alpha(0.14))
         .cursor(Cursor::Pointer).role("button").label(label).no_window_drag()
@@ -424,9 +424,56 @@ fn paste_offer(ui: &Ui, command: &str) -> El {
         .child(mini(ui, "×", "Neither").on_press(|s: &mut WinState| s.compose.paste_offer = None))
 }
 
+/// How the rows of a list find their fields again in the window's state, and what their
+/// buttons do: the same rows are a draft's parameters, headers and form fields here, and
+/// the header lines of an exchange held at a breakpoint.
+#[derive(Clone, Copy)]
+pub struct Rows {
+    /// What the keys of the rows begin with.
+    pub key: &'static str,
+    /// The field of row `at`: its name (`false`) or its value (`true`).
+    pub edit: fn(&mut WinState, usize, bool) -> &mut TextEdit,
+    /// After a keystroke in any of them.
+    pub typed: fn(&mut WinState, &mut Tx),
+    pub toggle: fn(&mut WinState, usize),
+    /// One place up (`-1`) or down (`1`).
+    pub shift: fn(&mut WinState, usize, isize),
+    pub remove: fn(&mut WinState, usize),
+    pub add: fn(&mut WinState),
+}
+
+/// The rows of one list of the draft in front.
+macro_rules! draft_rows {
+    ($list:expr, $key:literal) => {
+        Rows {
+            key: $key,
+            edit: |s, at, value| s.compose.edit(Slot::Row($list, at, value)),
+            typed,
+            toggle: |s, at| with(s, |open| open.toggle_row($list, at)),
+            shift: |s, at, by| with(s, |open| open.move_row($list, at, by)),
+            remove: |s, at| with(s, |open| open.remove_row($list, at)),
+            add: |s| with(s, |open| open.add_row($list)),
+        }
+    };
+}
+
+const PARAMS: Rows = draft_rows!(List::Params, "compose-Params");
+const HEADERS: Rows = draft_rows!(List::Headers, "compose-Headers");
+const FORM: Rows = draft_rows!(List::Form, "compose-Form");
+
 /// A list of fields as rows: a checkbox, the name, the value, and the buttons that move
 /// and remove a row. The order shown is the order sent.
-fn rows(ui: &Ui, list: List, fields: &[Field], edits: &[RowEdit], hints: (&str, &str), add: &str) -> El {
+pub fn rows(ui: &Ui, lens: Rows, fields: &[Field], edits: &[RowEdit], hints: (&str, &str), add: &str) -> El {
+    let Rows { key, edit, typed, toggle, shift, remove, add: add_row } = lens;
+    let input = |edit_of: &TextEdit, hint: &str, at: usize, value: bool| {
+        text_input(edit_of, mono(12.0)).single_line()
+            .cursor(Cursor::Text).color(theme::ink())
+            .placeholder(hint, ui.text_muted.alpha(0.55)).label(hint)
+            .grow(1.0).min_w(0.0).h(18.0)
+            .on_edit(move |s: &mut WinState| edit(s, at, value))
+            .on_input_change(typed)
+            .key(format!("{key}-{at}-{}", if value { "value" } else { "name" }))
+    };
     let mut all = col().w_full();
     if !fields.is_empty() {
         all = all.child(row().w_full().h(24.0).gap(8.0).center_y()
@@ -435,20 +482,27 @@ fn rows(ui: &Ui, list: List, fields: &[Field], edits: &[RowEdit], hints: (&str, 
             .child(el().grow(1.0).child(title(ui, "Value")))
             .child(el().w(70.0)));
     }
-    for (at, (f, edit)) in fields.iter().zip(edits).enumerate() {
+    for (at, (f, row_edit)) in fields.iter().zip(edits).enumerate() {
         let cell = |inner: El| row().h(26.0).px(8.0).center_y().radius(4.0).fill(ui.bg_primary).border(1.0, ui.border).hover_border(ui.accent_blue).opacity(if f.on { 1.0 } else { 0.45 }).child(inner);
         let last = at + 1 == fields.len();
-        all = all.child(row().key(format!("compose-{list:?}-{at}")).w_full().h(32.0).gap(8.0).center_y()
-            .child(check(ui, f.on).on_press(move |s: &mut WinState| with(s, |open| open.toggle_row(list, at))))
-            .child(cell(field(ui, &edit.name, Slot::Row(list, at, false), hints.0, false).key(format!("compose-{list:?}-{at}-name"))).w_frac(0.32))
-            .child(cell(field(ui, &edit.value, Slot::Row(list, at, true), hints.1, false).key(format!("compose-{list:?}-{at}-value"))).grow(1.0).min_w(0.0))
+        all = all.child(row().key(format!("{key}-{at}")).w_full().h(32.0).gap(8.0).center_y()
+            .child(check(ui, f.on).on_press(move |s: &mut WinState| toggle(s, at)))
+            .child(cell(input(&row_edit.name, hints.0, at, false)).w_frac(0.32))
+            .child(cell(input(&row_edit.value, hints.1, at, true)).grow(1.0).min_w(0.0))
             .child(row().w(70.0).gap(2.0)
-                .child(mini(ui, "↑", "Move up: it is sent earlier").opacity(if at == 0 { 0.3 } else { 1.0 }).on_press(move |s: &mut WinState| with(s, |open| open.move_row(list, at, -1))))
-                .child(mini(ui, "↓", "Move down: it is sent later").opacity(if last { 0.3 } else { 1.0 }).on_press(move |s: &mut WinState| with(s, |open| open.move_row(list, at, 1))))
-                .child(mini(ui, "×", "Remove").on_press(move |s: &mut WinState| with(s, |open| open.remove_row(list, at))))));
+                .child(mini(ui, "↑", "Move up: it is sent earlier").opacity(if at == 0 { 0.3 } else { 1.0 }).on_press(move |s: &mut WinState| shift(s, at, -1)))
+                .child(mini(ui, "↓", "Move down: it is sent later").opacity(if last { 0.3 } else { 1.0 }).on_press(move |s: &mut WinState| shift(s, at, 1)))
+                .child(mini(ui, "×", "Remove").on_press(move |s: &mut WinState| remove(s, at)))));
     }
     all.child(row().w_full().pt(6.0).pl(if fields.is_empty() { 0.0 } else { 24.0 })
-        .child(tool_button(ui, add, false).key(format!("compose-{list:?}-add")).on_press(move |s: &mut WinState| with(s, |open| open.add_row(list)))))
+        .child(tool_button(ui, add, false).key(format!("{key}-add")).on_press(move |s: &mut WinState| add_row(s))))
+}
+
+/// The box a long text is edited in: it fills what it is given and scrolls. `input` is
+/// the text field, with its handlers.
+pub fn text_box(ui: &Ui, key: &str, input: El) -> El {
+    el().w_full().grow(1.0).min_h(120.0).radius(5.0).fill(ui.bg_primary).border(1.0, ui.border_subtle)
+        .child(scroll(ui, col().key(key.to_string()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(10.0).child(input)))
 }
 
 fn params(ui: &Ui, open: &OpenDraft) -> El {
@@ -456,7 +510,7 @@ fn params(ui: &Ui, open: &OpenDraft) -> El {
     if open.draft.params.is_empty() {
         all = all.child(small(ui, "The URL has no query. A parameter added here is written into the URL, and one typed into the URL appears here.").wrap());
     }
-    all = all.child(rows(ui, List::Params, &open.draft.params, &open.edits.params, ("name", "value"), "Add parameter"));
+    all = all.child(rows(ui, PARAMS, &open.draft.params, &open.edits.params, ("name", "value"), "Add parameter"));
     if !open.draft.params.is_empty() {
         all = all.child(small(ui, "Shown as they stand in the URL: nothing is decoded, so nothing can come back different.").wrap().pt(4.0));
     }
@@ -478,7 +532,7 @@ fn chrome_cookies(s: &WinState, ui: &Ui) -> El {
 
 fn headers(s: &WinState, ui: &Ui, open: &OpenDraft) -> El {
     let mut all = col().w_full().gap(10.0)
-        .child(rows(ui, List::Headers, &open.draft.headers, &open.edits.headers, ("Header-Name", "value"), "Add header"))
+        .child(rows(ui, HEADERS, &open.draft.headers, &open.edits.headers, ("Header-Name", "value"), "Add header"))
         .child(chrome_cookies(s, ui));
     if open.draft.identity == Identity::Chrome {
         all = all.child(small(ui, "Sent through Chrome: the order and spelling of these lines are Chrome's, and some are not sent as written. Identity lists them.").color(ui.accent_amber).wrap());
@@ -502,8 +556,7 @@ fn body_text(ui: &Ui, open: &OpenDraft) -> El {
         .color(theme::ink()).placeholder(hint, ui.text_muted.alpha(0.55)).label("Body")
         .on_edit(|s: &mut WinState| s.compose.edit(Slot::Body))
         .on_input_change(typed);
-    el().w_full().grow(1.0).min_h(120.0).radius(5.0).fill(ui.bg_primary).border(1.0, ui.border_subtle)
-        .child(scroll(ui, col().key("compose-body-scroll").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(10.0).child(input)))
+    text_box(ui, "compose-body-scroll", input)
 }
 
 fn body(ui: &Ui, open: &OpenDraft) -> El {
@@ -541,7 +594,7 @@ fn body(ui: &Ui, open: &OpenDraft) -> El {
         Body::None => middle("This request has no body."),
         Body::Text(_) => body_text(ui, open),
         Body::Form(fields) => col().w_full().grow(1.0).min_h(0.0).gap(8.0)
-            .child(rows(ui, List::Form, fields, &open.edits.form, ("name", "value"), "Add field"))
+            .child(rows(ui, FORM, fields, &open.edits.form, ("name", "value"), "Add field"))
             .child(small(ui, "Sent as name=value&…, percent-encoded.").wrap()),
         Body::File(path) => {
             let state = match std::fs::metadata(path) {

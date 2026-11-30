@@ -26,6 +26,9 @@ const SIZE_W: f32 = 62.0;
 const PROTO_W: f32 = 22.0;
 /// The gutter the bookmark's star stands in.
 const STAR_W: f32 = 12.0;
+/// The gutter of what the rules did: the mark of an exchange a rule touched, or of one
+/// that a breakpoint holds.
+const RULE_W: f32 = 10.0;
 const METHOD_W: f32 = 58.0;
 
 fn row_key(r: &Row) -> String {
@@ -50,6 +53,7 @@ fn columns(s: &WinState, ui: &Ui) -> El {
     row().key("list-columns").w_full().h(26.0).pl(indent(if s.view == View::Structure { ENTRY_DEPTH } else { 0 })).pr(16.0).gap(8.0).center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
         .child(el().w(STAR_W))
+        .child(el().w(RULE_W))
         .child(el().w(METHOD_W).child(title("Method")))
         .child(el().grow(1.0).min_w(0.0).child(title(if s.view == View::Sequence { "URL" } else { "Path" })))
         .child(row().w(STATUS_W).child(title("Code")))
@@ -248,8 +252,26 @@ fn exchange(s: &WinState, ui: &Ui, e: &Entry, depth: u8) -> El {
     let muted = |t: String| text(t).font(font(400.0, 11.5, 14.0)).color(ui.text_muted);
     let took = e.took_ms.map_or(String::new(), duration_label);
     let size = if e.in_flight { String::new() } else { size_label(e.res_bytes) };
+    // What the rules did to it: held now (which counts for more), or touched by a rule.
+    let held = s.model.held(seq).filter(|_| s.proxy().is_some());
+    let ruled = match held {
+        Some(mark) => el().w(RULE_W).h(ROW_H).center().key(format!("held-mark-{seq}")).child(crate::rules_view::pause_mark(ui))
+            .help(format!("Held at a breakpoint, at its {}: select it to change it and let it go on", mark.phase.as_str())),
+        None if !e.rules.is_empty() => {
+            // Each rule with what it is now, where the proxy has said what its rules are.
+            let lines: Vec<String> = e.rules.iter().map(|id| match s.rules.describe_id(id) {
+                Some(what) => format!("{id} · {what}"),
+                None => id.clone(),
+            }).collect();
+            let note = if s.rules.known.is_some() { " (the rules as they are now)" } else { "" };
+            el().w(RULE_W).h(ROW_H).center().key(format!("rule-mark-{seq}")).child(crate::rules_view::rule_mark(ui))
+                .help(format!("Touched by {}{note}:\n{}", if lines.len() == 1 { "a rule" } else { "rules" }, lines.join("\n")))
+        }
+        None => el().w(RULE_W),
+    };
     let cells = row().w_full().h_full().gap(8.0).center_y().opacity(if struck { 0.42 } else { 1.0 })
         .child(el().w(STAR_W).child(text(if bookmarked { "★" } else { "" }).font(font(400.0, 11.0, 14.0)).color(ui.accent_amber)))
+        .child(ruled)
         .child(el().w(METHOD_W).child(text(e.method.clone()).font(mono(11.5)).color(ui.text_muted)))
         .child(name)
         .child(row().w(STATUS_W).child(text(status_text(e, s.model.stopped())).font(font(600.0, 11.5, 14.0)).color(ink)))
@@ -268,7 +290,10 @@ fn exchange(s: &WinState, ui: &Ui, e: &Entry, depth: u8) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
         .fill(fill)
         .cursor(Cursor::Pointer).hover(theme::ink().alpha(0.03))
-        .help(format!("{} · {} · {}", summary(e, s.model.stopped()), e.client, e.start))
+        .help(match e.rules.as_slice() {
+            [] => format!("{} · {} · {}", summary(e, s.model.stopped()), e.client, e.start),
+            rules => format!("{} · {} · {} · rules: {}", summary(e, s.model.stopped()), e.client, e.start, rules.join(", ")),
+        })
         // With the command key a row joins or leaves the selection, with shift everything
         // up to it joins: several can be repeated at once.
         .on_press_tx(move |s: &mut WinState, tx: &mut Tx| {

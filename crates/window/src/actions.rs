@@ -99,6 +99,13 @@ pub enum Done {
     Recording { control: PathBuf, result: Result<bool, String> },
     /// The proxy on `control` was asked what it is: its `status`.
     Status { control: PathBuf, result: Result<Value, String> },
+    /// The proxy on `control` was asked for its rules (`set` false) or to change them
+    /// (`set` true): the rule set in force afterwards, and why a change was not made.
+    Rules { control: PathBuf, rules: Result<Value, String>, refused: Option<String>, set: bool },
+    /// The proxy on `control` was asked what its breakpoints hold.
+    Held { control: PathBuf, result: Result<Vec<crate::breakpoint_ui::HeldItem>, String> },
+    /// The proxy on `control` was asked to let hold `id` go on, or to abort it.
+    LetGo { control: PathBuf, id: u64, result: Result<(), String> },
 }
 
 /// What the proxy's bridge said of a request Chrome made.
@@ -137,7 +144,7 @@ impl Default for Jobs {
 impl Jobs {
     /// Runs `job` on a thread of its own; what it returns is taken by the window when it
     /// next wakes.
-    fn run(&self, job: impl FnOnce() -> Done + Send + 'static) {
+    pub(crate) fn run(&self, job: impl FnOnce() -> Done + Send + 'static) {
         let (send, waker) = (self.send.clone(), self.waker.clone());
         let spawned = std::thread::Builder::new().name("geist-ask".into()).spawn(move || {
             let _ = send.send(job());
@@ -172,7 +179,7 @@ const COMPOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Asks the proxy on `control` and returns its reply, or its error in its own words. The
 /// answer is waited for `within` (`None`: as long as it takes, which is right for `repeat`
 /// alone: it answers when the last repetition has begun).
-fn ask(control: &Path, command: &Value, within: Option<std::time::Duration>) -> Result<Value, String> {
+pub(crate) fn ask(control: &Path, command: &Value, within: Option<std::time::Duration>) -> Result<Value, String> {
     match control::request_json_within(control, command, within) {
         Ok(reply) if reply["ok"] == true => Ok(reply),
         Ok(reply) => Err(reply["error"].as_str().unwrap_or("the proxy refused and gave no reason").to_string()),
@@ -533,6 +540,9 @@ impl WinState {
         let had = !self.model.dir().as_os_str().is_empty();
         self.replace_session(opened);
         self.refresh_status();
+        // Its rules, and what it holds: asked on workers.
+        self.read_rules();
+        self.read_held();
         let kept = if had { "; the one that was open is still on disk (Menu, Open session…)" } else { "" };
         self.compose.notice = format!("{how} {} to send this. The window now shows that proxy's session{kept}.", self.status.address);
         self.status.notice = format!("{how} {}. The window now shows its session{kept}.", self.status.address);
@@ -616,6 +626,9 @@ impl WinState {
                         }
                     }
                 }
+                Done::Rules { control, rules, refused, set } => self.rules_arrived(&control, rules, refused, set),
+                Done::Held { control, result } => self.held_arrived(&control, result),
+                Done::LetGo { control, id, result } => self.let_go_answered(&control, id, result),
                 Done::Launched { result, then } => {
                     let adopted = result.and_then(|launched| self.adopt(launched));
                     match (adopted, then) {

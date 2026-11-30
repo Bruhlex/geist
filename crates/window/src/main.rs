@@ -13,6 +13,10 @@
 //! session without a window (`--list-scenes` names them).
 
 mod actions;
+mod breakpoint_ui;
+#[cfg(test)]
+mod breakpoint_tests;
+mod breakpoint_view;
 mod compose;
 mod demo;
 mod detail;
@@ -25,6 +29,10 @@ mod menu;
 mod model;
 #[cfg(test)]
 mod model_tests;
+mod rules_ui;
+#[cfg(test)]
+mod rules_tests;
+mod rules_view;
 mod theme;
 mod viewers;
 #[cfg(test)]
@@ -195,6 +203,9 @@ fn setup(s: &mut WinState, waker: Waker) {
     s.config_dir = Some(default_config_dir());
     s.runners = Some(std::sync::Arc::new(actions::system_runner));
     s.refresh_status();
+    // The proxy's rules, and what its breakpoints hold: asked on workers.
+    s.read_rules();
+    s.read_held();
 }
 
 /// How long quitting may take at most before it gives up on what does not answer.

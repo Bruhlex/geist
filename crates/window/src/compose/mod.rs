@@ -19,7 +19,7 @@
 pub mod curl;
 pub mod draft;
 #[cfg(test)]
-mod live_tests;
+pub(crate) mod live_tests;
 pub mod store;
 #[cfg(test)]
 mod tests;
@@ -134,7 +134,7 @@ fn set(edit: &mut TextEdit, text: &str) {
     }
 }
 
-fn set_rows(edits: &mut Vec<RowEdit>, fields: &[Field]) {
+pub(crate) fn set_rows(edits: &mut Vec<RowEdit>, fields: &[Field]) {
     edits.truncate(fields.len());
     edits.resize_with(fields.len(), RowEdit::default);
     for (edit, field) in edits.iter_mut().zip(fields) {
@@ -143,7 +143,7 @@ fn set_rows(edits: &mut Vec<RowEdit>, fields: &[Field]) {
     }
 }
 
-fn rows_of(edits: &[RowEdit], fields: &[Field]) -> Vec<Field> {
+pub(crate) fn rows_of(edits: &[RowEdit], fields: &[Field]) -> Vec<Field> {
     edits.iter().zip(fields).map(|(edit, field)| Field { on: field.on, name: edit.name.text.clone(), value: edit.value.text.clone() }).collect()
 }
 

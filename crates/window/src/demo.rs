@@ -25,7 +25,9 @@ use crate::compose::draft::{Body, Draft, Identity};
 use crate::compose::store::{Folder, Sent};
 use crate::compose::{Answer, AnswerState, DirectAnswer, List, Popup, Section, Target, curl, now};
 use crate::find::Place;
+use crate::breakpoint_ui::HeldItem;
 use crate::menu::{Certificate, Extension};
+use crate::rules_ui::{Kind, Preset};
 use crate::model::View;
 use crate::viewers::Viewer;
 use crate::window::{BridgeStatus, Origin, RepeatDialog, Screen, Status, Tab, WinState};
@@ -273,7 +275,303 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
             });
         }
     }),
+    // The rules bar under the list, with every list in use; rows the rules touched and
+    // rows a breakpoint holds; and Overview naming the rules of the selected exchange.
+    ("proxy-rules-bar", |s| {
+        ruled_live(s);
+        s.select(Some(REWRITTEN));
+    }),
+    // Only what a rule touched, by the filter; a blocked request selected.
+    ("proxy-ruled-rows", |s| {
+        ruled_live(s);
+        s.filter = TextEdit::new("is:ruled");
+        s.select(Some(BLOCKED));
+    }),
+    ("proxy-block-list", |s| {
+        ruled_live(s);
+        s.select(Some(BLOCKED));
+        s.open_rules(Kind::Block);
+    }),
+    ("proxy-rewrite-editor", |s| {
+        ruled_live(s);
+        s.open_rules(Kind::Rewrite);
+        s.edit_rule(0);
+    }),
+    ("proxy-map-local-editor", |s| {
+        ruled_live(s);
+        s.open_rules(Kind::MapLocal);
+        s.edit_rule(0);
+    }),
+    // A row's menu makes a rule from its exchange: the editor opens filled in.
+    ("proxy-breakpoint-editor", |s| {
+        ruled_live(s);
+        s.select(Some(CART));
+        s.rule_from_entry(CART, Preset::Breakpoint);
+    }),
+    // A request held before it leaves: its head and body, to be changed and let go.
+    ("proxy-breakpoint", |s| {
+        ruled_live(s);
+        s.select(Some(HELD_REQUEST));
+    }),
+    // A response held before it is delivered, its body shown decoded.
+    ("proxy-breakpoint-response", |s| {
+        ruled_live(s);
+        s.select(Some(HELD_RESPONSE));
+    }),
+    // What the client got in place of what the site sent.
+    ("proxy-original-changed", |s| {
+        ruled_live(s);
+        s.select(Some(REWRITTEN));
+        s.tab = Tab::Response;
+        s.detail.view.response = Viewer::Json;
+        s.detail.view.response_changed = true;
+    }),
+    // The same exchange's request, as the client sent it: the switch, on Original.
+    ("proxy-original-request", |s| {
+        ruled_live(s);
+        s.select(Some(REWRITTEN));
+        s.tab = Tab::Request;
+    }),
+    // A session that is only read: the marks are its own, the rules are nobody's.
+    ("proxy-rules-read-only", |s| {
+        let made = tempfile::tempdir().and_then(|tmp| {
+            let dir = tmp.path().join("session");
+            ruled(&dir)?;
+            Ok((WinState::of_session(&dir)?, tmp))
+        });
+        if let Ok((shown, tmp)) = made {
+            *s = shown;
+            (s.detail.patient, s.scene) = (true, Some(tmp));
+            s.select(Some(BLOCKED));
+            s.open_rules(Kind::Block);
+        }
+    }),
 ];
+
+/// The exchanges of the canned session that rules touched ([`ruled`]), by their numbers.
+pub const RULED: [u64; 5] = [2, REWRITTEN, BLOCKED, 9, 12];
+pub const REWRITTEN: u64 = LISTINGS;
+pub const BLOCKED: u64 = 7;
+/// The two exchanges that are held: one at its response, one at its request.
+pub const HELD_RESPONSE: u64 = 15;
+pub const HELD_REQUEST: u64 = 16;
+
+/// The rules the scenes' proxy has: invented, like the session they are shown beside.
+fn demo_rules() -> Value {
+    json!({"version": 1,
+        "block": [
+            {"match": {"host": "shop.example.com", "path": "/event/*/checkout"}},
+            {"match": {"host": "*.ads.example"}, "action": "drop"},
+            {"on": false, "match": {"host": "telemetry.example.net", "method": "POST"}}],
+        "map_local": [{"match": {"scheme": "https", "host": "shop.example.com", "path": "/assets/app.*.js"}, "path": "/Users/you/site/dist/app.js", "content_type": "text/javascript"}],
+        "map_remote": [{"match": {"host": "api.example.org", "path": "/v1/*"}, "to": "http://127.0.0.1:3000/v1"}],
+        "rewrite": [{"match": {"host": "shop.example.com", "path": "/api/event/*/listings"}, "steps": [
+            {"where": "request", "what": "header", "op": "set", "name": "X-Debug", "value": "1"},
+            {"where": "request", "what": "query", "op": "set", "name": "quantity", "value": "4"},
+            {"where": "response", "what": "body", "op": "replace", "find": "\"price\":\\d+", "regex": true, "value": "\"price\":1"},
+            {"where": "response", "what": "header", "op": "remove", "name": "vary"}]}],
+        "breakpoints": [{"match": {"host": "shop.example.com", "path": "/api/checkout/*"}, "request": true, "response": true}],
+        "no_caching": {"on": true, "match": [{"host": "m.example.com"}]}})
+}
+
+/// The body the held request carries.
+const PAYING: &str = r#"{"cart_id":"c-18f2","method":"card","amount":"184.00","currency":"EUR"}"#;
+
+/// What the scenes' proxy "holds": as `breakpoints list` words it.
+fn demo_held() -> Vec<HeldItem> {
+    let status = br#"{"state":"pending","cart_id":"c-18f2","expires_in":412,"steps":["address","payment","review"]}"#;
+    [
+        json!({"id": 2, "seq": HELD_RESPONSE, "phase": "response", "since": stamp(21_340), "rule": "breakpoints#0", "timeout_ms": 300_000,
+            "method": "GET", "url": "https://shop.example.com/api/checkout/status",
+            "head": {"status": 200, "headers": [["content-type", "application/json"], ["content-encoding", "gzip"], ["cache-control", "private, max-age=30"], ["set-cookie", "checkout=demo-2222; Path=/api/checkout; Secure; HttpOnly"], ["x-request-id", "demo-41c7"]]},
+            "body_b64": BASE64.encode(status), "body_too_large": false, "body_decoded_from": "gzip"}),
+        json!({"id": 3, "seq": HELD_REQUEST, "phase": "request", "since": stamp(23_400), "rule": "breakpoints#0", "timeout_ms": 300_000,
+            "method": "POST", "url": "https://shop.example.com/api/checkout/pay",
+            "head": {"method": "POST", "url": "https://shop.example.com/api/checkout/pay", "headers": [["Host", "shop.example.com"], ["User-Agent", "curl/8.7.1"], ["Accept", "*/*"], ["Cookie", "session=demo-0000; cart=c-18f2"], ["Content-Type", "application/json"], ["Content-Length", PAYING.len().to_string()]]},
+            "body_b64": BASE64.encode(PAYING), "body_too_large": false, "body_decoded_from": null}),
+    ]
+    .iter()
+    .filter_map(HeldItem::from_json)
+    .collect()
+}
+
+/// The canned session with what the rules did to it ([`ruled`]), beside a proxy of the
+/// scene's own that has the rules of [`demo_rules`]: on loopback, on a port the system
+/// picks, with its rule file, its certificate authority and its session in a temporary
+/// directory. Nothing is sent through it. The rules shown are what that proxy answers;
+/// what is held is said to the window as the proxy would list it.
+fn ruled_live(s: &mut WinState) {
+    let made = tempfile::tempdir().and_then(|tmp| {
+        let dir = tmp.path().join("session");
+        ruled(&dir)?;
+        std::fs::write(tmp.path().join("rules.json"), demo_rules().to_string())?;
+        let cfg = Config {
+            listen: "127.0.0.1:0".parse().map_err(io::Error::other)?,
+            socks: None,
+            ca_dir: tmp.path().join("config"),
+            session_dir: tmp.path().join("own"),
+            upstream: UpstreamConfig::default(),
+            passthrough: Vec::new(),
+            focus: Vec::new(),
+            probe: Probe::Off,
+            control: Control::At(tmp.path().join("control.sock")),
+            limits: Limits::default(),
+            local_targets: LocalTargets::default(),
+            api: None,
+            bridge: None,
+            rules: Some(tmp.path().join("rules.json")),
+            breakpoint_timeout: None,
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let running = runtime.block_on(Proxy::start(cfg))?;
+        let mut shown = WinState::own(running, runtime, || {})?;
+        // The list is the canned session's; the proxy beside it has recorded nothing.
+        shown.model = crate::model::Model::open(&dir)?;
+        Ok((shown, tmp))
+    });
+    let (shown, tmp) = match made {
+        Ok(made) => made,
+        Err(e) => return s.status.error = format!("the scene's proxy could not be started: {e}"),
+    };
+    *s = shown;
+    s.status.address = "127.0.0.1:8888".into();
+    (s.detail.patient, s.compose.patient) = (true, true);
+    s.runners = Some(std::sync::Arc::new(|| Err(io::Error::other("a scene switches nothing"))));
+    // What is held, as of a moment 48 seconds after the first of them was: before
+    // anything is pumped, so that the proxy is never asked for it.
+    s.held.now = crate::breakpoint_ui::epoch_ms(&stamp(21_340 + 48_000));
+    s.held.list = demo_held();
+    s.scene = Some(tmp);
+    // The rules: asked of the proxy, and waited for (a picture is taken once).
+    s.read_rules();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while s.rules.known.is_none() && std::time::Instant::now() < deadline {
+        s.pump();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// The canned session ([`canned`]) with what rules would have left in it: exchanges that
+/// name the rules that touched them, the request that left and the response that was
+/// delivered where those differ from what came, and two exchanges that are held at a
+/// breakpoint. Written by hand in the core's formats, since no proxy ran: invented, like
+/// the rest.
+pub fn ruled(dir: &Path) -> io::Result<()> {
+    canned(dir)?;
+    let read = |name: &str| -> io::Result<Value> { serde_json::from_str(&std::fs::read_to_string(dir.join(name))?).map_err(io::Error::other) };
+    let write = |name: &str, value: &Value| std::fs::write(dir.join(name), serde_json::to_vec_pretty(value).map_err(io::Error::other)?);
+    let with = |headers: &Value, change: &dyn Fn(&mut Vec<Value>)| {
+        let mut lines = headers.as_array().cloned().unwrap_or_default();
+        change(&mut lines);
+        Value::Array(lines)
+    };
+    let named = |line: &Value, name: &str| line[0].as_str().is_some_and(|have| have.eq_ignore_ascii_case(name));
+    let touched: [(u64, &[&str]); 5] = [(RULED[0], &["map_local#0"]), (RULED[1], &["rewrite#0"]), (RULED[2], &["block#0"]), (RULED[3], &["map_remote#0"]), (RULED[4], &["no_caching"])];
+
+    // Every record names its rules; some have another request or response beside their own.
+    for (seq, rules) in touched {
+        let name = format!("raw/{seq:06}.json");
+        let mut record = read(&name)?;
+        record["rules"] = json!(rules);
+        match seq {
+            REWRITTEN => {
+                // A header set and a query parameter set on the way out; on the way back
+                // the prices replaced in the body (decoded, so it is delivered without its
+                // coding) and a header removed.
+                let url = record["url"].as_str().unwrap_or_default().replace("quantity=2", "quantity=4");
+                let sent = with(&record["req_headers"], &|lines| {
+                    for line in lines.iter_mut().filter(|line| named(line, ":path")) {
+                        line[1] = line[1].as_str().unwrap_or_default().replace("quantity=2", "quantity=4").into();
+                    }
+                    lines.push(json!(["X-Debug", "1"]));
+                });
+                record["sent"] = json!({"method": record["method"], "url": url, "headers": sent});
+                let body = String::from_utf8_lossy(&json_body(3_482 * 4)).into_owned();
+                let mut changed = String::with_capacity(body.len());
+                // "price":157.5 becomes "price":1.5: the whole part is what the rule finds.
+                let mut rest = body.as_str();
+                while let Some(at) = rest.find("\"price\":") {
+                    let (before, after) = rest.split_at(at + 8);
+                    changed.push_str(before);
+                    changed.push('1');
+                    rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+                }
+                changed.push_str(rest);
+                std::fs::write(dir.join(format!("raw/{seq:06}.res.delivered.bin")), &changed)?;
+                let delivered = with(&record["res_headers"], &|lines| {
+                    lines.retain(|line| !named(line, "content-encoding") && !named(line, "vary"));
+                    lines.push(json!(["content-length", changed.len().to_string()]));
+                });
+                record["delivered"] = json!({"status": record["status"], "headers": delivered});
+            }
+            9 => {
+                let sent = with(&record["req_headers"], &|lines| {
+                    for line in lines.iter_mut().filter(|line| named(line, "host")) {
+                        line[1] = "127.0.0.1:3000".into();
+                    }
+                });
+                record["sent"] = json!({"method": record["method"], "url": "http://127.0.0.1:3000/v1/status", "headers": sent});
+            }
+            12 => {
+                let sent = with(&record["req_headers"], &|lines| lines.extend([json!(["cache-control", "no-cache"]), json!(["pragma", "no-cache"])]));
+                record["sent"] = json!({"method": record["method"], "url": record["url"], "headers": sent});
+                let delivered = with(&record["res_headers"], &|lines| lines.push(json!(["cache-control", "no-store"])));
+                record["delivered"] = json!({"status": record["status"], "headers": delivered});
+            }
+            _ => {}
+        }
+        write(&name, &record)?;
+    }
+
+    // An exchange that is held at its request: begun, and nothing more on record.
+    let mut held = read("raw/000010.json")?;
+    let url = "https://shop.example.com/api/checkout/pay";
+    for (key, value) in [
+        ("seq", json!(HELD_REQUEST)),
+        ("url", json!(url)),
+        ("host", json!("shop.example.com")),
+        ("start", json!(stamp(23_400))),
+        ("end", Value::Null),
+        ("headers_at", Value::Null),
+        ("status", json!(0)),
+        ("res_headers", json!([])),
+        ("res_bytes", json!(0)),
+        ("req_bytes", json!(PAYING.len())),
+        ("outcome", json!("in flight")),
+        ("remote_addr", Value::Null),
+        ("timings", json!({"blocked": 2.0, "dns": null, "connect": null, "tls": null, "send": null, "wait": null, "receive": null})),
+    ] {
+        held[key] = value;
+    }
+    held["req_headers"] = json!([["Host", "shop.example.com"], ["User-Agent", "curl/8.7.1"], ["Accept", "*/*"], ["Cookie", "session=demo-0000; cart=c-18f2"], ["Content-Type", "application/json"], ["Content-Length", PAYING.len().to_string()]]);
+    if let Some(record) = held.as_object_mut() {
+        record.remove("req_head");
+        record.remove("remote_addr");
+    }
+    write(&format!("raw/{HELD_REQUEST:06}.json"), &held)?;
+    std::fs::write(dir.join(format!("raw/{HELD_REQUEST:06}.req")), PAYING)?;
+
+    // The index: the rules on the lines of the exchanges they touched, the beginning of
+    // the held request, and the holds themselves — the one at the response after the same
+    // exchange was held at its request and let go.
+    let path = dir.join("index.jsonl");
+    let mut index = String::new();
+    for line in std::fs::read_to_string(&path)?.lines() {
+        let rules = touched.iter().find(|(seq, _)| line.starts_with(&format!("{{\"seq\":{seq},")) && line.contains("\"kind\":\"http\"")).map(|(_, rules)| rules);
+        match rules {
+            Some(rules) => index.push_str(&format!("{},\"rules\":{}}}\n", &line[..line.len() - 1], json!(rules))),
+            None => index.push_str(&format!("{line}\n")),
+        }
+    }
+    let hold = |seq: u64, id: u64, phase: &str, event: &str| json!({"kind": "breakpoint", "seq": seq, "id": id, "phase": phase, "event": event}).to_string();
+    index.push_str(&format!("{}\n{}\n{}\n", hold(HELD_RESPONSE, 1, "request", "hit"), hold(HELD_RESPONSE, 1, "request", "resumed"), hold(HELD_RESPONSE, 2, "response", "hit")));
+    index.push_str(&format!(
+        "{{\"seq\":{HELD_REQUEST},\"t\":\"{}\",\"kind\":\"begin\",\"client\":\"{CURL_TLS}\",\"host\":\"shop.example.com\",\"method\":\"POST\",\"url\":\"{url}\",\"proto\":\"HTTP/1.1\",\"upstream\":\"mirror\",\"conn\":4,\"raw\":\"raw/{HELD_REQUEST:06}.json\"}}\n",
+        stamp(23_400)
+    ));
+    index.push_str(&format!("{}\n", hold(HELD_REQUEST, 3, "request", "hit")));
+    std::fs::write(path, index)
+}
 
 /// A proxy's bridge with an extension connected, as its status would say.
 fn chrome(s: &mut WinState) {

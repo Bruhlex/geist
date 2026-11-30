@@ -278,6 +278,12 @@ fn set_header(headers: &mut Vec<Header>, name: &str, value: &[u8]) {
     }
 }
 
+/// Whether a rewrite step can be set, as setting the rules checks it; the error says what
+/// is wrong with it (without the rule's id and the step's number).
+pub fn check_step(step: &Step) -> Result<(), String> {
+    compile_step(step).map(|_| ())
+}
+
 fn compile_step(step: &Step) -> Result<CompiledStep, String> {
     if let Some(name) = step.name.as_deref().filter(|_| step.what == What::Header)
         && !is_token(name)

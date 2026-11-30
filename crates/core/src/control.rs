@@ -21,7 +21,8 @@
 //!   `{"status","headers"}` at the response — and `body_b64` the body, when it was read
 //!   whole (without its content coding when `body_decoded_from` names one; `null` and
 //!   `body_too_large` when it is larger than is held). Beside them: `rule`, the
-//!   breakpoint, and `method` and `url`, the request the exchange is
+//!   breakpoint, `method` and `url`, the request the exchange is, and `timeout_ms`, how
+//!   long after `since` it goes on by itself when nobody answers
 //! - `{"cmd":"breakpoints","op":"resume","id":7,"edit":null|{"method","url","status","headers":[["n","v"]],"body_b64"}}`
 //!   → the exchange goes on, as it is or with what the edit names (every field of it may
 //!   be left out), then `{"ok":true}`; `{"ok":false,"error":"…"}` when nothing is held
@@ -219,7 +220,21 @@ fn breakpoints(shared: &Shared, asked: &Value) -> Value {
     let refused = |error: String| json!({"ok": false, "error": error});
     let id = || asked.get("id").and_then(|id| id.as_u64()).ok_or_else(|| "breakpoints: \"id\" must be the number of a held exchange, as `list` shows it".to_string());
     match asked.get("op").and_then(|op| op.as_str()) {
-        Some("list") => json!({"ok": true, "held": shared.holds.list().iter().map(|held| held.to_json()).collect::<Vec<_>>()}),
+        Some("list") => {
+            // How long each is held when nobody answers: with `since`, when it goes on by itself.
+            let timeout_ms = u64::try_from(shared.holds.timeout().as_millis()).unwrap_or(u64::MAX);
+            let held: Vec<Value> = shared
+                .holds
+                .list()
+                .iter()
+                .map(|held| {
+                    let mut held = held.to_json();
+                    held["timeout_ms"] = timeout_ms.into();
+                    held
+                })
+                .collect();
+            json!({"ok": true, "held": held})
+        }
         Some("resume") => {
             let edit = match asked.get("edit") {
                 None | Some(Value::Null) => Ok(None),

@@ -8,7 +8,7 @@
 //! ([`Model::heal`]) without the window losing its place.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -53,6 +53,43 @@ pub struct Entry {
     /// It was upgraded to a WebSocket and its frames are on record.
     pub ws: bool,
     pub in_flight: bool,
+    /// The rules that touched it, by id (`block#0`, `rewrite#2`, `no_caching`), as its
+    /// line of the index names them. Empty when none did, and until it has ended.
+    pub rules: Vec<String>,
+}
+
+/// Where a breakpoint holds an exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoldPhase {
+    /// Before the request leaves: the site has seen nothing of it.
+    Request,
+    /// Before the response is delivered: the client has seen nothing of it.
+    Response,
+}
+
+impl HoldPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HoldPhase::Request => "request",
+            HoldPhase::Response => "response",
+        }
+    }
+
+    pub fn of(text: &str) -> Option<HoldPhase> {
+        match text {
+            "request" => Some(HoldPhase::Request),
+            "response" => Some(HoldPhase::Response),
+            _ => None,
+        }
+    }
+}
+
+/// An exchange that is held at a breakpoint, as the index says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldMark {
+    /// What the proxy resumes or aborts it by.
+    pub id: u64,
+    pub phase: HoldPhase,
 }
 
 impl Entry {
@@ -103,14 +140,22 @@ enum Test {
     Struck,
     Ws,
     Error,
+    /// A rule touched it.
+    Ruled,
+    /// It is held at a breakpoint now.
+    Held,
+    /// `rule:block`: a rule of that list touched it; `rule:rewrite#2`: that rule did.
+    Rule(String),
 }
 
 /// What the filter field says: terms separated by spaces, all of which must hold.
 ///
 /// A bare term is looked for in method, URL, status and process, whatever the case.
 /// `host:`, `status:` (`403`, or a class as `4xx`), `method:`, `proto:` (`h1`, `h2`) and
-/// `is:bookmarked|struck|ws|error` look at one thing; a `-` before a term turns it round.
-/// A word with a colon that is none of these is a bare term (URLs have colons).
+/// `is:bookmarked|struck|ws|error|ruled|held` look at one thing, and so does `rule:` (the
+/// rules that touched an exchange: `rule:block` for any rule of that list, `rule:rewrite#2`
+/// for that one); a `-` before a term turns it round. A word with a colon that is none of
+/// these is a bare term (URLs have colons).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Filter {
     /// Each with whether it is negated.
@@ -140,6 +185,9 @@ impl Filter {
                 Some(("is", "struck")) => Test::Struck,
                 Some(("is", "ws")) => Test::Ws,
                 Some(("is", "error")) => Test::Error,
+                Some(("is", "ruled")) => Test::Ruled,
+                Some(("is", "held")) => Test::Held,
+                Some(("rule", value)) if !value.is_empty() => Test::Rule(value.to_string()),
                 _ => Test::Text(lower),
             };
             terms.push((test, negated));
@@ -152,7 +200,7 @@ impl Filter {
         self.terms.is_empty()
     }
 
-    fn holds(&self, slot: &Slot, marks: &Marks) -> bool {
+    fn holds(&self, slot: &Slot, marks: &Marks, held: &BTreeMap<u64, HeldMark>) -> bool {
         let e = &slot.entry;
         self.terms.iter().all(|(test, negated)| {
             let holds = match test {
@@ -166,6 +214,10 @@ impl Filter {
                 Test::Struck => marks.entries.get(&e.seq).is_some_and(|mark| mark.strike),
                 Test::Ws => e.ws,
                 Test::Error => e.is_error(),
+                Test::Ruled => !e.rules.is_empty(),
+                Test::Held => held.contains_key(&e.seq),
+                // A rule's id is its list and its place; a switch's is its name alone.
+                Test::Rule(wanted) => e.rules.iter().any(|id| id == wanted || (!wanted.contains('#') && id.split('#').next() == Some(wanted.as_str()))),
             };
             holds != *negated
         })
@@ -227,6 +279,12 @@ struct Line<'a> {
     #[serde(borrow)]
     event: Option<Cow<'a, str>>,
     on: Option<bool>,
+    // The rules that touched an exchange; a hold's number and where it holds.
+    #[serde(borrow, default)]
+    rules: Vec<Cow<'a, str>>,
+    id: Option<u64>,
+    #[serde(borrow)]
+    phase: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -282,6 +340,9 @@ fn flat(line: &str) -> Option<Line<'_>> {
         identity: None,
         event: None,
         on: None,
+        rules: Vec::new(),
+        id: None,
+        phase: None,
     };
     match kind {
         "begin" | "http" => {
@@ -305,9 +366,19 @@ fn flat(line: &str) -> Option<Line<'_>> {
             }
             fields.text(",\"raw\":\"")?;
             line.err = fields.text(",\"err\":\"").map(Cow::Borrowed);
-            line.incomplete = fields.rest == ",\"incomplete\":true";
+            if let Some(rest) = fields.rest.strip_prefix(",\"incomplete\":true") {
+                (line.incomplete, fields.rest) = (true, rest);
+            }
+            // The rules that touched it: ids, which hold no quote and no comma.
+            if let Some(ids) = fields.rest.strip_prefix(",\"rules\":[\"").and_then(|rest| rest.strip_suffix("\"]")) {
+                line.rules = ids.split("\",\"").map(Cow::Borrowed).collect();
+                if line.rules.iter().any(|id| id.contains(['"', ',', '[', ']'])) {
+                    return None;
+                }
+                fields.rest = "";
+            }
             // Anything else after these is something this reader does not know.
-            (line.incomplete || fields.rest.is_empty()).then_some(line)
+            fields.rest.is_empty().then_some(line)
         }
         "tunnel" => {
             line.reason = Some(Cow::Borrowed(fields.text(",\"reason\":\"")?));
@@ -435,6 +506,19 @@ pub struct Model {
     /// The exchanges a `ws` line was seen for: such a line can come before the model has
     /// the exchange.
     ws: HashSet<u64>,
+    /// The exchanges a breakpoint holds now, as the index says: from a hold's `hit` to
+    /// whatever ended it.
+    held: BTreeMap<u64, HeldMark>,
+    /// The holds that have ended, by exchange and number: a beginning said again after its
+    /// end (the feed and the file both have the lines) marks nothing.
+    ended: HashSet<(u64, u64)>,
+    /// How the last hold of an exchange ended: its number and `resumed`, `edited`,
+    /// `aborted` or `timeout`.
+    released: HashMap<u64, (u64, &'static str)>,
+    /// Nothing can be held here: a session nobody records into.
+    holds_nothing: bool,
+    /// Counts every beginning and end of a hold.
+    holds_version: u64,
     /// The nodes of the structure view that are folded away, by their row's key.
     closed: HashSet<String>,
     /// Everything up to this number is hidden ([`Model::clear`]).
@@ -456,6 +540,11 @@ impl Model {
             groups: Vec::new(),
             group_at: HashMap::new(),
             ws: HashSet::new(),
+            held: BTreeMap::new(),
+            ended: HashSet::new(),
+            released: HashMap::new(),
+            holds_nothing: false,
+            holds_version: 0,
             closed: HashSet::new(),
             cleared: 0,
             marks: Marks::default(),
@@ -537,11 +626,75 @@ impl Model {
                     self.version += 1;
                 }
             }
-            // A hold at a breakpoint beginning or ending (`hit`, `resumed`, …): the window
-            // has nothing that shows it. The exchange it names stays as it is, in flight
-            // until its own line says how it ended.
-            "breakpoint" => {}
+            "breakpoint" => self.apply_hold(&line),
             _ => {}
+        }
+    }
+
+    /// A hold at a breakpoint beginning (`hit`) or ending (`resumed`, `edited`, `aborted`,
+    /// `timeout`). The exchange it names stays as it is, in flight until its own line
+    /// says how it ended; what changes is whether it is marked as held.
+    fn apply_hold(&mut self, line: &Line) {
+        let (Some(seq), Some(id), Some(phase)) = (line.seq, line.id, line.phase.as_deref().and_then(HoldPhase::of)) else { return };
+        let ended = match line.event.as_deref() {
+            Some("hit") => {
+                let mark = HeldMark { id, phase };
+                if self.holds_nothing || self.stopped || self.ended.contains(&(seq, id)) || self.held.get(&seq) == Some(&mark) {
+                    return;
+                }
+                self.held.insert(seq, mark);
+                self.version += 1;
+                self.holds_version += 1;
+                return;
+            }
+            Some("resumed") => "resumed",
+            Some("edited") => "edited",
+            Some("aborted") => "aborted",
+            Some("timeout") => "timeout",
+            _ => return,
+        };
+        if !self.ended.insert((seq, id)) {
+            return;
+        }
+        self.released.insert(seq, (id, ended));
+        // Only the hold that ended: the exchange may be held again already, at its response.
+        if self.held.get(&seq).is_some_and(|mark| mark.id == id) {
+            self.held.remove(&seq);
+        }
+        self.version += 1;
+        self.holds_version += 1;
+    }
+
+    /// Changes whenever a hold begins or ends: when whoever shows what is held has to ask
+    /// the proxy again.
+    pub fn holds_version(&self) -> u64 {
+        self.holds_version
+    }
+
+    /// The hold exchange `seq` is in now, when it is in one.
+    pub fn held(&self, seq: u64) -> Option<&HeldMark> {
+        self.held.get(&seq)
+    }
+
+    /// How many exchanges are held now.
+    pub fn held_count(&self) -> usize {
+        self.held.len()
+    }
+
+    /// How the last hold of exchange `seq` that ended, ended: its number and `resumed`,
+    /// `edited`, `aborted` or `timeout`.
+    pub fn released(&self, seq: u64) -> Option<(u64, &'static str)> {
+        self.released.get(&seq).copied()
+    }
+
+    /// Nothing is held here, whatever the index says: a session that is only read may
+    /// have the beginning of a hold whose proxy died before it ended. `false` takes that
+    /// back (a proxy is recording into the session).
+    pub fn set_holds_nothing(&mut self, nothing: bool) {
+        self.holds_nothing = nothing;
+        if nothing && !self.held.is_empty() {
+            self.held.clear();
+            self.version += 1;
         }
     }
 
@@ -608,7 +761,12 @@ impl Model {
             },
             ws: self.ws.contains(&seq),
             in_flight: begin,
+            rules: line.rules.iter().map(|id| id.to_string()).collect(),
         };
+        // An exchange that has ended is held by nothing.
+        if !begin && self.held.remove(&seq).is_some() {
+            self.holds_version += 1;
+        }
         let (named, group) = (known.is_some(), known.and_then(|conn| conn.group));
         let group = match group {
             Some(group) => group,
@@ -702,7 +860,7 @@ impl Model {
 
     /// The lines of the list.
     pub fn rows(&self, view: View, filter: &Filter) -> Vec<Row> {
-        let shown = self.visible().iter().filter(|slot| filter.is_empty() || filter.holds(slot, &self.marks));
+        let shown = self.visible().iter().filter(|slot| filter.is_empty() || filter.holds(slot, &self.marks, &self.held));
         match view {
             View::Sequence => shown.map(|slot| Row::Entry { seq: slot.entry.seq, depth: 0 }).collect(),
             View::Structure => self.structure(shown),
@@ -802,6 +960,9 @@ impl Model {
     pub fn set_stopped(&mut self) {
         if !self.stopped {
             self.stopped = true;
+            // A proxy that stops lets everything it holds go on.
+            self.held.clear();
+            self.holds_version += 1;
             self.version += 1;
         }
     }
