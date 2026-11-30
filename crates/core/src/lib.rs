@@ -13,6 +13,7 @@ mod h2srv;
 pub mod http1;
 mod listener;
 pub mod marks;
+pub mod migrate;
 mod mirror;
 pub mod process;
 pub mod qr;

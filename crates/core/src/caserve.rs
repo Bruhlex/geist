@@ -322,7 +322,7 @@ pub fn network_warning(addr: SocketAddr) -> String {
     format!(
         "warning: serving the CA certificate on {addr} without authentication. Anyone who can reach that address can \
          download the certificate (public: it lets a device trust this proxy, and tells whoever fetches it that a Geist \
-         Proxy with this certificate authority is in use here) and read the page with the steps. Nothing else is served: \
+         proxy with this certificate authority is in use here) and read the page with the steps. Nothing else is served: \
          not the CA's private key, no session, no traffic."
     )
 }

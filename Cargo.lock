@@ -1572,6 +1572,93 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "312d2295c7302019c395cfb90dacd00a82a2eabd700429bba9c7a3f38dbbe11b"
 
 [[package]]
+name = "geist"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "flate2",
+ "geist-core",
+ "h2",
+ "http",
+ "httparse",
+ "rcgen",
+ "regex",
+ "rqrr",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "wreq",
+]
+
+[[package]]
+name = "geist-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "boringtun",
+ "brotli",
+ "bytes",
+ "flate2",
+ "futures-util",
+ "geist-fingerprint",
+ "gethostname",
+ "h2",
+ "http",
+ "http-body",
+ "httparse",
+ "libc",
+ "qrcode",
+ "rcgen",
+ "regex",
+ "rqrr",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smoltcp",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "webpki-root-certs",
+ "wreq",
+ "wreq-util",
+ "x509-parser",
+ "zstd",
+]
+
+[[package]]
+name = "geist-fingerprint"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "md-5",
+ "ring",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "geist-window"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "brotli",
+ "flate2",
+ "geist-core",
+ "rqrr",
+ "rune",
+ "rune-kit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5564,93 +5651,6 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
-]
-
-[[package]]
-name = "geist"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "clap",
- "flate2",
- "h2",
- "http",
- "httparse",
- "rcgen",
- "regex",
- "rqrr",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "geist-core",
- "wreq",
-]
-
-[[package]]
-name = "geist-core"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "boringtun",
- "brotli",
- "bytes",
- "flate2",
- "futures-util",
- "gethostname",
- "h2",
- "http",
- "http-body",
- "httparse",
- "libc",
- "qrcode",
- "rcgen",
- "regex",
- "rqrr",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "smoltcp",
- "tempfile",
- "time",
- "tokio",
- "tokio-rustls",
- "webpki-root-certs",
- "geist-fingerprint",
- "wreq",
- "wreq-util",
- "x509-parser",
- "zstd",
-]
-
-[[package]]
-name = "geist-fingerprint"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "md-5",
- "ring",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "geist-window"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "brotli",
- "flate2",
- "rqrr",
- "rune",
- "rune-kit",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "geist-core",
- "zstd",
 ]
 
 [[package]]

@@ -1,7 +1,6 @@
-//! The colours, type and spacing the window draws with, in the family of the sibling app's
-//! blue-black scheme (no code is shared with the app): the surfaces and inks, the scale
-//! every size and every gap is a step of, and the type scale by name. The controls built
-//! from them are in `parts`.
+//! The colours, type and spacing the window draws with, in a blue-black scheme: the
+//! surfaces and inks, the scale every size and every gap is a step of, and the type scale
+//! by name. The controls built from them are in `parts`.
 
 use rune::{Align, Color, Cursor, El, PointerPress, Side, TextStyle, el, text};
 use rune_kit::{Kit, PaletteSeed, ScrollBar, ScrollBarStyle};
@@ -13,7 +12,7 @@ pub const FAMILIES: (&str, &str) = ("Inter", "ui-monospace");
 /// Lists and panels reflowing: quicker than Rune's default, which is made for documents.
 pub const LAYOUT: rune::Spring = rune::tok::motion::SNAPPY;
 
-// The surfaces of the sibling app's blue-black scheme ("abyss"): a near-black with a blue cast,
+// The surfaces of the blue-black scheme ("abyss"): a near-black with a blue cast,
 // slate text, and one restrained accent. Set by hand, a step apart each, so that a bar, a
 // control and a menu are told from the content they stand on without a heavy border.
 const BG_PRIMARY: &str = "#070b16";

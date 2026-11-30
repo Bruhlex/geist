@@ -1537,7 +1537,7 @@ async fn a_long_answer_is_cut_short_over_udp_and_whole_over_tcp() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn geist_resolves_to_the_server_and_serves_the_page() {
+async fn geist_proxy_resolves_to_the_server_and_serves_the_page() {
     let tunnel = Tunnel::start(|cfg| cfg.local_targets = LocalTargets::default()).await;
     let asked = tunnel.resolver(|_| Lookup::Failed);
     let phone = tunnel.phone().await;

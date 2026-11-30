@@ -771,8 +771,8 @@ async fn uploads_and_downloads_at_once_on_several_streams_do_not_deadlock() {
 #[tokio::test]
 async fn ping_is_answered_and_an_answer_is_not() {
     let (mut c, _s) = connected(8, &[]).await;
-    c.send(Frame::Ping { ack: false, opaque: *b"geist!!" }).await;
-    assert_eq!(c.expect().await, Frame::Ping { ack: true, opaque: *b"geist!!" });
+    c.send(Frame::Ping { ack: false, opaque: *b"geist!!!" }).await;
+    assert_eq!(c.expect().await, Frame::Ping { ack: true, opaque: *b"geist!!!" });
     c.send(Frame::Ping { ack: true, opaque: [9; 8] }).await;
     c.send(Frame::Unknown { kind: 0x7b, flags: 0xff, stream: 0, payload: Bytes::from_static(b"an extension we do not know") }).await;
     c.silent().await;

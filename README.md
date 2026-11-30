@@ -1,5 +1,7 @@
 # Geist
 
+Called Geist until 2026-11-30, the name the older documents under `docs/superpowers/` still use; the first time Geist uses its configuration directory, the one of that name (`geist`, beside it) is copied to it and left as it was.
+
 A man-in-the-middle proxy for reading what other programs send: point a browser, `curl`
 or an app at it, and every HTTP and HTTPS exchange is written to a session directory as
 plain files that a person or an agent can read. Requests are forwarded to the site
@@ -1219,7 +1221,7 @@ built to (since Android 7); browsers do, most other apps do not.
 SOCKS5, to any client of the proxy, whatever `--focus` and `--passthrough` say. Nothing is
 resolved or sent anywhere for it. The exchange is recorded like any other, with the note
 `answered by the proxy`. Any site a client visits can make it request that URL and so
-learn that a Geist is in the path (it cannot read the answer across origins).
+learn that a Geist proxy is in the path (it cannot read the answer across origins).
 
 Without a proxy in between, `geist ca serve` serves the same page and files on a
 port of its own until interrupted: `127.0.0.1:8890` by default, `--listen ADDR` to change.
