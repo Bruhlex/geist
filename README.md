@@ -705,8 +705,10 @@ control socket, as the command line does.
 
 The toolbar switches between the window's two tabs, and beside them says how the proxy
 stands, as chips: whether it records (a press pauses or resumes), the address it listens on
-(a press copies it), the system proxy while it points here, and the Chrome extension when
-the proxy has a bridge (a press opens "Chrome extension…"). At its right are the list's
+(a press copies it), the system proxy while it points here, the Chrome extension when
+the proxy has a bridge (a press opens "Chrome extension…"), and `WireGuard · 2 devices`
+while devices can join (a press opens "Devices…"; the status line then says
+`WireGuard :51820`). At its right are the list's
 view and filter and, as icons with a tooltip each, Pause/Resume, Clear, where the detail
 pane is, and the menu.
 
@@ -780,10 +782,52 @@ is searched as it was when the last key was typed.
   `http://geist.proxy/` for a device that uses the proxy, the path of `ca.pem` on this
   machine (Copy path, Reveal in Finder) and the command `geist ca install` to copy.
   The window installs nothing and trusts nothing itself.
+- **Devices…**: phones and other devices that join the proxy through WireGuard, see
+  "Devices" below and "Capturing a phone".
 - **Detail pane under the list / beside the list** and **Reset layout**, see "Layout".
 - **Copy Data API address**, when the proxy has one.
 
 Menus that open at the pointer open where there is room and stay inside the window.
+
+### Devices
+
+**Devices…** (the menu, or the toolbar's `WireGuard · N devices` chip) is the window's way
+to what "Capturing a phone" does from the command line. It shows whether the proxy's
+WireGuard is on, where it listens and the host every profile names (`Devices reach it at
+192.168.1.20:51820`), and the devices: name, tunnel address, last handshake (`2 min ago`,
+`never`), what each sent and got through the tunnel, and the UDP it sent past the proxy
+unread (the session's `udp` lines, counted when a flow has gone quiet).
+
+- **Switch on / Switch off**, for the window's own proxy: on is `run --wireguard` for a
+  proxy that is already running — every interface, port 51820, the devices of
+  `wireguard.json` in the configuration directory. The host devices reach this Mac at is
+  editable before it is switched on (suggested: this Mac's address on the network with
+  the default route). Before it is switched on the first time in a run of the window,
+  the panel says what it opens to the network, in the words `run --wireguard` uses, and
+  waits for **Switch on** there. Off resets every device's connections and closes the
+  port; the devices stay for the next time. A proxy the window only follows is not
+  switched from here (`geist run --wireguard` where it is started); its devices
+  are listed, added, shown and removed all the same.
+- **Add device**: a name (1 to 32 letters, digits, spaces and `. _ -`, no other device's;
+  what the proxy refuses is said in its words), then the device's page: its **QR code**,
+  drawn dark on a white card with its quiet zone, a whole number of points a module; the
+  three steps (install the WireGuard app, scan, open `http://geist.proxy/` and trust the
+  certificate); **Copy profile**; **Save as PNG…** (mode 0600).
+- **Show code** opens that page for a device that is there; **Remove** asks first
+  (`Remove iPhone? It is cut off at once.`).
+
+**The code is the device's private key.** The window asks the proxy for a profile
+(`wireguard` `profile`) when a device's page opens, and at no other time; the page holds
+it alone and overwrites it when it closes. It is never in `layout.json`, the session, a
+log or the status line ("Copied iPhone's profile." says that, not what). The list is read
+again every two seconds while the panel is open — `status` and `peers`, which hold no key.
+
+In the list a device is a client of its own: in the structure view a node named after it,
+with a device mark, its exchanges under it by host (also those of its plain HTTP, which
+have no connection line, once a connection of the device has named its tunnel address);
+the Client column says its name; Overview says `Via  WireGuard (iPhone)`. The filter
+takes `peer:iphone` (a part of the name, any case) and `is:device`, and a bare word finds a
+device's name as it finds a program's.
 
 ### Layout
 
@@ -1214,6 +1258,16 @@ machine's address on the network with the default route; `run` and `peer add` sa
 they took. If the phone is not on that network, or the address changes, say the right one
 (`peer show NAME --qr --wireguard-host HOST` makes a code for it; the key stays the same).
 
+### From the window
+
+Menu → **Devices…** does all of this without a terminal (see "The window", "Devices"):
+**Switch on** (said first: it opens UDP port 51820 to the network), **Add device**, and
+the phone scans the code from the window's screen; then steps 3 and 4 above. A proxy
+that runs can also be switched by its control socket:
+`{"cmd":"wireguard","op":"on","listen":"0.0.0.0:51820","host":null|"HOST"}` and
+`{"cmd":"wireguard","op":"off"}` (on answers with the warning `run --wireguard` prints;
+whoever sends it says that warning to a person first).
+
 ### The devices
 
 `wireguard peer add NAME` makes a key pair and an address in the tunnel (`10.77.0.2`
@@ -1230,7 +1284,8 @@ once: a removed device's connections are reset and its packets go unanswered fro
 moment. Without a running proxy the commands change the file. `status` lists the devices
 of a running proxy — name, tunnel address, last handshake, bytes — and
 `{"cmd":"wireguard","op":"peers"|"add"|"remove"|"profile","name":…}` is what the commands
-send; `profile` is the one answer that carries a key.
+send; `profile` is the one answer that carries a key. `on` and `off` switch WireGuard on
+and off for a proxy that runs (see "From the window").
 
 ### What is recorded
 
@@ -1288,7 +1343,6 @@ leave from this machine's own address, around that proxy); DNS still works.
 - 253 devices at most, one `/24` that cannot be changed (`10.77.0.0/24`): a phone on a
   network that uses those addresses itself cannot reach the hosts there through the
   tunnel. Devices cannot reach each other.
-- The window has no panel for devices yet; they are managed from the command line.
 
 ## The session
 

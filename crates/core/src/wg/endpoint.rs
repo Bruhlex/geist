@@ -448,6 +448,14 @@ impl Endpoint {
     pub fn monitor(&self) -> Monitor {
         Monitor { shared: self.shared.clone() }
     }
+
+    /// Stops reading the socket and running the timers, and waits until that has stopped:
+    /// from then on only [`Monitor`]s hold the socket, and it is closed with the last of
+    /// them. (Dropping the endpoint stops the same, without waiting.)
+    pub async fn close(&mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl Drop for Endpoint {

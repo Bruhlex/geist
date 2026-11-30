@@ -24,3 +24,5 @@ flate2.workspace = true
 [dev-dependencies]
 brotli.workspace = true
 zstd.workspace = true
+# Reads back the QR code the Devices panel draws, as a phone's camera would (devices_tests).
+rqrr.workspace = true

@@ -923,3 +923,132 @@ fn the_models_held_marks_follow_the_breakpoint_lines() {
     let reopened = Model::open(s.dir()).unwrap();
     assert_eq!((reopened.held_count(), reopened.entry(1).unwrap().status), (0, Some(200)));
 }
+
+// ── Devices (WireGuard peers) ────────────────────────────────────────────────────────────
+
+/// A connection's line as the core writes it for a WireGuard peer: no process, and `via`
+/// naming the peer.
+fn peer_conn_line(conn: u64, client: &str, peer: &str) -> String {
+    let mut line: serde_json::Value = serde_json::from_str(&conn_line(conn, client, None, "nearest:safari_ios_18")).unwrap();
+    line["via"] = serde_json::json!({"kind": "wireguard", "peer": peer});
+    line.to_string()
+}
+
+/// The client nodes of the structure view: label, count, and whether it is a device.
+fn clients(model: &Model, filter: &str) -> Vec<(String, usize, bool)> {
+    model
+        .rows(View::Structure, &Filter::parse(filter))
+        .iter()
+        .filter_map(|row| match row {
+            Row::Client { label, count, device, .. } => Some((label.clone(), *count, *device)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_peer_is_a_client_node_named_after_it() {
+    let (_tmp, s) = session();
+    // A program on this machine; then a phone in the tunnel: its plain HTTP first (no
+    // connection line is ever written for that), then a TLS connection whose line names
+    // the peer, then a second device whose line comes after its exchange.
+    append(s.dir(), &conn_line(1, "127.0.0.1:50001", Some((4211, "Google Chrome")), "mirrored"));
+    exchange(&s, "127.0.0.1:50001", Some(1), "GET", "https://shop.example.com/", 200);
+    let plain = exchange(&s, "10.77.0.2:50100", Some(2), "GET", "http://news.example.org/", 200);
+    append(s.dir(), &peer_conn_line(3, "10.77.0.2:50101", "iPhone"));
+    let tls = exchange(&s, "10.77.0.2:50101", Some(3), "GET", "https://m.example.com/feed", 200);
+    let again = exchange(&s, "10.77.0.2:50101", Some(3), "POST", "https://m.example.com/like", 201);
+    let pixel = exchange(&s, "10.77.0.3:41000", Some(4), "GET", "https://m.example.com/feed", 200);
+    append(s.dir(), &peer_conn_line(4, "10.77.0.3:41000", "Pixel 8"));
+    // After the device was named: plain HTTP from its address is the device's at once.
+    let later = exchange(&s, "10.77.0.2:50102", Some(5), "GET", "http://news.example.org/2", 200);
+
+    let mut model = Model::open(s.dir()).unwrap();
+    assert_eq!(
+        clients(&model, ALL),
+        [("Google Chrome (pid 4211)".to_string(), 1, false), ("iPhone".to_string(), 4, true), ("Pixel 8".to_string(), 1, true)],
+        "{:?}",
+        model.rows(View::Structure, &Filter::parse(ALL))
+    );
+    // Under the device, its hosts and their exchanges, as under any client.
+    let rows = model.rows(View::Structure, &Filter::parse(ALL));
+    let at = rows.iter().position(|row| matches!(row, Row::Client { label, .. } if label == "iPhone")).unwrap();
+    assert!(matches!(&rows[at + 1], Row::Host { host, count: 2, .. } if host == "news.example.org"), "{rows:?}");
+    assert_eq!(rows[at + 2], Row::Entry { seq: plain, depth: 2 });
+    assert_eq!(rows[at + 3], Row::Entry { seq: later, depth: 2 });
+    assert!(matches!(&rows[at + 4], Row::Host { host, count: 2, .. } if host == "m.example.com"), "{rows:?}");
+    for seq in [plain, tls, again, later] {
+        assert_eq!(model.entry(seq).unwrap().peer.as_deref(), Some("iPhone"), "exchange {seq}");
+    }
+    assert_eq!(model.entry(pixel).unwrap().peer.as_deref(), Some("Pixel 8"));
+    assert_eq!(model.entry(1).unwrap().peer, None);
+
+    // Read line by line as a live run hands them over, the same comes out.
+    let (_tmp2, empty) = session();
+    let mut live = Model::open(empty.dir()).unwrap();
+    for line in lines(s.dir()) {
+        live.apply_line(&line);
+        live.apply_line(&line);
+    }
+    assert_eq!(clients(&live, ALL), clients(&model, ALL));
+
+    // A device's node folds like any other, and its key is not a program's or an address's.
+    let key = rows.iter().find_map(|row| if let Row::Client { key, label, .. } = row { (label == "iPhone").then(|| key.clone()) } else { None }).unwrap();
+    model.toggle(&key);
+    assert!(model.rows(View::Structure, &Filter::parse(ALL)).iter().any(|row| matches!(row, Row::Client { label, open: false, .. } if label == "iPhone")));
+}
+
+#[test]
+fn a_device_is_found_by_peer_and_is_device() {
+    let (_tmp, s) = session();
+    append(s.dir(), &conn_line(1, "127.0.0.1:50001", Some((77, "curl")), "plain"));
+    let local = exchange(&s, "127.0.0.1:50001", Some(1), "GET", "https://example.com/", 200);
+    append(s.dir(), &peer_conn_line(2, "10.77.0.2:50101", "iPhone"));
+    let phone = exchange(&s, "10.77.0.2:50101", Some(2), "GET", "https://example.com/phone", 200);
+    append(s.dir(), &peer_conn_line(3, "10.77.0.3:50101", "Anna iPad"));
+    let tablet = exchange(&s, "10.77.0.3:50101", Some(3), "GET", "https://example.com/tablet", 200);
+    let model = Model::open(s.dir()).unwrap();
+
+    assert_eq!(filtered(&model, "peer:iPhone"), [phone]);
+    assert_eq!(filtered(&model, "peer:iphone"), [phone], "names are matched whatever their case");
+    assert_eq!(filtered(&model, "peer:anna"), [tablet], "a part of a name, as host: has it");
+    assert_eq!(filtered(&model, "is:device"), [phone, tablet]);
+    assert_eq!(filtered(&model, "-is:device"), [local]);
+    assert_eq!(filtered(&model, "-peer:iphone"), [local, tablet]);
+    // A bare word finds the device as it finds a program.
+    assert_eq!(filtered(&model, "ipad"), [tablet]);
+    // The structure view is filtered by the same terms.
+    assert_eq!(clients(&model, "is:device"), [("iPhone".to_string(), 1, true), ("Anna iPad".to_string(), 1, true)]);
+}
+
+#[test]
+fn udp_lines_are_no_exchanges_and_are_counted_per_device() {
+    let (_tmp, s) = session();
+    append(s.dir(), &peer_conn_line(1, "10.77.0.2:50101", "iPhone"));
+    let seq = exchange(&s, "10.77.0.2:50101", Some(1), "GET", "https://example.com/", 200);
+    let udp = |dst: &str, packets: u64, bytes: u64| {
+        serde_json::json!({"kind": "udp", "t": "2026-11-30T10:00:00.000+01:00", "peer": "iPhone", "dst": dst,
+            "packets_out": packets, "packets_in": packets + 1, "bytes_out": bytes, "bytes_in": bytes * 2})
+        .to_string()
+    };
+    append(s.dir(), &udp("203.0.113.7:443", 10, 1_000));
+    append(s.dir(), &udp("203.0.113.8:3478", 2, 100));
+
+    let mut model = Model::open(s.dir()).unwrap();
+    // Not one more line of the list, in either view, and nothing to select.
+    assert_eq!(model.len(), 1);
+    assert_eq!(filtered(&model, ALL), [seq]);
+    assert_eq!(clients(&model, ALL), [("iPhone".to_string(), 1, true)]);
+    let other = model.udp("iPhone").unwrap();
+    assert_eq!((other.flows, other.packets_out, other.packets_in, other.bytes_out, other.bytes_in), (2, 12, 14, 1_100, 2_200));
+    assert_eq!(model.udp("Pixel"), None);
+
+    // Read again (the feed and the file both have the lines), it counts once.
+    let before = model.udp("iPhone");
+    model.heal().unwrap();
+    for line in lines(s.dir()) {
+        model.apply_line(&line);
+    }
+    assert_eq!(model.udp("iPhone"), before);
+    assert_eq!(model.len(), 1);
+}

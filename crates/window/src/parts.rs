@@ -46,6 +46,7 @@ line_icon!(EDIT, "edit", r#"<path d="M3 13l.6-2.800 7-7 2.200 2.200-7 7zM9.400 4
 line_icon!(TICK, "tick", r#"<path d="M3.500 8.400l3 3 6-6.600" stroke-width="1.800"/>"#);
 line_icon!(WARN, "warn", r#"<path d="M8 2.800l5.600 9.800H2.400z"/><path d="M8 6.600v2.800M8 11.200h.01"/>"#);
 line_icon!(COLUMNS, "columns", r#"<rect x="2.200" y="3" width="11.600" height="10" rx="1.800"/><path d="M6.200 3v10M9.800 3v10"/>"#);
+line_icon!(DEVICE, "device", r#"<rect x="4.400" y="1.900" width="7.200" height="12.200" rx="1.600"/><path d="M7.200 11.800h1.600"/>"#);
 
 // ── Buttons ─────────────────────────────────────────────────────────────────────────────────
 

@@ -61,6 +61,20 @@
 //!   answered with a key, and `status` and `peers` never are
 //! - each of the four answers `{"ok":false,"error":"wireguard: …"}` when it cannot: a proxy
 //!   without WireGuard, a name that is not one or is taken, a device that is not there
+//! - `{"cmd":"wireguard","op":"on","listen":null|"0.0.0.0:51820","host":null|"HOST"}` →
+//!   WireGuard is switched on for the proxy that runs, as `run --wireguard` has it: the UDP
+//!   port is bound (`listen`, else every interface on port 51820), the devices are those of
+//!   the state file in the configuration directory (made when there is none), and profiles
+//!   name `host` (else as `run` chooses it). Then `{"ok":true,"addr":"…","endpoint":"…"|null,"endpoint_chosen":"…"|null,"warning":"…"|null}`:
+//!   `warning` is what `run --wireguard` says on stderr when the port is open to the
+//!   network. **Whoever asks says that warning to a person before asking**: this opens a
+//!   port to the network
+//! - `{"cmd":"wireguard","op":"off"}` → the endpoint is closed, every connection of every
+//!   device is reset, the proxy goes on; then `{"ok":true}`. The devices stay in the state
+//!   file for the next time
+//! - both answer `{"ok":false,"error":"wireguard: …"}` and change nothing when they cannot:
+//!   it is on (or off) already, an address that is no address or cannot be bound, a host
+//!   that cannot stand in a profile, a state file that cannot be read
 //! - `{"cmd":"stop"}` → the proxy shuts down and the socket is removed, then `{"ok":true}`
 //! - `{"cmd":"attach"}` → `{"ok":true}`, then every index line as it is written (exchanges
 //!   beginning and ending, tunnels, connections, recording switched off or on), until the
@@ -178,7 +192,7 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
             Some("repeat") => crate::replay::control_repeat(&shared, &asked).await,
             Some("compose") => crate::replay::control_compose(&shared, &asked).await,
             Some("bridge") => crate::bridge::control(&shared, &asked).await,
-            Some("wireguard") => crate::wg::stack::control(&shared, &asked),
+            Some("wireguard") => crate::wg::stack::control(&shared, &asked).await,
             Some("stop") => {
                 crate::shutdown_then(&shared, async {
                     let _ = write.write_all(b"{\"ok\":true}\n").await;

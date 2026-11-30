@@ -30,6 +30,8 @@ pub struct Entry {
     pub process: Option<String>,
     /// That program's process id.
     pub pid: Option<u32>,
+    /// The device it came from, when the client is a WireGuard peer: the peer's name.
+    pub peer: Option<String>,
     pub host: String,
     /// `CONNECT` for a tunnel.
     pub method: String,
@@ -120,7 +122,8 @@ pub enum View {
 /// One line of the list.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
-    Client { key: String, label: String, count: usize, open: bool },
+    /// A program, a device (a WireGuard peer: `device`), or an address.
+    Client { key: String, label: String, count: usize, open: bool, device: bool },
     Host { key: String, host: String, count: usize, open: bool },
     Entry { seq: u64, depth: u8 },
 }
@@ -146,16 +149,21 @@ enum Test {
     Held,
     /// `rule:block`: a rule of that list touched it; `rule:rewrite#2`: that rule did.
     Rule(String),
+    /// `peer:iphone`: it came from a device whose name holds that.
+    Peer(String),
+    /// It came from a device (a WireGuard peer).
+    Device,
 }
 
 /// What the filter field says: terms separated by spaces, all of which must hold.
 ///
-/// A bare term is looked for in method, URL, status and process, whatever the case.
-/// `host:`, `status:` (`403`, or a class as `4xx`), `method:`, `proto:` (`h1`, `h2`) and
-/// `is:bookmarked|struck|ws|error|ruled|held` look at one thing, and so does `rule:` (the
-/// rules that touched an exchange: `rule:block` for any rule of that list, `rule:rewrite#2`
-/// for that one); a `-` before a term turns it round. A word with a colon that is none of
-/// these is a bare term (URLs have colons).
+/// A bare term is looked for in method, URL, status, process and device, whatever the case.
+/// `host:`, `status:` (`403`, or a class as `4xx`), `method:`, `proto:` (`h1`, `h2`),
+/// `peer:` (the device's name, or a part of it) and
+/// `is:bookmarked|struck|ws|error|ruled|held|device` look at one thing, and so does `rule:`
+/// (the rules that touched an exchange: `rule:block` for any rule of that list,
+/// `rule:rewrite#2` for that one); a `-` before a term turns it round. A word with a colon
+/// that is none of these is a bare term (URLs have colons).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Filter {
     /// Each with whether it is negated.
@@ -187,7 +195,9 @@ impl Filter {
                 Some(("is", "error")) => Test::Error,
                 Some(("is", "ruled")) => Test::Ruled,
                 Some(("is", "held")) => Test::Held,
+                Some(("is", "device")) => Test::Device,
                 Some(("rule", value)) if !value.is_empty() => Test::Rule(value.to_string()),
+                Some(("peer", value)) if !value.is_empty() => Test::Peer(value.to_string()),
                 _ => Test::Text(lower),
             };
             terms.push((test, negated));
@@ -218,6 +228,8 @@ impl Filter {
                 Test::Held => held.contains_key(&e.seq),
                 // A rule's id is its list and its place; a switch's is its name alone.
                 Test::Rule(wanted) => e.rules.iter().any(|id| id == wanted || (!wanted.contains('#') && id.split('#').next() == Some(wanted.as_str()))),
+                Test::Peer(name) => e.peer.as_deref().is_some_and(|peer| contains_ignoring_case(peer, name)),
+                Test::Device => e.peer.is_some(),
             };
             holds != *negated
         })
@@ -271,8 +283,10 @@ struct Line<'a> {
     reason: Option<Cow<'a, str>>,
     up_bytes: Option<u64>,
     down_bytes: Option<u64>,
-    // A connection's.
+    // A connection's. `via` is how its client came: a word (a tunnel's upstream proxy),
+    // or for a WireGuard peer `{"kind":"wireguard","peer":"iPhone"}`.
     process: Option<ProcessOf<'a>>,
+    via: Option<serde_json::Value>,
     #[serde(borrow)]
     identity: Option<Cow<'a, str>>,
     // A WebSocket's (`open`, `close`), and the recording switch's.
@@ -285,6 +299,14 @@ struct Line<'a> {
     id: Option<u64>,
     #[serde(borrow)]
     phase: Option<Cow<'a, str>>,
+    // A UDP flow of a device's that was forwarded, not intercepted: its device and its
+    // numbers. Not an exchange.
+    #[serde(borrow)]
+    peer: Option<Cow<'a, str>>,
+    packets_out: Option<u64>,
+    packets_in: Option<u64>,
+    bytes_out: Option<u64>,
+    bytes_in: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -337,12 +359,18 @@ fn flat(line: &str) -> Option<Line<'_>> {
         up_bytes: None,
         down_bytes: None,
         process: None,
+        via: None,
         identity: None,
         event: None,
         on: None,
         rules: Vec::new(),
         id: None,
         phase: None,
+        peer: None,
+        packets_out: None,
+        packets_in: None,
+        bytes_out: None,
+        bytes_in: None,
     };
     match kind {
         "begin" | "http" => {
@@ -423,8 +451,33 @@ impl<'a> Fields<'a> {
 struct Conn {
     process: Option<(u32, String)>,
     identity: Option<String>,
-    /// The program's place in `Model::groups`, when the program is known.
+    /// The device it came from, when its client is a WireGuard peer.
+    peer: Option<String>,
+    /// The program's or the device's place in `Model::groups`, when one is known.
     group: Option<u32>,
+}
+
+/// A client the structure view groups by.
+#[derive(Debug, Clone, PartialEq)]
+struct Group {
+    /// What tells it from every other: the label, or for a device `device:` and its name
+    /// (a device may be called what an address or a program is).
+    key: String,
+    /// What its node says.
+    label: String,
+    /// A device: a WireGuard peer, named after it.
+    device: bool,
+}
+
+/// What the UDP flows of one device carried that were forwarded and not intercepted, as
+/// the index's `udp` lines say when each flow has gone quiet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UdpTotal {
+    pub flows: u64,
+    pub packets_out: u64,
+    pub packets_in: u64,
+    pub bytes_out: u64,
+    pub bytes_in: u64,
 }
 
 /// An entry and what is kept beside it to answer quickly.
@@ -441,7 +494,7 @@ struct Slot {
 
 /// What a bare filter term is looked for in.
 fn hay_of(e: &Entry) -> String {
-    let process = e.process.as_deref().unwrap_or_default();
+    let process = e.process.as_deref().or(e.peer.as_deref()).unwrap_or_default();
     let mut hay = String::with_capacity(e.method.len() + e.url.len() + process.len() + 6);
     hay.push_str(&e.method);
     hay.push(' ');
@@ -500,9 +553,19 @@ pub struct Model {
     /// line will have to be told to.
     unnamed: HashMap<u64, Vec<u64>>,
     /// The clients the structure view groups by, in the order they were first seen: a
-    /// program as `Name (pid N)`, anything else by its address without the port.
-    groups: Vec<String>,
+    /// program as `Name (pid N)`, a device by its name, anything else by its address
+    /// without the port.
+    groups: Vec<Group>,
+    /// By their keys.
     group_at: HashMap<String, u32>,
+    /// The devices' tunnel addresses (without a port), as their connections' lines named
+    /// them, each with the device's group: what a connection of a device that has no line
+    /// (plain HTTP) is filed under.
+    peer_at: HashMap<String, u32>,
+    /// What the devices' UDP flows carried, by device, and the `udp` lines that are
+    /// counted in it (by a hash of the line: a line read twice counts once).
+    udp: HashMap<String, UdpTotal>,
+    udp_seen: HashSet<u64>,
     /// The exchanges a `ws` line was seen for: such a line can come before the model has
     /// the exchange.
     ws: HashSet<u64>,
@@ -539,6 +602,9 @@ impl Model {
             unnamed: HashMap::new(),
             groups: Vec::new(),
             group_at: HashMap::new(),
+            peer_at: HashMap::new(),
+            udp: HashMap::new(),
+            udp_seen: HashSet::new(),
             ws: HashSet::new(),
             held: BTreeMap::new(),
             ended: HashSet::new(),
@@ -627,8 +693,32 @@ impl Model {
                 }
             }
             "breakpoint" => self.apply_hold(&line),
+            // A device's UDP that was forwarded: no exchange, never a line of the list; what
+            // it carried is counted for its device.
+            "udp" => self.apply_udp(index_line, &line),
             _ => {}
         }
+    }
+
+    fn apply_udp(&mut self, index_line: &str, line: &Line) {
+        let Some(peer) = line.peer.as_deref() else { return };
+        let mut hash = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(index_line, &mut hash);
+        if !self.udp_seen.insert(std::hash::Hasher::finish(&hash)) {
+            return;
+        }
+        let total = self.udp.entry(peer.to_string()).or_default();
+        total.flows += 1;
+        total.packets_out += line.packets_out.unwrap_or(0);
+        total.packets_in += line.packets_in.unwrap_or(0);
+        total.bytes_out += line.bytes_out.unwrap_or(0);
+        total.bytes_in += line.bytes_in.unwrap_or(0);
+    }
+
+    /// What the UDP flows of device `peer` carried that were forwarded and not read, as far
+    /// as the index says (a flow is said when it has gone quiet).
+    pub fn udp(&self, peer: &str) -> Option<UdpTotal> {
+        self.udp.get(peer).copied()
     }
 
     /// A hold at a breakpoint beginning (`hit`) or ending (`resumed`, `edited`, `aborted`,
@@ -707,15 +797,29 @@ impl Model {
         }
     }
 
-    /// The place of a client in `groups`, made when it is new.
+    /// The place of a client in `groups`, made when it is new: a program or an address.
     fn group(&mut self, label: &str) -> u32 {
-        if let Some(&at) = self.group_at.get(label) {
+        self.group_of(Group { key: label.to_string(), label: label.to_string(), device: false })
+    }
+
+    /// The place of device `name` in `groups`, made when it is new.
+    fn device_group(&mut self, name: &str) -> u32 {
+        self.group_of(Group { key: format!("device:{name}"), label: name.to_string(), device: true })
+    }
+
+    fn group_of(&mut self, group: Group) -> u32 {
+        if let Some(&at) = self.group_at.get(&group.key) {
             return at;
         }
         let at = self.groups.len() as u32;
-        self.groups.push(label.to_string());
-        self.group_at.insert(label.to_string(), at);
+        self.group_at.insert(group.key.clone(), at);
+        self.groups.push(group);
         at
+    }
+
+    /// The device of a group, when it is one.
+    fn device_of(&self, group: u32) -> Option<String> {
+        self.groups.get(group as usize).filter(|group| group.device).map(|group| group.label.clone())
     }
 
     fn apply_entry(&mut self, line: &Line) {
@@ -735,12 +839,13 @@ impl Model {
         let url = if tunnel { host.clone() } else { text(&line.url) };
         let known = line.conn.and_then(|conn| self.conns.get(&conn));
         let process = known.and_then(|conn| conn.process.as_ref());
-        let entry = Entry {
+        let mut entry = Entry {
             seq,
             conn: line.conn,
             client: text(&line.client),
             process: process.map(|(_, name)| name.clone()),
             pid: process.map(|(pid, _)| *pid),
+            peer: None,
             path: if tunnel { host.clone() } else { path_of(&url).to_string() },
             host,
             method: if tunnel { "CONNECT".to_string() } else { text(&line.method) },
@@ -770,10 +875,16 @@ impl Model {
         let (named, group) = (known.is_some(), known.and_then(|conn| conn.group));
         let group = match group {
             Some(group) => group,
-            // One program's connections come from many ports, a phone's too: the address
-            // without its port is what they have in common.
-            None => self.group(address_of(&entry.client)),
+            // A device's connection that has no line of its own: the device whose address
+            // it comes from, once a line has named it.
+            None => match self.peer_at.get(address_of(&entry.client)) {
+                Some(&device) => device,
+                // One program's connections come from many ports, a phone's too: the
+                // address without its port is what they have in common.
+                None => self.group(address_of(&entry.client)),
+            },
         };
+        entry.peer = self.device_of(group);
         if !named
             && at.is_err()
             && let Some(conn) = entry.conn
@@ -793,11 +904,17 @@ impl Model {
     fn apply_conn(&mut self, line: &Line) {
         let Some(id) = line.conn else { return };
         let process = line.process.as_ref().map(|process| (process.pid, process.name.to_string()));
-        let conn = Conn {
-            group: process.as_ref().map(|(pid, name)| self.group(&format!("{name} (pid {pid})"))),
-            process,
-            identity: line.identity.as_ref().map(|identity| identity.to_string()),
+        // A WireGuard peer's line names the device: `{"kind":"wireguard","peer":"iPhone"}`.
+        let peer = line.via.as_ref().and_then(|via| via["peer"].as_str()).map(str::to_string);
+        let group = match (&process, &peer) {
+            (Some((pid, name)), _) => Some(self.group(&format!("{name} (pid {pid})"))),
+            (None, Some(peer)) => Some(self.device_group(peer)),
+            (None, None) => None,
         };
+        if let (Some(device), Some(_), Some(client)) = (group, &peer, line.client.as_deref()) {
+            self.learn_device(address_of(client), device);
+        }
+        let conn = Conn { group, process, identity: line.identity.as_ref().map(|identity| identity.to_string()), peer };
         let seqs: Vec<u64> = match self.conns.get(&id) {
             // Said before.
             Some(known) if *known == conn => return,
@@ -818,9 +935,29 @@ impl Model {
             if let Some(group) = conn.group {
                 slot.group = group;
             }
+            if conn.peer.is_some() {
+                slot.entry.peer = conn.peer.clone();
+            }
             slot.hay = hay_of(&slot.entry);
         }
         self.conns.insert(id, conn);
+        self.version += 1;
+    }
+
+    /// A connection's line said that the device of group `device` has tunnel address
+    /// `address`: what came from that address without a line of its own (plain HTTP) and
+    /// was filed under the address is the device's from now on, and so is what comes.
+    fn learn_device(&mut self, address: &str, device: u32) {
+        if self.peer_at.insert(address.to_string(), device) == Some(device) {
+            return;
+        }
+        let Some(&by_address) = self.group_at.get(address).filter(|at| !self.groups[**at as usize].device) else { return };
+        let name = self.device_of(device);
+        for slot in self.slots.iter_mut().filter(|slot| slot.group == by_address) {
+            slot.group = device;
+            slot.entry.peer = name.clone();
+            slot.hay = hay_of(&slot.entry);
+        }
         self.version += 1;
     }
 
@@ -828,7 +965,7 @@ impl Model {
     /// program it belongs to and what the site was shown for it.
     pub fn connections(&self) -> Vec<(u64, String)> {
         let mut all: Vec<(u64, String)> = self.conns.iter().map(|(id, conn)| {
-            let who = conn.process.as_ref().map_or("unknown program", |(_, name)| name.as_str());
+            let who = conn.process.as_ref().map(|(_, name)| name.as_str()).or(conn.peer.as_deref()).unwrap_or("unknown program");
             (*id, match &conn.identity {
                 Some(identity) => format!("{who} · {identity}"),
                 None => who.to_string(),
@@ -896,16 +1033,16 @@ impl Model {
 
         let mut rows = Vec::new();
         for client in &clients {
-            let label = &self.groups[client.group as usize];
-            let key = format!("client:{label}");
+            let group = &self.groups[client.group as usize];
+            let key = format!("client:{}", group.key);
             let open = !self.closed.contains(&key);
             let count = client.hosts.iter().map(|host| host.seqs.len()).sum();
-            rows.push(Row::Client { key, label: label.clone(), count, open });
+            rows.push(Row::Client { key, label: group.label.clone(), count, open, device: group.device });
             if !open {
                 continue;
             }
             for host in &client.hosts {
-                let key = format!("host:{label}/{}", host.name);
+                let key = format!("host:{}/{}", group.key, host.name);
                 let open = !self.closed.contains(&key);
                 rows.push(Row::Host { key, host: host.name.to_string(), count: host.seqs.len(), open });
                 if open {

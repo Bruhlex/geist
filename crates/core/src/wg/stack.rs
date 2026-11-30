@@ -170,18 +170,77 @@ pub(crate) fn status(shared: &Shared) -> Value {
     json!({"addr": stack.monitor.addr().to_string(), "peers": peers})
 }
 
-/// The control socket's `wireguard` command ([`crate::control`]): the devices of the
-/// running proxy, which knows of a change the moment it is made here — a state file
-/// changed behind its back it would not see.
+/// The control socket's `wireguard` command ([`crate::control`]).
 ///
-/// `peers` lists them, `add` and `remove` change them, and `profile` hands out one
-/// device's profile: **its private key**, which no other answer of the control socket
-/// ever holds.
-pub(crate) fn control(shared: &Shared, asked: &Value) -> Value {
+/// `on` and `off` switch WireGuard on and off for the proxy that runs. The rest are about
+/// the devices of the running endpoint, which knows of a change the moment it is made
+/// here — a state file changed behind its back it would not see: `peers` lists them, `add`
+/// and `remove` change them, and `profile` hands out one device's profile: **its private
+/// key**, which no other answer of the control socket ever holds.
+pub(crate) async fn control(shared: &Arc<Shared>, asked: &Value) -> Value {
+    match asked.get("op").and_then(|op| op.as_str()) {
+        Some("on") => switch_on(shared, asked).await.unwrap_or_else(|why| json!({"ok": false, "error": format!("wireguard: {why}")})),
+        Some("off") => switch_off(shared).await.unwrap_or_else(|why| json!({"ok": false, "error": format!("wireguard: {why}")})),
+        _ => devices(shared, asked),
+    }
+}
+
+/// `on`: binds the endpoint and starts the stack on the proxy that runs, as a start with
+/// `--wireguard` does. One switch at a time, and none while the proxy stops: both take the
+/// lock the stop takes.
+async fn switch_on(shared: &Arc<Shared>, asked: &Value) -> Result<Value, String> {
+    let listen: SocketAddr = match asked.get("listen") {
+        None | Some(Value::Null) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, super::DEFAULT_PORT)),
+        Some(given) => given.as_str().and_then(|given| given.parse().ok()).ok_or_else(|| "\"listen\" must be an address and a port, like 0.0.0.0:51820".to_string())?,
+    };
+    let host = match asked.get("host") {
+        None | Some(Value::Null) => None,
+        Some(given) => {
+            let given = given.as_str().ok_or_else(|| "\"host\" must be a host name or an address".to_string())?;
+            super::check_endpoint_host(given)?;
+            Some(given.to_string())
+        }
+    };
+    let _one_at_a_time = shared.stopping.lock().await;
+    if *shared.stopped.borrow() {
+        return Err("the proxy has stopped".to_string());
+    }
+    if let Some(stack) = shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Err(format!("it is on already, on {} (UDP): switch it off first", stack.monitor.addr()));
+    }
+    let cfg = super::WgConfig { listen, state: shared.wireguard_state.clone(), host: host.clone() };
+    // (Errors name the file and the address; never anything the file holds.)
+    let peers = Peers::load(&cfg.state).map_err(|e| e.to_string())?;
+    let endpoint = Endpoint::bind(&cfg, peers).await.map_err(|e| e.to_string())?;
+    let stack = Arc::new(Stack::start(endpoint, shared.clone(), host));
+    let addr = stack.monitor.addr();
+    let endpoint = stack.endpoint().ok();
+    *shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()) = Some(stack);
+    Ok(json!({
+        "ok": true,
+        "addr": addr.to_string(),
+        "endpoint": endpoint.as_ref().map(|(endpoint, _)| endpoint),
+        "endpoint_chosen": endpoint.as_ref().map(|(_, how)| how),
+        "warning": super::network_warning(addr, shared.local_targets == crate::LocalTargets::Always),
+    }))
+}
+
+/// `off`: resets every connection of every device and closes the endpoint, as a stop of
+/// the proxy does, and the proxy goes on. The devices stay in the state file.
+async fn switch_off(shared: &Arc<Shared>) -> Result<Value, String> {
+    let _one_at_a_time = shared.stopping.lock().await;
+    let stack = shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(stack) = stack else { return Err("it is off already".to_string()) };
+    stack.stop().await;
+    Ok(json!({"ok": true}))
+}
+
+/// `peers`, `add`, `remove` and `profile`.
+fn devices(shared: &Shared, asked: &Value) -> Value {
     let refused = |error: String| json!({"ok": false, "error": format!("wireguard: {error}")});
     let stack = shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(stack) = stack else {
-        return refused("this proxy runs without WireGuard (it was not started with --wireguard)".to_string());
+        return refused("this proxy runs without WireGuard (it was not started with --wireguard, and it was not switched on since)".to_string());
     };
     let peers = stack.monitor.peers();
     let state = peers.path().to_string_lossy().into_owned();
@@ -239,7 +298,7 @@ pub(crate) fn control(shared: &Shared, asked: &Value) -> Value {
                 Err(why) => refused(why),
             }
         }
-        _ => refused("\"op\" must be \"peers\", \"add\", \"remove\" or \"profile\"".to_string()),
+        _ => refused("\"op\" must be \"peers\", \"add\", \"remove\", \"profile\", \"on\" or \"off\"".to_string()),
     }
 }
 
@@ -547,7 +606,11 @@ async fn run(endpoint: Endpoint, net: Arc<Net>, dns: Arc<Dns>, shared: Arc<Share
         inner.device.tx.drain(..).collect()
     };
     driver.flush(out).await;
-    // The flows end with the driver: each writes its line.
+    // The flows end with the driver: each writes its line. The socket is let go of before
+    // the stop is said to be over: whoever binds the port next finds it free.
+    let Driver { mut endpoint, flows, .. } = driver;
+    drop(flows);
+    endpoint.close().await;
 }
 
 #[cfg(test)]

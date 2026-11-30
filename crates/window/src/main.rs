@@ -20,6 +20,10 @@ mod breakpoint_view;
 mod compose;
 mod demo;
 mod detail;
+mod devices_ui;
+#[cfg(test)]
+mod devices_tests;
+mod devices_view;
 mod feed;
 mod find;
 #[cfg(test)]
@@ -211,6 +215,9 @@ fn setup(s: &mut WinState, waker: Waker) {
     s.layout = layout::Layout::load(&default_config_dir());
     s.layout_dir = Some(default_config_dir());
     s.runners = Some(std::sync::Arc::new(actions::system_runner));
+    // What the Devices panel offers as the host devices reach this machine at: its address
+    // on the network with the default route (nothing is sent to find it).
+    s.devices.suggest_host = Some(|| geist_core::wg::default_host().map(|ip| ip.to_string()));
     s.refresh_status();
     // The proxy's rules, and what its breakpoints hold: asked on workers.
     s.read_rules();

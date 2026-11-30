@@ -145,7 +145,8 @@ pub struct Config {
     /// `None`: [`rules::BREAKPOINT_TIMEOUT`].
     pub breakpoint_timeout: Option<Duration>,
     /// WireGuard capture ([`wg`]): a UDP port devices join as WireGuard peers, all their
-    /// traffic then arriving here. `None` for none. Unlike the other ports this one may
+    /// traffic then arriving here. `None` for none (it can still be switched on later,
+    /// through the control socket's `wireguard` `on`). Unlike the other ports this one may
     /// be on the network — a phone cannot reach a loopback address — and whoever opens it
     /// there says so first ([`wg::network_warning`]).
     pub wireguard: Option<wg::WgConfig>,
@@ -298,6 +299,7 @@ impl Proxy {
             holds,
             bridge,
             wireguard: std::sync::Mutex::new(None),
+            wireguard_state: cfg.wireguard.as_ref().map_or_else(|| cfg.ca_dir.join(wg::STATE_FILE), |wireguard| wireguard.state.clone()),
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {

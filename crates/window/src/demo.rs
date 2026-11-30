@@ -24,13 +24,14 @@ use geist_core::{Config, Control, Limits, LocalTargets, Probe, Proxy};
 use crate::compose::draft::{Body, Draft, Identity};
 use crate::compose::store::{Folder, Sent};
 use crate::compose::{Answer, AnswerState, DirectAnswer, List, Popup, Section, Target, curl, now};
+use crate::devices_ui::{Device, Devices, Page, Profile, WgState};
 use crate::find::Place;
 use crate::breakpoint_ui::HeldItem;
 use crate::menu::{Certificate, Extension};
 use crate::rules_ui::{Kind, Preset};
 use crate::model::View;
 use crate::viewers::Viewer;
-use crate::window::{BridgeStatus, Origin, RepeatDialog, Screen, Status, Tab, WinState};
+use crate::window::{BridgeStatus, Origin, RepeatDialog, Screen, Status, Tab, WgStatus, WinState};
 
 pub const SCENES: &[(&str, fn(&mut WinState))] = &[
     // The window's own proxy has just started and nothing has gone through it yet.
@@ -331,6 +332,61 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         ruled_live(s);
         s.select(Some(REWRITTEN));
         s.tab = Tab::Request;
+    }),
+    // Menu, Devices…: WireGuard on for the window's own proxy, three devices, one of which
+    // never shook hands; the UDP the phone sent past the proxy, under it.
+    ("proxy-devices", |s| devices_live(s)),
+    // Off: where devices would reach this Mac, to be changed before it is switched on.
+    ("proxy-devices-off", |s| {
+        own(s);
+        s.devices.host = TextEdit::new("192.168.1.20");
+        s.open_devices();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while s.devices.state == WgState::Unknown && std::time::Instant::now() < deadline {
+            s.pump();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }),
+    // What switching it on opens to the network, said first.
+    ("proxy-devices-warning", |s| {
+        own(s);
+        s.devices.host = TextEdit::new("192.168.1.20");
+        s.devices.state = WgState::Off;
+        s.devices.page = Some(Page::List);
+        s.switch_wireguard_on();
+    }),
+    // A device's code: a real code of an invented profile, made here from keys made here.
+    ("proxy-device-qr", |s| {
+        devices_live(s);
+        let made = s.scene.as_ref().ok_or_else(|| "no scene directory".to_string()).and_then(|tmp| {
+            let peers = geist_core::wg::Peers::load(&tmp.path().join("invented").join("wireguard.json")).map_err(|e| e.to_string())?;
+            peers.add("iPhone").map_err(|e| e.to_string())?;
+            Profile::new(peers.profile("iPhone", "192.168.1.20:51820").ok_or("no profile")?)
+        });
+        match made {
+            Ok(profile) => s.devices.page = Some(Page::Code { name: "iPhone".into(), profile: Some(profile), error: String::new() }),
+            Err(why) => s.status.error = why,
+        }
+    }),
+    // "Add device", with a name the proxy refuses, in its words.
+    ("proxy-device-add", |s| {
+        devices_live(s);
+        let name = "Anna's iPad";
+        s.devices.page = Some(Page::Add { name: TextEdit::new(name), error: geist_core::wg::check_peer_name(name).err().unwrap_or_default(), busy: false });
+    }),
+    ("proxy-device-remove", |s| {
+        devices_live(s);
+        s.devices.page = Some(Page::Remove { name: "Pixel 8".into(), error: String::new(), busy: false });
+    }),
+    // The structure view of a run with devices: each a client named after it, with its
+    // mark; the phone's exchange open, its Overview saying how its client came.
+    ("proxy-structure-peer", |s| {
+        fill_from(s, canned_with_devices);
+        s.view = View::Structure;
+        s.model.toggle("host:Google Chrome (pid 4211)/shop.example.com");
+        s.status.wireguard = Some(WgStatus { addr: "0.0.0.0:51820".into(), devices: 2 });
+        s.select(Some(12));
+        s.tab = Tab::Overview;
     }),
     // A session that is only read: the marks are its own, the rules are nobody's.
     ("proxy-rules-read-only", |s| {
@@ -633,6 +689,46 @@ fn own(s: &mut WinState) {
     }
 }
 
+/// The window's own proxy (a scene's, as [`own`]: on loopback, without WireGuard) beside
+/// the canned session with devices, and the Devices panel as such a proxy fills it when its
+/// WireGuard is on: what it would say is said to the window, nothing is asked.
+fn devices_live(s: &mut WinState) {
+    own(s);
+    let opened = s.scene.as_ref().map(|tmp| tmp.path().join("devices")).ok_or_else(|| io::Error::other("no scene directory")).and_then(|dir| {
+        canned_with_devices(&dir)?;
+        crate::model::Model::open(&dir)
+    });
+    match opened {
+        Ok(model) => s.model = model,
+        Err(e) => return s.status.error = format!("the canned session could not be written: {e}"),
+    }
+    s.status.address = "127.0.0.1:9999".into();
+    s.detail.patient = true;
+    // "Now" is a while after the canned session: the handshakes are that long ago.
+    let now = crate::breakpoint_ui::epoch_ms(&stamp(150_000)).unwrap_or(0);
+    let device = |name: &str, address: &str, ago_ms: Option<u64>, rx: u64, tx: u64| Device {
+        name: name.into(),
+        address: address.into(),
+        last_handshake: ago_ms.map(|ago| stamp(150_000 - ago)),
+        rx,
+        tx,
+    };
+    let list = vec![
+        device("iPhone", "10.77.0.2", Some(124_000), 1_482_113, 9_904_220),
+        device("Pixel 8", "10.77.0.3", Some(41_000), 220_480, 1_310_007),
+        device("iPad", "10.77.0.4", None, 0, 0),
+    ];
+    s.status.wireguard = Some(WgStatus { addr: "0.0.0.0:51820".into(), devices: list.len() });
+    s.devices.now = Some(now);
+    s.devices.state = WgState::On(Devices {
+        addr: "0.0.0.0:51820".into(),
+        endpoint: Some("192.168.1.20:51820".into()),
+        endpoint_chosen: Some("this machine's address on the network with the default route".into()),
+        list,
+    });
+    s.devices.page = Some(Page::List);
+}
+
 /// Marks on the canned session: every colour, bookmarks, and lines struck through.
 fn marked(s: &mut WinState) {
     let marked = marks::update(s.model.dir(), |m| {
@@ -727,9 +823,14 @@ fn show(s: &mut WinState, seq: u64, tab: Tab) {
 /// The canned session in a temporary directory of the scene's own, as a proxy the window
 /// is attached to would be showing it.
 fn fill(s: &mut WinState) {
+    fill_from(s, canned);
+}
+
+/// [`fill`], with the session `write` writes.
+fn fill_from(s: &mut WinState, write: fn(&Path) -> io::Result<()>) {
     let made = tempfile::tempdir().and_then(|tmp| {
         let dir = tmp.path().join("session");
-        canned(&dir)?;
+        write(&dir)?;
         let shown = WinState::of_session(&dir)?;
         Ok((tmp, shown))
     });
@@ -747,6 +848,7 @@ fn fill(s: &mut WinState) {
 }
 
 /// What one canned exchange is: who asked, what for, and how it went.
+#[derive(Clone, Copy)]
 struct Canned {
     conn: Option<u64>,
     client: &'static str,
@@ -771,6 +873,12 @@ const CHROME_SOCKET: &str = "127.0.0.1:52014";
 const CURL: &str = "127.0.0.1:52040";
 const CURL_TLS: &str = "127.0.0.1:52041";
 const PHONE: &str = "192.168.1.23:61002";
+/// The same phone as a device that joined the proxy's WireGuard endpoint, and a second
+/// device: tunnel addresses, as the proxy gives them out.
+const IPHONE: &str = "10.77.0.2:61002";
+const IPHONE_API: &str = "10.77.0.2:61010";
+const IPHONE_PLAIN: &str = "10.77.0.2:61020";
+const PIXEL: &str = "10.77.0.3:40112";
 
 #[rustfmt::skip]
 const EXCHANGES: [Canned; 12] = [
@@ -786,6 +894,17 @@ const EXCHANGES: [Canned; 12] = [
     Canned { conn: Some(4), client: CURL_TLS, method: "POST", url: "https://api.example.org/v1/orders", h1: true, status: 500, content_type: "text/plain", res_bytes: 21, ms: 1_412, at: 7_250 },
     Canned { conn: Some(4), client: CURL_TLS, method: "GET", url: "https://api.example.org/v1/orders/7781", h1: true, status: 0, content_type: "", res_bytes: 0, ms: 30_002, at: 9_100 },
     Canned { conn: Some(5), client: PHONE, method: "GET", url: "https://m.example.com/feed?page=1", h1: false, status: 200, content_type: "application/json", res_bytes: 18_730, ms: 240, at: 11_400 },
+];
+
+/// What the devices did beside what the phone does in the plain canned session: an app's
+/// API, a check for a captive portal in plain HTTP (no connection line is written for
+/// that), and the second device.
+#[rustfmt::skip]
+const DEVICE_EXCHANGES: [Canned; 4] = [
+    Canned { conn: Some(8), client: IPHONE_API, method: "GET", url: "https://api.example.app/v2/session", h1: false, status: 200, content_type: "application/json", res_bytes: 2_210, ms: 96, at: 21_400 },
+    Canned { conn: Some(8), client: IPHONE_API, method: "GET", url: "https://api.example.app/v2/inbox?limit=20", h1: false, status: 200, content_type: "application/json", res_bytes: 9_804, ms: 133, at: 21_520 },
+    Canned { conn: None, client: IPHONE_PLAIN, method: "GET", url: "http://captive.example.net/hotspot-detect.html", h1: true, status: 200, content_type: "text/html", res_bytes: 68, ms: 41, at: 22_010 },
+    Canned { conn: Some(9), client: PIXEL, method: "GET", url: "https://m.example.com/feed?page=1", h1: false, status: 200, content_type: "application/json", res_bytes: 18_730, ms: 212, at: 22_600 },
 ];
 
 /// The body every canned POST sends.
@@ -1005,10 +1124,15 @@ fn frames(c: &Canned, stream: u32, request: &[Header], response: &[Header], body
 }
 
 /// One client connection of the canned session.
+#[derive(Clone, Copy)]
 struct Connection {
     id: u64,
     client: &'static str,
     process: Option<(u32, &'static str)>,
+    /// The device, when the client is a WireGuard peer.
+    peer: Option<&'static str>,
+    /// Read (TLS intercepted), or passed through.
+    intercepted: bool,
     host: &'static str,
     h2: bool,
     /// `mirrored`, `nearest`, `plain`; the profile where there is one; and why.
@@ -1019,12 +1143,21 @@ struct Connection {
 
 #[rustfmt::skip]
 const CONNECTIONS: [Connection; 6] = [
-    Connection { id: 1, client: CHROME, process: Some((4211, "Google Chrome")), host: "shop.example.com", h2: true, identity: ("mirrored", None, ""), at: 0 },
-    Connection { id: 2, client: CHROME_CDN, process: Some((4211, "Google Chrome")), host: "cdn.example.net", h2: true, identity: ("mirrored", None, ""), at: 2_170 },
-    Connection { id: 3, client: CHROME_CAPTCHA, process: Some((4211, "Google Chrome")), host: "geo.captcha.example.org", h2: true, identity: ("nearest", Some("chrome_149"), "the client's ClientHello has an extension the upstream client cannot send"), at: 4_290 },
-    Connection { id: 4, client: CURL_TLS, process: Some((5120, "curl")), host: "api.example.org", h2: false, identity: ("plain", None, "the client is not a browser: it is sent on as it came"), at: 7_240 },
-    Connection { id: 5, client: PHONE, process: None, host: "m.example.com", h2: true, identity: ("nearest", Some("safari_ios_18"), "the client's cipher suite order cannot be mirrored exactly"), at: 11_390 },
-    Connection { id: 6, client: CHROME_SOCKET, process: Some((4211, "Google Chrome")), host: "live.example.com", h2: false, identity: ("mirrored", None, ""), at: 12_040 },
+    Connection { id: 1, client: CHROME, process: Some((4211, "Google Chrome")), peer: None, intercepted: true, host: "shop.example.com", h2: true, identity: ("mirrored", None, ""), at: 0 },
+    Connection { id: 2, client: CHROME_CDN, process: Some((4211, "Google Chrome")), peer: None, intercepted: true, host: "cdn.example.net", h2: true, identity: ("mirrored", None, ""), at: 2_170 },
+    Connection { id: 3, client: CHROME_CAPTCHA, process: Some((4211, "Google Chrome")), peer: None, intercepted: true, host: "geo.captcha.example.org", h2: true, identity: ("nearest", Some("chrome_149"), "the client's ClientHello has an extension the upstream client cannot send"), at: 4_290 },
+    Connection { id: 4, client: CURL_TLS, process: Some((5120, "curl")), peer: None, intercepted: true, host: "api.example.org", h2: false, identity: ("plain", None, "the client is not a browser: it is sent on as it came"), at: 7_240 },
+    Connection { id: 5, client: PHONE, process: None, peer: None, intercepted: true, host: "m.example.com", h2: true, identity: ("nearest", Some("safari_ios_18"), "the client's cipher suite order cannot be mirrored exactly"), at: 11_390 },
+    Connection { id: 6, client: CHROME_SOCKET, process: Some((4211, "Google Chrome")), peer: None, intercepted: true, host: "live.example.com", h2: false, identity: ("mirrored", None, ""), at: 12_040 },
+];
+
+/// The devices' connections beside the phone's own (number 5): the tunnel that is passed
+/// through, the app's API, and the second device.
+#[rustfmt::skip]
+const DEVICE_CONNECTIONS: [Connection; 3] = [
+    Connection { id: 7, client: "10.77.0.2:61003", process: None, peer: Some("iPhone"), intercepted: false, host: "pinned.example.net", h2: false, identity: ("plain", None, "passed through: the host is not intercepted"), at: 11_880 },
+    Connection { id: 8, client: IPHONE_API, process: None, peer: Some("iPhone"), intercepted: true, host: "api.example.app", h2: true, identity: ("nearest", Some("safari_ios_18"), "the client's cipher suite order cannot be mirrored exactly"), at: 21_390 },
+    Connection { id: 9, client: PIXEL, process: None, peer: Some("Pixel 8"), intercepted: true, host: "m.example.com", h2: true, identity: ("nearest", Some("chrome_149"), "the client's ClientHello has an extension the upstream client cannot send"), at: 22_590 },
 ];
 
 const JA3_HASH: &str = "0f3b6ad1e4f1c0d6a2b1c7e9d8f4a3b2";
@@ -1041,12 +1174,25 @@ impl Connection {
         }
     }
 
-    /// Its line of the index.
+    /// Its line of the index. Only a device's says how its client came.
     fn line(&self) -> Value {
-        json!({"kind": "conn", "conn": self.id, "client": self.client,
+        let mut line = json!({"kind": "conn", "conn": self.id, "client": self.client,
             "process": self.process.map(|(pid, name)| json!({"pid": pid, "name": name, "path": format!("/Applications/{name}.app/Contents/MacOS/{name}")})),
             "host": self.host, "ja3": JA3_HASH, "ja4": JA4,
-            "h2": self.h2.then_some(H2_FINGERPRINT), "identity": self.identity(), "file": format!("tls/{:06}.txt", self.id)})
+            "h2": self.h2.then_some(H2_FINGERPRINT), "identity": self.identity(), "file": format!("tls/{:06}.txt", self.id)});
+        if self.peer.is_some() {
+            line["via"] = self.via();
+        }
+        line
+    }
+
+    /// How its client came: a word, or for a device the device.
+    fn via(&self) -> Value {
+        match self.peer {
+            Some(peer) => json!({"kind": "wireguard", "peer": peer}),
+            None if self.process.is_some() => "connect".into(),
+            None => "socks5".into(),
+        }
     }
 
     /// `raw/conn/NNNNNN.json`: a ClientHello as a browser sends one, taken apart. The
@@ -1083,8 +1229,8 @@ impl Connection {
             "client": self.client,
             "process": self.process.map(|(pid, name)| json!({"pid": pid, "name": name, "path": format!("/Applications/{name}.app/Contents/MacOS/{name}")})),
             "target": format!("{}:443", self.host),
-            "via": if self.process.is_some() { "connect" } else { "socks5" },
-            "intercepted": true,
+            "via": self.via(),
+            "intercepted": self.intercepted,
             "alpn": alpn,
             "client_hello": {
                 "raw": BASE64.encode(b"invented: a canned session has no handshake behind it"),
@@ -1133,6 +1279,11 @@ impl Connection {
             tls(2, "certificate", json!({"dir": "out", "count": 1, "leaf_bytes": 612})),
             tls(4, "finished", json!({"version": 772, "cipher_suite": 4865, "alpn": alpn})),
         ];
+        // Passed through: the proxy read the hello and nothing after it.
+        if !self.intercepted {
+            events.truncate(1);
+            return events;
+        }
         if self.h2 {
             let frame = |after: u64, dir: &str, kind: &str, flags: &[&str], length: usize, more: Value| {
                 let mut line = json!({"t": stamp(at + after), "kind": "h2", "dir": dir, "stream": 0, "type": kind, "flags": flags, "length": length});
@@ -1172,13 +1323,31 @@ fn socket_frames() -> Vec<(u64, bool, &'static str, Vec<u8>)> {
 
 /// Writes the canned session into `dir`, which must not hold anything yet.
 pub fn canned(dir: &Path) -> io::Result<()> {
+    canned_as(dir, false)
+}
+
+/// The canned session as a proxy with WireGuard records it: the phone is a device that
+/// joined the tunnel ("iPhone", at 10.77.0.2) and did more, a second device ("Pixel 8")
+/// is there, and both sent UDP that was forwarded unread. Into `dir`, which must not hold
+/// anything yet.
+pub fn canned_with_devices(dir: &Path) -> io::Result<()> {
+    canned_as(dir, true)
+}
+
+fn canned_as(dir: &Path, devices: bool) -> io::Result<()> {
     let session = Session::create(dir)?;
+    let device = |client: &'static str| if devices && client == PHONE { IPHONE } else { client };
+    let connections: Vec<Connection> = CONNECTIONS
+        .iter()
+        .map(|conn| if devices && conn.client == PHONE { Connection { client: IPHONE, peer: Some("iPhone"), ..*conn } } else { *conn })
+        .chain(DEVICE_CONNECTIONS.iter().copied().filter(|_| devices))
+        .collect();
     // Lines the core writes from where a scene cannot reach, each with its moment: who the
     // connections belong to (two programs on this machine, and a phone the proxy cannot
     // look into), and the WebSocket's opening and end.
-    let mut extra: Vec<(u64, Value)> = CONNECTIONS.iter().map(|conn| (conn.at, conn.line())).collect();
+    let mut extra: Vec<(u64, Value)> = connections.iter().map(|conn| (conn.at, conn.line())).collect();
     // The event log of every connection, and the next stream of each.
-    let mut events: HashMap<u64, Vec<(u64, Value)>> = CONNECTIONS.iter().map(|conn| (conn.id, conn.opening())).collect();
+    let mut events: HashMap<u64, Vec<(u64, Value)>> = connections.iter().map(|conn| (conn.id, conn.opening())).collect();
     let mut streams: HashMap<u64, u32> = HashMap::new();
     let mut stream = |conn: Option<u64>, h1: bool| {
         let next = streams.entry(conn.filter(|_| !h1)?).or_insert(1);
@@ -1191,34 +1360,17 @@ pub fn canned(dir: &Path) -> io::Result<()> {
     // not change with the clock.
     let mut times: Vec<(u64, Option<u64>, Option<[f64; 4]>)> = Vec::new();
     for c in &EXCHANGES {
-        let at = stream(c.conn, c.h1);
-        let asked = meta(c.client, c.conn, at, c.method, c.url, c.h1);
-        let request = asked.req_headers.clone();
-        let mut x = session.begin(asked)?;
-        if c.method == "POST" {
-            x.request_body(POSTED)?;
-        }
-        let (headers, body) = if c.status == 0 { (Vec::new(), Vec::new()) } else { answer(c) };
-        if let (Some(conn), Some(at)) = (c.conn, at) {
-            frames(c, at, &request, &headers, body.len(), events.entry(conn).or_default());
-        }
-        if c.status == 0 {
-            x.finish(Outcome::Failed("upstream: connection reset by peer".into()))?;
-        } else {
-            x.identity(if c.h1 { "plain" } else { "mirrored" });
-            x.response_head(c.status, headers);
-            x.response_body(&body)?;
-            x.finish(Outcome::Complete)?;
-        }
-        times.push((c.at, Some(c.ms), Some(spent(c))));
+        let c = Canned { client: device(c.client), ..*c };
+        exchange(&session, &c, stream(c.conn, c.h1), &mut events)?;
+        times.push((c.at, Some(c.ms), Some(spent(&c))));
     }
     // A connection that is passed through unread, a WebSocket, and an exchange in flight.
     session.tunnel(TunnelRecord {
-        client: "192.168.1.23:61003".into(),
+        client: if devices { "10.77.0.2:61003" } else { "192.168.1.23:61003" }.into(),
         host: "pinned.example.net".into(),
         reason: "passthrough".into(),
         via: None,
-        conn: None,
+        conn: devices.then_some(7),
         up_bytes: 2_148,
         down_bytes: 317_440,
         ms: 12_400,
@@ -1253,12 +1405,25 @@ pub fn canned(dir: &Path) -> io::Result<()> {
     // It never ends: not finished, and not dropped either (which would end it).
     std::mem::forget(session.begin(asked)?);
     times.push((21_000, None, None));
+    // What the devices did besides, and the UDP they sent that was forwarded unread.
+    for c in DEVICE_EXCHANGES.iter().filter(|_| devices) {
+        exchange(&session, c, stream(c.conn, c.h1), &mut events)?;
+        times.push((c.at, Some(c.ms), Some(spent(c))));
+    }
+    if devices {
+        let udp = |began: u64, peer: &str, dst: &str, [packets_out, packets_in, bytes_out, bytes_in]: [u64; 4]| {
+            json!({"kind": "udp", "t": stamp(began), "peer": peer, "dst": dst, "packets_out": packets_out, "packets_in": packets_in, "bytes_out": bytes_out, "bytes_in": bytes_in})
+        };
+        extra.push((44_000, udp(11_420, "iPhone", "203.0.113.50:443", [412, 388, 61_204, 402_118])));
+        extra.push((52_000, udp(21_410, "iPhone", "203.0.113.60:3478", [6, 6, 120, 240])));
+        extra.push((53_000, udp(22_605, "Pixel 8", "203.0.113.50:443", [37, 41, 5_230, 48_996])));
+    }
     drop(session);
 
     // What the proxy keeps of each connection: its record, the record as text, its events.
     std::fs::create_dir_all(dir.join("raw/conn"))?;
     std::fs::create_dir_all(dir.join("tls"))?;
-    for conn in &CONNECTIONS {
+    for conn in &connections {
         let record = conn.record();
         std::fs::write(dir.join(format!("raw/conn/{:06}.json", conn.id)), serde_json::to_vec_pretty(&record).map_err(io::Error::other)?)?;
         std::fs::write(dir.join(format!("tls/{:06}.txt", conn.id)), render::connection_text(&record))?;
@@ -1268,6 +1433,29 @@ pub fn canned(dir: &Path) -> io::Result<()> {
         std::fs::write(dir.join(format!("raw/conn/{:06}.events.jsonl", conn.id)), log)?;
     }
     restamp(dir, &times, &extra)
+}
+
+/// One canned exchange, from its beginning to its end; `at` is its stream, on HTTP/2.
+fn exchange(session: &std::sync::Arc<Session>, c: &Canned, at: Option<u32>, events: &mut HashMap<u64, Vec<(u64, Value)>>) -> io::Result<()> {
+    let asked = meta(c.client, c.conn, at, c.method, c.url, c.h1);
+    let request = asked.req_headers.clone();
+    let mut x = session.begin(asked)?;
+    if c.method == "POST" {
+        x.request_body(POSTED)?;
+    }
+    let (headers, body) = if c.status == 0 { (Vec::new(), Vec::new()) } else { answer(c) };
+    if let (Some(conn), Some(at)) = (c.conn, at) {
+        frames(c, at, &request, &headers, body.len(), events.entry(conn).or_default());
+    }
+    if c.status == 0 {
+        x.finish(Outcome::Failed("upstream: connection reset by peer".into()))?;
+    } else {
+        x.identity(if c.h1 { "plain" } else { "mirrored" });
+        x.response_head(c.status, headers);
+        x.response_body(&body)?;
+        x.finish(Outcome::Complete)?;
+    }
+    Ok(())
 }
 
 /// Writes the index again with scripted times in place of the clock's, and with the lines

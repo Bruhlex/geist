@@ -82,8 +82,12 @@ pub(crate) struct Shared {
     /// The bridge to the Chrome extension, when this run has one.
     pub bridge: Option<Arc<crate::bridge::Bridge>>,
     /// The WireGuard endpoint and the network stack behind it, when this run has them,
-    /// until the proxy stops.
+    /// until the proxy stops or WireGuard is switched off.
     pub wireguard: Mutex<Option<Arc<crate::wg::Stack>>>,
+    /// The WireGuard state file this run uses: the one it was started with, else
+    /// `wireguard.json` in the configuration directory. Where WireGuard switched on through
+    /// the control socket keeps its devices.
+    pub wireguard_state: std::path::PathBuf,
 }
 
 impl Shared {

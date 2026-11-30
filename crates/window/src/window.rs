@@ -145,6 +145,8 @@ pub struct Status {
     pub api: Option<String>,
     /// The proxy's bridge to the Chrome extension, when it has one.
     pub bridge: Option<BridgeStatus>,
+    /// The proxy's WireGuard endpoint, when it is on.
+    pub wireguard: Option<WgStatus>,
     /// Whether the system's proxy settings point at the proxy: what the proxy's `status`
     /// says, or the state saved in the window's own config directory.
     pub system_proxy: bool,
@@ -163,6 +165,35 @@ pub struct BridgeStatus {
     pub connected: bool,
     /// `Chrome 149`, as the extension says.
     pub browser: Option<String>,
+}
+
+/// What the proxy's `status` says of its WireGuard endpoint when it is on: never a key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WgStatus {
+    /// `0.0.0.0:51820`.
+    pub addr: String,
+    /// How many devices may join.
+    pub devices: usize,
+}
+
+impl WgStatus {
+    /// From `status`'s `wireguard`; `None` when it is off (or the proxy does not say).
+    pub fn of(said: &serde_json::Value) -> Option<WgStatus> {
+        said.is_object().then(|| WgStatus { addr: said["addr"].as_str().unwrap_or_default().to_string(), devices: said["peers"].as_array().map_or(0, Vec::len) })
+    }
+
+    /// The toolbar's chip: `WireGuard · 2 devices`.
+    pub fn chip(&self) -> String {
+        format!("WireGuard · {} device{}", self.devices, if self.devices == 1 { "" } else { "s" })
+    }
+
+    /// The status line's: `WireGuard :51820`.
+    pub fn line(&self) -> String {
+        match self.addr.parse::<SocketAddr>() {
+            Ok(addr) => format!("WireGuard :{}", addr.port()),
+            Err(_) => format!("WireGuard {}", self.addr),
+        }
+    }
 }
 
 /// What the recording light says.
@@ -233,6 +264,8 @@ pub struct WinState {
     pub certificate: Option<Certificate>,
     /// "Chrome extension…" is open.
     pub extension: Option<Extension>,
+    /// "Devices…": WireGuard and the devices that join through it, and the panel of them.
+    pub devices: crate::devices_ui::DevicesUi,
     /// The proxy's rules as it last reported them, and the panel that shows a list of them.
     pub rules: crate::rules_ui::RulesUi,
     /// What the proxy's breakpoints hold, and the panes in which that is changed.
@@ -303,6 +336,7 @@ impl Default for WinState {
             find: None,
             certificate: None,
             extension: None,
+            devices: Default::default(),
             rules: Default::default(),
             held: Default::default(),
             bridge_read: 0.0,
@@ -397,8 +431,9 @@ impl WinState {
         }
         let said = asked.and_then(Result::ok).filter(|said| said["ok"] == true);
         if said.is_none() {
-            // Asked and not answered: nothing is known of a bridge.
+            // Asked and not answered: nothing is known of a bridge, or of WireGuard.
             self.status.bridge = None;
+            self.status.wireguard = None;
         }
         self.apply_status(said.as_ref());
     }
@@ -440,9 +475,10 @@ impl WinState {
                     connected: bridge["connected"] == true,
                     browser: bridge["browser"].as_str().map(str::to_string),
                 });
+                self.status.wireguard = WgStatus::of(&said["wireguard"]);
             }
-            // Without a proxy to ask there is no bridge either.
-            None if self.proxy().is_none() => self.status.bridge = None,
+            // Without a proxy to ask there is no bridge either, and no WireGuard.
+            None if self.proxy().is_none() => (self.status.bridge, self.status.wireguard) = (None, None),
             // A proxy that is being asked on a worker: what it said last stands until it
             // has answered ([`WinState::refresh_status_soon`]).
             None => {}
@@ -568,6 +604,8 @@ impl WinState {
         // What was found was found in the session that was shown.
         self.find = None;
         self.certificate = None;
+        // The devices are another proxy's now, or nobody's.
+        self.devices.forget();
         // The rules and what is held are another proxy's now, or nobody's.
         self.rules = Default::default();
         self.held = Default::default();
@@ -932,6 +970,12 @@ impl WinState {
             feed::apply(&mut self.model, event);
             changed = true;
         }
+        // A proxy that has stopped listens for no device.
+        if self.model.stopped() && self.status.wireguard.is_some() {
+            self.status.wireguard = None;
+            self.devices.state = crate::devices_ui::WgState::Unknown;
+            changed = true;
+        }
         // A hold began or ended: the proxy is asked what it holds now.
         self.follow_holds();
         let done = self.take_done();
@@ -945,7 +989,7 @@ impl WinState {
     /// brings back the draft that was closed last (both). True when the key was one of these.
     pub fn shortcut(&mut self, event: &KeyEvent) -> bool {
         let mods = event.mods;
-        if !mods.cmd || mods.alt || self.repeat_dialog.is_some() || self.certificate.is_some() {
+        if !mods.cmd || mods.alt || self.repeat_dialog.is_some() || self.certificate.is_some() || self.devices.page.is_some() {
             return false;
         }
         // Over a rule that is being edited, `mod+enter` saves it and nothing else is asked.
@@ -1154,6 +1198,13 @@ pub fn poll(s: &mut WinState, clock: f64, tx: &mut Tx) -> bool {
         s.refresh_status_soon();
         tx.wake_after(std::time::Duration::from_secs(2));
     }
+    // The devices and how WireGuard stands change without the window's doing (a handshake,
+    // traffic, the command line): asked now and then while the panel is open. On a worker.
+    if s.devices.page.is_some() && s.proxy().is_some() && clock - s.devices.read_at >= 2.0 {
+        s.devices.read_at = clock;
+        s.read_devices();
+        tx.wake_after(std::time::Duration::from_secs(2));
+    }
     // The rules are the command line's to change too: the proxy is asked for them now and
     // then while they are on show, more often while a list of them is open. On a worker.
     if s.proxy().is_some() && (s.rules.panel.is_some() || s.screen == Screen::Traffic) {
@@ -1202,7 +1253,7 @@ pub fn shortcut(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn on_key(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
     // The arrows are the list's, and the list is not in sight in Compose.
-    if s.screen != Screen::Traffic || s.repeat_dialog.is_some() || s.rules.panel.is_some() || !s.key(event) {
+    if s.screen != Screen::Traffic || s.repeat_dialog.is_some() || s.rules.panel.is_some() || s.devices.page.is_some() || !s.key(event) {
         return false;
     }
     let [offset, viewport] = s.scroll.get();
@@ -1255,6 +1306,9 @@ pub fn view(s: &WinState, _: &mut Cx<WinState>) -> El {
     }
     if let Some(panel) = &s.extension {
         layer.push(crate::menu::extension_panel(&ui, panel, s));
+    }
+    if let Some(page) = &s.devices.page {
+        layer.push(crate::devices_view::panel(s, &ui, page));
     }
     if let Some(panel) = &s.rules.panel {
         layer.push(crate::rules_view::panel(s, &ui, panel));
@@ -1335,6 +1389,12 @@ fn state_chips(s: &WinState, ui: &Ui) -> El {
             .hover(theme::ink().alpha(0.05)).cursor(Cursor::Pointer)
             .help(if bridge.connected { "The Chrome extension is connected. Press for how it is set up" } else { "No Chrome extension is connected. Press for how to connect one" })
             .on_press(|s: &mut WinState| s.open_extension()));
+    }
+    if let Some(wireguard) = &s.status.wireguard {
+        chips = chips.child(parts::status_chip(ui, Some(ui.accent_green), &wireguard.chip()).key("toolbar-wireguard").role("button").label("Devices")
+            .hover(theme::ink().alpha(0.05)).cursor(Cursor::Pointer)
+            .help(format!("WireGuard listens on {} (UDP) for devices. Press for the devices and their codes", wireguard.addr))
+            .on_press(|s: &mut WinState| s.open_devices()));
     }
     // On the Traffic page the rules bar says what is held; here it is said where it is seen.
     let held = s.held_count();
@@ -1460,6 +1520,12 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         None => String::new(),
     };
     let extension = menu_item(ui, "Chrome extension…", &extension, true).on_press(|s: &mut WinState| s.open_extension());
+    let devices = match &s.status.wireguard {
+        Some(wireguard) => format!("on · {}", wireguard.devices),
+        None if live => "WireGuard off".to_string(),
+        None => String::new(),
+    };
+    let devices = menu_item(ui, "Devices…", &devices, true).key("menu-devices").on_press(|s: &mut WinState| s.open_devices());
     let reopen = menu_item(ui, "Reopen closed draft", "⇧⌘T", !s.compose.closed.is_empty()).on_press(|s: &mut WinState| {
         s.menu = false;
         if s.compose.reopen_closed() {
@@ -1490,6 +1556,7 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         .child(system)
         .child(certificate)
         .child(extension)
+        .child(devices)
         .child(rule())
         .child(placement)
         .child(reset)
@@ -1623,6 +1690,9 @@ fn status_line(s: &WinState, ui: &Rc<Ui>) -> El {
             .cursor(Cursor::Pointer).role("button").label("Copy the session's path").help("Copy the session's path")
             .on_press_tx(move |_: &mut WinState, tx: &mut Tx| tx.copy(dir.to_string_lossy().into_owned()))
             .child(small(name, ui.text_muted)));
+    }
+    if let Some(wireguard) = &s.status.wireguard {
+        line = line.child(small(wireguard.line(), ui.text_muted).key("status-wireguard").help(format!("WireGuard listens on {} (UDP)", wireguard.addr)));
     }
     let (system, ink) = match (s.system_busy, s.status.system_proxy) {
         (true, _) => ("System proxy switching…", ui.text_muted),

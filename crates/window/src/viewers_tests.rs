@@ -562,3 +562,48 @@ fn a_page_is_built_once_and_again_when_its_files_change() {
     let gone = pane.page(Path::new("/nonexistent/session"), 1, None, Tab::Overview);
     assert!(matches!(gone, Loaded::Ready(page) if matches!(&page.content, Content::Nothing(_))));
 }
+
+/// A device's exchange says in Overview that its client came through WireGuard, and which
+/// device it is; so does a tunnel of a device, which is a line of the index and the
+/// connection's record. A program's exchange says nothing of the kind.
+#[test]
+fn a_devices_exchange_says_it_came_through_wireguard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("session");
+    demo::canned_with_devices(&dir).unwrap();
+    let reader = Session::open(&dir).unwrap();
+    let view = ViewState::default();
+    let rows = |seq: u64, conn: Option<u64>| {
+        let page = viewers::page(&reader, seq, conn, Tab::Overview, &view);
+        let Content::Table(groups) = page.content else { panic!("{:?}", page.content) };
+        groups
+    };
+    // The phone's feed, on connection 5.
+    let groups = rows(12, Some(5));
+    let client = groups.iter().find(|group| group.title == "Client").unwrap();
+    let via = client.rows.iter().find(|row| row[0] == "Via").unwrap_or_else(|| panic!("no Via in {:?}", client.rows));
+    assert_eq!(via[1], "WireGuard (iPhone)", "{via:?}");
+    assert_eq!(client.rows[0][1], "10.77.0.2:61002");
+    // No program of this machine to look for: it is said so, not "not known".
+    let process = client.rows.iter().find(|row| row[0] == "Process").unwrap();
+    assert!(process[1].contains("device") && !process[1].contains("not known"), "{process:?}");
+
+    // A program's exchange has no such line.
+    let groups = rows(4, Some(1));
+    assert!(groups.iter().flat_map(|group| &group.rows).all(|row| row[0] != "Via"), "{groups:?}");
+
+    // The device's tunnel, passed through.
+    let groups = rows(13, Some(7));
+    let tunnel = &groups[0].rows;
+    assert!(tunnel.iter().any(|row| row[0] == "Via" && row[1] == "WireGuard (iPhone)"), "{tunnel:?}");
+}
+
+/// How a client came, in words: a word as it is, a device by its name.
+#[test]
+fn via_is_said_whether_it_is_a_word_or_a_device() {
+    assert_eq!(viewers::via_label(&json!({"kind": "wireguard", "peer": "iPhone"})), Some("WireGuard (iPhone)".to_string()));
+    assert_eq!(viewers::via_label(&json!({"kind": "tunnelbroker", "peer": "x"})), Some("tunnelbroker (x)".to_string()));
+    assert_eq!(viewers::via_label(&json!("socks5")), Some("socks5".to_string()));
+    assert_eq!(viewers::via_label(&json!(null)), None);
+    assert_eq!(viewers::via_label(&json!({"kind": "wireguard"})), None);
+}

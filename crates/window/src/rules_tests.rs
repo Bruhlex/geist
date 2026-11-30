@@ -35,6 +35,12 @@ pub(crate) struct Tap {
 
 impl Tap {
     pub(crate) fn start(proxy: &Path, at: &Path) -> Tap {
+        Tap::answering(proxy, at, |_| None)
+    }
+
+    /// A tap that answers a command itself, with what `instead` says, rather than hand it
+    /// on: the proxy never sees it. Every line is kept all the same.
+    pub(crate) fn answering(proxy: &Path, at: &Path, instead: fn(&Value) -> Option<Value>) -> Tap {
         let listener = UnixListener::bind(at).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (log, proxy) = (seen.clone(), proxy.to_path_buf());
@@ -42,10 +48,15 @@ impl Tap {
             for client in listener.incoming() {
                 let (Ok(client), Ok(server)) = (client, UnixStream::connect(&proxy)) else { return };
                 let (asked, mut hand_on, log) = (BufReader::new(client.try_clone().unwrap()), server.try_clone().unwrap(), log.clone());
+                let mut answer = client.try_clone().unwrap();
                 std::thread::spawn(move || {
                     for line in asked.lines() {
                         let Ok(line) = line else { break };
                         log.lock().unwrap().push(line.clone());
+                        if let Some(said) = serde_json::from_str::<Value>(&line).ok().as_ref().and_then(instead) {
+                            let _ = answer.write_all(format!("{said}\n").as_bytes());
+                            continue;
+                        }
                         if hand_on.write_all(format!("{line}\n").as_bytes()).is_err() {
                             break;
                         }

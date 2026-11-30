@@ -106,6 +106,11 @@ pub enum Done {
     Held { control: PathBuf, result: Result<Vec<crate::breakpoint_ui::HeldItem>, String> },
     /// The proxy on `control` was asked to let hold `id` go on, or to abort it.
     LetGo { control: PathBuf, id: u64, result: Result<(), String> },
+    /// The proxy on `control` was asked how its WireGuard stands, or to change it.
+    Wireguard { control: PathBuf, asked: crate::devices_ui::Asked, result: Result<Value, String> },
+    /// The proxy on `control` was asked for the profile of device `name`. **The device's
+    /// private key**: taken by the page of its code, or overwritten at once.
+    Profile { control: PathBuf, name: String, result: Result<String, String> },
 }
 
 /// What the proxy's bridge said of a request Chrome made.
@@ -629,6 +634,8 @@ impl WinState {
                 Done::Rules { control, rules, refused, set } => self.rules_arrived(&control, rules, refused, set),
                 Done::Held { control, result } => self.held_arrived(&control, result),
                 Done::LetGo { control, id, result } => self.let_go_answered(&control, id, result),
+                Done::Wireguard { control, asked, result } => self.wireguard_answered(&control, asked, result),
+                Done::Profile { control, name, result } => self.profile_arrived(&control, &name, result),
                 Done::Launched { result, then } => {
                     let adopted = result.and_then(|launched| self.adopt(launched));
                     match (adopted, then) {

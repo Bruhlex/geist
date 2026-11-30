@@ -259,16 +259,20 @@ pub fn find_panel(ui: &Rc<Ui>, find: &Find) -> El {
         .child(el().w_full().grow(1.0).min_h(0.0).fill(ui.bg_primary).child(body))
 }
 
-/// A client or a host of the structure view: a line that folds what is under it.
-fn node(ui: &Ui, key: &str, label: &str, count: usize, open: bool, depth: u8) -> El {
+/// A client or a host of the structure view: a line that folds what is under it. A client
+/// that is a device (a WireGuard peer) has the device's mark before its name.
+fn node(ui: &Ui, key: &str, label: &str, count: usize, open: bool, depth: u8, device: bool) -> El {
     let toggle = key.to_string();
-    row().w_full().h(ROW_H).pl(indent(depth)).pr(TAIL_W).gap(6.0).center_y()
+    let mut line = row().w_full().h(ROW_H).pl(indent(depth)).pr(TAIL_W).gap(6.0).center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], ui.border.alpha(0.6))
         .fill(if depth == 0 { ui.bg_secondary } else { Color::TRANSPARENT })
         .cursor(Cursor::Pointer).hover(theme::ink().alpha(0.04))
         .on_press(move |s: &mut WinState| s.model.toggle(&toggle))
-        .child(el().w(STAR_W + 2.0).center().child(icon(if open { &parts::CHEVRON_DOWN } else { &parts::CHEVRON_RIGHT }, 12.0).color(ui.text_muted)))
-        .child(text(label.to_string()).font(if depth == 0 { theme::label_strong() } else { theme::data() }).color(if depth == 0 { ui.text_primary } else { ui.text_secondary }).truncate().grow(1.0).min_w(0.0))
+        .child(el().w(STAR_W + 2.0).center().child(icon(if open { &parts::CHEVRON_DOWN } else { &parts::CHEVRON_RIGHT }, 12.0).color(ui.text_muted)));
+    if device {
+        line = line.help(format!("{label}: a device that joined through WireGuard")).child(icon(&parts::DEVICE, 13.0).color(ui.text_secondary));
+    }
+    line.child(text(label.to_string()).font(if depth == 0 { theme::label_strong() } else { theme::data() }).color(if depth == 0 { ui.text_primary } else { ui.text_secondary }).truncate().grow(1.0).min_w(0.0))
         .child(el().h(16.0).px(6.0).center().radius(8.0).fill(theme::ink().alpha(0.06)).child(text(count.to_string()).font(theme::data_small()).color(ui.text_muted)))
 }
 
@@ -370,7 +374,8 @@ fn exchange(s: &WinState, ui: &Ui, e: &Entry, depth: u8, shown: &[(Col, f32)]) -
             Col::Size => number(if e.in_flight { String::new() } else { size_label(e.res_bytes) }),
             Col::Sent => number(if e.req_bytes == 0 { String::new() } else { size_label(e.req_bytes) }),
             Col::Via => quiet(if e.ws { "ws".to_string() } else if e.proto == "tunnel" { String::new() } else { e.proto_short().to_string() }),
-            Col::Client => quiet(e.process.clone().unwrap_or_else(|| e.client.clone())),
+            // The program, else the device, else the address.
+            Col::Client => quiet(e.process.clone().or_else(|| e.peer.clone()).unwrap_or_else(|| e.client.clone())),
             Col::Identity => quiet(e.identity.clone()),
         };
         cells = cells.child(cell(col, width).child(inner));
@@ -421,8 +426,8 @@ fn exchange(s: &WinState, ui: &Ui, e: &Entry, depth: u8, shown: &[(Col, f32)]) -
 /// One line of the list.
 fn line(s: &WinState, ui: &Ui, r: &Row, shown: &[(Col, f32)]) -> El {
     match r {
-        Row::Client { key, label, count, open } => node(ui, key, label, *count, *open, 0),
-        Row::Host { key, host, count, open } => node(ui, key, host, *count, *open, 1),
+        Row::Client { key, label, count, open, device } => node(ui, key, label, *count, *open, 0, *device),
+        Row::Host { key, host, count, open } => node(ui, key, host, *count, *open, 1, false),
         Row::Entry { seq, depth } => s.model.entry(*seq).map_or_else(el, |e| exchange(s, ui, e, *depth, shown)),
     }
 }

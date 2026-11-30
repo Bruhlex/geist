@@ -541,6 +541,27 @@ fn index_line(reader: &SessionReader, seq: u64) -> Option<Value> {
     String::from_utf8_lossy(&index).lines().rev().filter(|line| line.starts_with(&begins)).find_map(|line| serde_json::from_str(line).ok())
 }
 
+/// How a client came, in words: a word as the record has it (`socks5`, or a tunnel's
+/// upstream proxy), and a device by its name: `{"kind":"wireguard","peer":"iPhone"}` is
+/// `WireGuard (iPhone)`. `None` for nothing that says it.
+pub fn via_label(via: &Value) -> Option<String> {
+    if let Some(word) = via.as_str() {
+        return Some(word.to_string());
+    }
+    let peer = via["peer"].as_str()?;
+    Some(match via["kind"].as_str() {
+        Some("wireguard") => format!("WireGuard ({peer})"),
+        Some(kind) => format!("{kind} ({peer})"),
+        None => peer.to_string(),
+    })
+}
+
+/// The device a client connection came from, in words (`WireGuard (iPhone)`), when its
+/// record names one.
+fn device_of(record: Option<&Value>) -> Option<String> {
+    record.map(|record| &record["via"]).filter(|via| via["peer"].is_string()).and_then(via_label)
+}
+
 /// The record of a client connection, `raw/conn/NNNNNN.json`.
 fn connection(reader: &SessionReader, conn: Option<u64>) -> Option<Value> {
     serde_json::from_str(&reader.connection_json(conn?).ok()?).ok()
@@ -555,7 +576,7 @@ pub fn page(reader: &SessionReader, seq: u64, conn: Option<u64>, tab: Tab, view:
     }
     let raw = match raw {
         Ok(raw) => raw,
-        Err(e) => return unread(reader, seq, tab, &e),
+        Err(e) => return unread(reader, seq, conn, tab, &e),
     };
     match tab {
         Tab::Overview => overview(reader, &raw, &view.rules),
@@ -570,7 +591,7 @@ pub fn page(reader: &SessionReader, seq: u64, conn: Option<u64>, tab: Tab, view:
 }
 
 /// What has no `raw/NNNNNN.json`: a tunnel, which is a line of the index and nothing else.
-fn unread(reader: &SessionReader, seq: u64, tab: Tab, why: &std::io::Error) -> Page {
+fn unread(reader: &SessionReader, seq: u64, conn: Option<u64>, tab: Tab, why: &std::io::Error) -> Page {
     let Some(line) = index_line(reader, seq).filter(|line| line["kind"] == "tunnel") else {
         return Page::nothing(format!("Exchange {seq} cannot be read: raw/{seq:06}.json: {why}"));
     };
@@ -579,9 +600,16 @@ fn unread(reader: &SessionReader, seq: u64, tab: Tab, why: &std::io::Error) -> P
     }
     let text = |key: &str| line[key].as_str().unwrap_or_default().to_string();
     let bytes = |key: &str| size_label(line[key].as_u64().unwrap_or(0));
-    let mut rows = vec![row("Host", text("host")), row("Client", text("client")), row("Why it was not read", text("reason"))];
-    if let Some(via) = line["via"].as_str() {
-        rows.push(row("Via", via));
+    let mut rows = vec![row("Host", text("host")), row("Client", text("client"))];
+    // A device's tunnel: its connection's record says which device.
+    let record = connection(reader, line["conn"].as_u64().or(conn));
+    if let Some(device) = device_of(record.as_ref()).or_else(|| device_of(Some(&line))) {
+        rows.push(["Via".to_string(), device, "a device that joined the proxy through WireGuard".to_string()]);
+    }
+    rows.push(row("Why it was not read", text("reason")));
+    // A tunnel line's own `via` is the upstream proxy it went through.
+    if let Some(upstream) = line["via"].as_str() {
+        rows.push(row("Upstream proxy", upstream));
     }
     if let Some(conn) = line["conn"].as_u64() {
         rows.push(row("Connection", conn.to_string()));
@@ -633,7 +661,12 @@ fn overview(reader: &SessionReader, raw: &RawExchange, known: &[(String, String)
     exchange.push(row("Protocol", &raw.proto));
 
     let mut client = vec![row("Client", &raw.client)];
+    let device = device_of(record);
+    if let Some(device) = &device {
+        client.push(["Via".to_string(), device.clone(), "a device that joined the proxy through WireGuard".to_string()]);
+    }
     match record.map(|record| &record["process"]).filter(|process| process["pid"].is_u64()) {
+        _ if device.is_some() => client.push(["Process".to_string(), "none: a device".to_string(), "its traffic came through the tunnel, not from a program of this machine".to_string()]),
         Some(process) => client.push([
             "Process".to_string(),
             format!("{} (pid {})", process["name"].as_str().unwrap_or_default(), process["pid"]),

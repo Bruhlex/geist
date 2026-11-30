@@ -1607,3 +1607,90 @@ async fn the_control_socket_changes_the_devices_of_a_running_proxy() {
     let reply = tokio::task::spawn_blocking(move || geist_core::control::request_json(&plain_control, &serde_json::json!({"cmd": "wireguard", "op": "peers"}))).await.unwrap().unwrap();
     assert_eq!((reply["ok"].as_bool(), reply["error"].as_str().unwrap().contains("without WireGuard")), (Some(false), true), "{reply}");
 }
+
+// ---------------------------------------------------------------------------------------
+// Switched on and off on a proxy that runs (the window's Devices panel).
+
+/// A proxy that was started without WireGuard has it switched on through its control
+/// socket, a device joins and is served, and switched off again: the device's connection
+/// is reset at once, the port is let go of, and the devices are still there the next time.
+/// Everything binds loopback.
+#[tokio::test(flavor = "multi_thread")]
+async fn wireguard_is_switched_on_and_off_on_a_running_proxy() {
+    let (site, _got) = raw_site(b"\0hello".to_vec(), 1_000_000).await;
+    let mut control = std::path::PathBuf::new();
+    let mut proxy = common::start_proxy(|cfg| {
+        control = cfg.ca_dir.parent().unwrap().join("c.sock");
+        cfg.control = geist_core::Control::At(control.clone());
+        cfg.local_targets = LocalTargets::Always;
+    })
+    .await;
+    let ask = |command: serde_json::Value| {
+        let control = control.clone();
+        async move { tokio::task::spawn_blocking(move || geist_core::control::request_json(&control, &command)).await.unwrap().unwrap() }
+    };
+    let wireguard = |op: &str, more: serde_json::Value| {
+        let mut command = serde_json::json!({"cmd": "wireguard", "op": op});
+        if let (Some(command), Some(more)) = (command.as_object_mut(), more.as_object()) {
+            command.extend(more.clone());
+        }
+        ask(command)
+    };
+    let refused = |reply: &serde_json::Value, why: &str| {
+        assert_eq!(reply["ok"], false, "{reply}");
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.starts_with("wireguard: ") && error.contains(why), "{error}");
+    };
+    assert_eq!(ask(serde_json::json!({"cmd": "status"})).await["wireguard"], serde_json::Value::Null);
+
+    // What cannot be listened on, or put in a profile, switches nothing on.
+    refused(&wireguard("on", serde_json::json!({"listen": "nowhere"})).await, "\"listen\"");
+    refused(&wireguard("on", serde_json::json!({"listen": "127.0.0.1:0", "host": "a b"})).await, "not a host name");
+    refused(&wireguard("off", serde_json::json!({})).await, "off already");
+    assert!(proxy.running().wireguard().is_none());
+
+    // On: on loopback, with the host profiles are to name.
+    let on = wireguard("on", serde_json::json!({"listen": "127.0.0.1:0", "host": "vpn.example.test"})).await;
+    assert_eq!(on["ok"], true, "{on}");
+    let addr: SocketAddr = on["addr"].as_str().unwrap().parse().unwrap();
+    assert!(addr.ip().is_loopback() && addr.port() != 0, "{on}");
+    assert_eq!(on["endpoint"], format!("vpn.example.test:{}", addr.port()).as_str(), "{on}");
+    // Loopback is open to nobody else: there is nothing to warn of.
+    assert_eq!(on["warning"], serde_json::Value::Null, "{on}");
+    assert_eq!(ask(serde_json::json!({"cmd": "status"})).await["wireguard"]["addr"], addr.to_string().as_str());
+    assert_eq!(proxy.running().wireguard().map(|stack| stack.monitor().addr()), Some(addr));
+    refused(&wireguard("on", serde_json::json!({"listen": "127.0.0.1:0"})).await, "on already");
+    // Its state is the configuration directory's, as `run --wireguard` has it.
+    let state = proxy.tmp.path().join("ca").join("wireguard.json");
+    assert_eq!(wireguard("peers", serde_json::json!({})).await["state"], state.to_str().unwrap());
+
+    // A device joins and is served.
+    assert_eq!(wireguard("add", serde_json::json!({"name": "iPhone"})).await["ok"], true);
+    let profile = wireguard("profile", serde_json::json!({"name": "iPhone", "endpoint": addr.to_string()})).await;
+    let phone = Phone::join(&Profile::parse(profile["profile"].as_str().unwrap()), DEFAULT_MTU).await;
+    let mut open = phone.connect(site).await;
+    open.write_all(b"\0hi").await.unwrap();
+    let mut hello = [0u8; 6];
+    tokio::time::timeout(LONG, open.read_exact(&mut hello)).await.expect("the device was not served").unwrap();
+
+    // Off: the device learns at once, the port is free, the proxy goes on.
+    let began = std::time::Instant::now();
+    assert_eq!(wireguard("off", serde_json::json!({})).await, serde_json::json!({"ok": true}));
+    assert!(began.elapsed() < Duration::from_secs(3), "switching off took {:?}", began.elapsed());
+    let mut rest = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(2), open.read_to_end(&mut rest)).await.expect("the device's connection was left open");
+    assert_eq!(ended.err().map(|e| e.kind()), Some(std::io::ErrorKind::ConnectionReset), "read {rest:?}");
+    assert!(proxy.running().wireguard().is_none());
+    assert_eq!(ask(serde_json::json!({"cmd": "status"})).await["wireguard"], serde_json::Value::Null);
+    refused(&wireguard("peers", serde_json::json!({})).await, "without WireGuard");
+    drop(UdpSocket::bind(addr).await.expect("the port is still taken after switching off"));
+
+    // On again, on the same port: the devices are the ones of before.
+    let again = wireguard("on", serde_json::json!({"listen": addr.to_string()})).await;
+    assert_eq!((again["ok"].as_bool(), again["addr"].as_str()), (Some(true), Some(addr.to_string().as_str())), "{again}");
+    let listed = wireguard("peers", serde_json::json!({})).await;
+    assert_eq!(listed["peers"].as_array().unwrap().iter().map(|peer| peer["name"].as_str().unwrap()).collect::<Vec<_>>(), ["iPhone"]);
+    // And a stop ends it as it ends one the proxy started with.
+    tokio::time::timeout(LONG, proxy.running.take().unwrap().stop()).await.expect("the stop waited");
+    drop(UdpSocket::bind(addr).await.expect("the port is still taken after the proxy stopped"));
+}

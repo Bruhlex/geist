@@ -215,7 +215,7 @@ impl Col {
             Col::Size => "Response size",
             Col::Sent => "Request size",
             Col::Via => "Protocol",
-            Col::Client => "Client / process",
+            Col::Client => "Client / process / device",
             Col::Identity => "Identity",
         }
     }
