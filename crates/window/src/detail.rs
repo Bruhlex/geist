@@ -77,10 +77,16 @@ pub struct Pane {
     loading: RefCell<Option<(Key, u64, Receiver<Page>)>>,
     waker: Option<Waker>,
     images: OnceCell<ImageCache>,
-    /// The picture of the page that is shown, by the address of its bytes.
-    image: RefCell<Option<(usize, Image)>>,
-    /// The open WebSocket message as text, by its page, its place and whether as hex.
-    payload: RefCell<Option<((usize, usize, bool), Rc<(String, Vec<String>)>)>>,
+    /// The picture of the page that is shown, with the bytes it was decoded from. The
+    /// bytes are held, not their address: an address is free again when its page is gone,
+    /// and the next page's bytes are often put right there.
+    image: RefCell<Option<(Arc<[u8]>, Image)>>,
+    /// The open WebSocket message as text, by its page ([`Pane::identity`]), its place and
+    /// whether as hex.
+    payload: RefCell<Option<((u64, usize, bool), Rc<(String, Vec<String>)>)>>,
+    /// The page that was drawn last and its number, and the last number given out.
+    drawn: RefCell<Option<(Arc<Page>, u64)>>,
+    pages: std::cell::Cell<u64>,
 }
 
 impl Pane {
@@ -194,9 +200,8 @@ impl Pane {
     /// The picture in `bytes`, decoded once (on the toolkit's worker) for as long as its
     /// page is shown. Only the first frame of an animation.
     fn image(&self, bytes: &Arc<[u8]>) -> Image {
-        let at = Arc::as_ptr(bytes) as *const u8 as usize;
         if let Some((have, image)) = self.image.borrow().as_ref()
-            && *have == at
+            && Arc::ptr_eq(have, bytes)
         {
             return image.clone();
         }
@@ -206,13 +211,28 @@ impl Pane {
         if self.patient {
             let _ = image.wait();
         }
-        *self.image.borrow_mut() = Some((at, image.clone()));
+        *self.image.borrow_mut() = Some((bytes.clone(), image.clone()));
         image
+    }
+
+    /// A number for `page` that no other page of this pane gets: what anything kept for a
+    /// page is kept by. The page is held for as long as its number is current, so that it
+    /// is the same page, not another one where it was.
+    fn identity(&self, page: &Arc<Page>) -> u64 {
+        let mut drawn = self.drawn.borrow_mut();
+        if let Some((have, number)) = drawn.as_ref()
+            && Arc::ptr_eq(have, page)
+        {
+            return *number;
+        }
+        self.pages.set(self.pages.get() + 1);
+        *drawn = Some((page.clone(), self.pages.get()));
+        self.pages.get()
     }
 
     /// The open message of `page` as the pane shows it, made once.
     fn payload(&self, page: &Arc<Page>, message: &WsMessage, at: usize) -> Rc<(String, Vec<String>)> {
-        let key = (Arc::as_ptr(page) as usize, at, self.view.message_hex);
+        let key = (self.identity(page), at, self.view.message_hex);
         if let Some((have, payload)) = self.payload.borrow().as_ref()
             && *have == key
         {
@@ -269,7 +289,7 @@ pub fn tab_body(ui: &Rc<Ui>, pane: &Pane, name: &str, dir: &Path, seq: u64, conn
     let (page, loading) = match pane.page(dir, seq, conn, tab) {
         Loaded::Ready(page) => (page, None),
         Loaded::Loading { bytes, stale: Some(page) } => (page, Some(bytes)),
-        Loaded::Loading { bytes, stale: None } => return centred(ui, format!("Loading {}…", size_label(bytes))),
+        Loaded::Loading { bytes, stale: None } => return theme::swapped(format!("{name}-{seq}-{tab:?}-loading"), centred(ui, format!("Loading {}…", size_label(bytes)))),
     };
     // What keeps its place when this is drawn again, and loses it when another exchange,
     // tab or viewer is shown: the scroll offset, a selection.
@@ -300,8 +320,8 @@ pub fn tab_body(ui: &Rc<Ui>, pane: &Pane, name: &str, dir: &Path, seq: u64, conn
     let mut notes = page.notes.clone();
     let content = match &page.content {
         Content::Nothing(why) => centred(ui, why.clone()),
-        Content::Text(body) => scrolling(ui, &key, long_text(ui, &key, &page, body, false)),
-        Content::Head(lines) => scrolling(ui, &key, long_text(ui, &key, &page, lines, true)),
+        Content::Text(body) => scrolling(ui, &key, long_text(ui, &key, pane, &page, body, false)),
+        Content::Head(lines) => scrolling(ui, &key, long_text(ui, &key, pane, &page, lines, true)),
         Content::Table(groups) => scrolling(ui, &key, tables(ui, groups)),
         Content::Image { bytes, format, shown } => picture(ui, pane, bytes, format, *shown, &mut notes, tab, lens),
         Content::Messages(messages) => messages_view(ui, pane, &key, &page, messages, lens),
@@ -310,7 +330,8 @@ pub fn tab_body(ui: &Rc<Ui>, pane: &Pane, name: &str, dir: &Path, seq: u64, conn
     for note in notes {
         top = top.child(small(ui, note).wrap().selectable(true));
     }
-    col().w_full().grow(1.0).min_h(0.0).child(top).child(el().w_full().h(1.0).fill(ui.border)).child(content)
+    // Keyed by what it shows: another exchange, tab or viewer is another body, shown at once.
+    theme::swapped(format!("{key}-body"), col().w_full().grow(1.0).min_h(0.0).child(top).child(el().w_full().h(1.0).fill(ui.border)).child(content))
 }
 
 /// `content` in a box that scrolls and fills what is left of the pane.
@@ -341,8 +362,8 @@ fn head_spans(ui: &Ui, lines: &str) -> Vec<Span> {
 
 /// A long piece of text, to read, select and copy. It is built into the tree once for
 /// each page: a quarter of a megabyte is not copied again with every frame.
-fn long_text(ui: &Ui, key: &str, page: &Arc<Page>, body: &str, head: bool) -> El {
-    memo(format!("{key}-text"), Arc::as_ptr(page) as usize, || {
+fn long_text(ui: &Ui, key: &str, pane: &Pane, page: &Arc<Page>, body: &str, head: bool) -> El {
+    memo(format!("{key}-text"), pane.identity(page), || {
         let mut shown = text(body).font(mono(12.0)).color(ui.text_primary).wrap_anywhere().selectable(true);
         if head {
             shown = shown.spans(head_spans(ui, body));
@@ -445,7 +466,7 @@ fn messages_view(ui: &Rc<Ui>, pane: &Pane, key: &str, page: &Arc<Page>, messages
         .child(scroll(ui, col().key(format!("{key}-scroll")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(lines)));
     let Some(at) = open else {
         return col().w_full().grow(1.0).min_h(0.0).child(list)
-            .child(el().w_full().h(34.0).center().border_sides([1.0, 0.0, 0.0, 0.0], ui.border).child(small(ui, "Select a message to read it.")));
+            .child(theme::swapped(format!("{key}-no-message"), el().w_full().h(34.0).center().border_sides([1.0, 0.0, 0.0, 0.0], ui.border).child(small(ui, "Select a message to read it."))));
     };
     let message = &messages[at];
     let payload = pane.payload(page, message, at);
@@ -463,13 +484,14 @@ fn messages_view(ui: &Rc<Ui>, pane: &Pane, key: &str, page: &Arc<Page>, messages
     for note in notes {
         top = top.child(small(ui, note.clone()).wrap());
     }
-    let shown = memo(format!("{key}-payload"), (Rc::as_ptr(&payload) as usize, at, as_hex), || {
+    let shown = memo(format!("{key}-payload"), (pane.identity(page), at, as_hex), || {
         text(body.as_str()).font(mono(12.0)).color(ui.text_primary).wrap_anywhere().selectable(true)
     });
     col().w_full().grow(1.0).min_h(0.0)
         .child(list)
         .child(el().w_full().h(1.0).fill(ui.border))
-        .child(col().w_full().grow(1.2).min_h(0.0).child(top).child(el().w_full().h(1.0).fill(ui.border)).child(scrolling(ui, &format!("{key}-payload"), shown)))
+        // Another message, or the same as hex, is another text.
+        .child(theme::swapped(format!("{key}-message-{at}-{as_hex}"), col().w_full().grow(1.2).min_h(0.0).child(top).child(el().w_full().h(1.0).fill(ui.border)).child(scrolling(ui, &format!("{key}-payload"), shown))))
 }
 
 /// The phases of an exchange as bars on one line of time, and under them when it began
@@ -503,4 +525,131 @@ fn timing(ui: &Ui, phases: &[Phase], total: f64, facts: &[[String; 3]]) -> El {
     col().w_full().gap(22.0).selection_group(true)
         .child(bars)
         .child(tables(ui, &[Group { title: "On the proxy's clock".into(), rows: facts.to_vec(), empty: "" }]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use geist_core::http1::Header;
+    use geist_core::session::{ExchangeMeta, Outcome};
+
+    fn exchange(session: &Arc<Session>, res: &[(&str, &str)], body: &[u8]) {
+        let mut x = session
+            .begin(ExchangeMeta {
+                client: "127.0.0.1:50000".into(),
+                host: "example.com".into(),
+                method: "GET".into(),
+                url: "https://example.com/".into(),
+                proto: "HTTP/1.1".into(),
+                upstream: "mirror".into(),
+                req_headers: Vec::new(),
+                req_headers_normalised: false,
+                req_head_raw: None,
+                conn: None,
+                stream: None,
+            })
+            .unwrap();
+        x.request_body(b"").unwrap();
+        x.response_head(200, res.iter().map(|(n, v)| Header::new(n, v.as_bytes())).collect());
+        x.response_body(body).unwrap();
+        x.finish(Outcome::Complete).unwrap();
+    }
+
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+    }
+
+    /// A grey PNG of this size, padded with a text chunk to `len` bytes.
+    fn png(width: u32, height: u32, len: usize) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        let raw = vec![0u8; ((width + 1) * height) as usize];
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&raw).unwrap();
+        let idat = z.finish().unwrap();
+        let fixed = out.len() + 12 + idat.len() + 12 + 12;
+        chunk(&mut out, b"tEXt", &vec![b'x'; len - fixed]);
+        chunk(&mut out, b"IDAT", &idat);
+        chunk(&mut out, b"IEND", &[]);
+        assert_eq!(out.len(), len);
+        out
+    }
+
+    fn ready(pane: &Pane, dir: &Path, seq: u64, tab: Tab) -> Arc<Page> {
+        match pane.page(dir, seq, None, tab) {
+            Loaded::Ready(page) => page,
+            Loaded::Loading { .. } => panic!("loading"),
+        }
+    }
+
+    /// The pane keeps the open message's text and the decoded picture for the page that is
+    /// shown. A page that is gone frees its memory, and the next page is often put exactly
+    /// there: what is kept must be told apart by more than where a page was.
+    #[test]
+    fn what_is_kept_for_one_page_is_never_shown_for_another() {
+        const SIZES: [usize; 5] = [300, 1000, 5000, 20_000, 100_000];
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("session");
+        let session = Session::create(&dir).unwrap();
+        let ws = [("upgrade", "websocket")];
+        exchange(&session, &ws, b""); // 1: socket A
+        exchange(&session, &[], b"plain"); // 2
+        exchange(&session, &ws, b""); // 3: socket B
+        for len in SIZES {
+            exchange(&session, &[], &png(2, 1, len)); // 2 wide, 1 high
+            exchange(&session, &[], b"plain");
+            exchange(&session, &[], &png(1, 2, len + len / 50)); // 1 wide, 2 high, a little longer
+        }
+        drop(session);
+        let reader = Session::open(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("raw/ws")).unwrap();
+        for (seq, text) in [(1u64, "message of socket A"), (3, "message of socket B")] {
+            use base64::Engine as _;
+            let line = serde_json::json!({"t": "2026-11-30T10:14:02.150+01:00", "dir": "out", "opcode": "text", "fin": true, "rsv1": false, "masked": false,
+                "length": text.len(), "payload_b64": base64::engine::general_purpose::STANDARD.encode(text), "truncated": false});
+            std::fs::write(reader.ws_path(seq), format!("{line}\n")).unwrap();
+        }
+
+        // As the window uses the pane: a socket and its first message; something else; another
+        // socket and its first message.
+        let mut pane = Pane { patient: true, ..Pane::default() };
+        let shown = |pane: &Pane, seq: u64| {
+            let page = ready(pane, &dir, seq, Tab::WebSocket);
+            let Content::Messages(messages) = &page.content else { panic!("{:?}", page.content) };
+            (pane.payload(&page, &messages[0], 0).0.clone(), pane.identity(&page))
+        };
+        let (text_a, page_a) = shown(&pane, 1);
+        let other = pane.identity(&ready(&pane, &dir, 2, Tab::WebSocket));
+        let (text_b, page_b) = shown(&pane, 3);
+        assert_eq!((text_a.as_str(), text_b.as_str()), ("message of socket A", "message of socket B"));
+        assert!(page_a != other && other != page_b && page_a != page_b, "three pages, and the numbers {page_a}, {other}, {page_b}");
+        // The same page again is the same page.
+        assert_eq!(shown(&pane, 3), (text_b, page_b));
+
+        pane.view.response = Viewer::Image;
+        for (n, len) in SIZES.into_iter().enumerate() {
+            let first = 4 + 3 * n as u64;
+            let picture = |pane: &Pane, seq: u64| {
+                let page = ready(pane, &dir, seq, Tab::Response);
+                let Content::Image { bytes, .. } = &page.content else { panic!("{:?}", page.content) };
+                let image = pane.image(bytes);
+                let _ = image.wait();
+                image.size()
+            };
+            assert_eq!(picture(&pane, first), Some([2, 1]), "{len} bytes");
+            let _ = ready(&pane, &dir, first + 1, Tab::Response);
+            assert_eq!(picture(&pane, first + 2), Some([1, 2]), "{len} bytes: the picture of the exchange before is shown");
+        }
+    }
 }

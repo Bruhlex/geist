@@ -647,7 +647,7 @@ fn head(reader: &SessionReader, raw: &RawExchange, response: bool) -> (String, V
         return (text, notes);
     }
     // HTTP/1: the head's own bytes are on record, and they are what is shown.
-    let bytes = raw.req_head.as_deref().and_then(|name| Some((std::fs::read(reader.dir().join(name)).ok()?, name)));
+    let bytes = raw.req_head.as_deref().and_then(|name| Some((geist_core::files::read_regular(&reader.dir().join(name)).ok()?, name)));
     match bytes {
         Some((bytes, name)) => {
             text = render::head_text(&bytes);
@@ -691,7 +691,7 @@ fn side(reader: &SessionReader, raw: &RawExchange, response: bool, wanted: Viewe
     // whose headers are shown, the beginning is enough to say which viewers it has.
     let whole = wanted.of_body() || size <= LIGHT;
     let mut read = Vec::new();
-    let failed = match std::fs::File::open(&path) {
+    let failed = match geist_core::files::open_regular(&path) {
         Ok(file) => file.take(if whole { DECODE_CAP as u64 } else { SNIFF as u64 }).read_to_end(&mut read).err(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => Some(e),
@@ -943,7 +943,7 @@ fn websocket(reader: &SessionReader, raw: &RawExchange) -> Page {
     if !reader.ws_path(raw.seq).is_file() {
         return Page::nothing("This exchange was not upgraded to a WebSocket, or none of its frames were recorded.");
     }
-    let messages = match reader.ws_messages(raw.seq) {
+    let messages = match reader.ws_messages(raw.seq, geist_core::ws::Keep::VIEW) {
         Ok(messages) => messages,
         Err(e) => return Page::nothing(format!("{} cannot be read: {e}", reader.ws_path(raw.seq).display())),
     };
@@ -981,7 +981,9 @@ pub fn payload(message: &WsMessage, as_hex: bool) -> (String, Vec<String>) {
         notes.push("still compressed: it did not inflate".to_string());
     }
     if message.truncated {
-        notes.push(format!("cut when it was recorded: {} of it are here", size_label(message.data.len() as u64)));
+        // Cut when it was recorded (a frame over the recording's limit), or left out here:
+        // of one connection's messages no more than a few tens of megabytes are held.
+        notes.push(format!("not all of it is here: {} of it are (the frames in raw/ws have what was recorded)", size_label(message.data.len() as u64)));
     }
     let data = &message.data;
     // A close frame is a code and a reason, which the list tells; its bytes are for the hex.

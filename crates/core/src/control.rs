@@ -172,37 +172,115 @@ fn connect(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
         .map_err(|e| io::Error::new(e.kind(), format!("no proxy answers on the control socket {}: {e}", path.display())))
 }
 
-/// Sends one command to a running proxy and returns its reply. Blocking.
+/// How long a proxy is given to take a command and to answer it. A proxy that is suspended
+/// or stuck has its socket bound and says nothing: whoever asks must not wait for good.
+pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A read or write that ran into its timeout, in words: the system only says "would block".
+fn unanswered(path: &Path, within: std::time::Duration, e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("the proxy on the control socket {} did not answer within {} s: it is bound and says nothing (suspended, or stuck)", path.display(), within.as_secs_f32()),
+        ),
+        _ => e,
+    }
+}
+
+/// Sends one command to a running proxy and returns its reply. Blocking, for at most
+/// [`REQUEST_TIMEOUT`].
 pub fn request(path: &Path, command: &str) -> io::Result<Value> {
     request_json(path, &json!({"cmd": command}))
 }
 
 /// Sends one command with what it needs beside its name (`{"cmd":"record","on":false}`)
-/// to a running proxy and returns its reply. Blocking.
+/// to a running proxy and returns its reply. Blocking, for at most [`REQUEST_TIMEOUT`]:
+/// a proxy that takes the command and does not answer in that time is an error
+/// (`TimedOut`). For a command whose answer legitimately takes long, see
+/// [`request_json_within`].
 pub fn request_json(path: &Path, command: &Value) -> io::Result<Value> {
+    request_json_within(path, command, Some(REQUEST_TIMEOUT))
+}
+
+/// [`request_json`] with the time the proxy is given to answer: `None` waits for as long
+/// as it takes, which is right for `repeat` (answered when the last repetition has begun)
+/// and `stop` (answered when the proxy has stopped). The command itself is always written
+/// under [`REQUEST_TIMEOUT`].
+pub fn request_json_within(path: &Path, command: &Value, within: Option<std::time::Duration>) -> io::Result<Value> {
     let mut stream = connect(path)?;
-    stream.write_all(format!("{command}\n").as_bytes())?;
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    stream.set_read_timeout(within)?;
+    stream.write_all(format!("{command}\n").as_bytes()).map_err(|e| unanswered(path, REQUEST_TIMEOUT, e))?;
     let mut reply = String::new();
-    io::BufReader::new(stream).read_line(&mut reply)?;
+    io::BufReader::new(stream).read_line(&mut reply).map_err(|e| unanswered(path, within.unwrap_or(REQUEST_TIMEOUT), e))?;
     serde_json::from_str(&reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("control socket reply {reply:?}: {e}")))
 }
 
-/// Attaches to a running proxy and hands `on_line` every index line as it is written,
-/// until the proxy stops or `on_line` returns false. Blocking.
-pub fn attach(path: &Path, mut on_line: impl FnMut(&str) -> bool) -> io::Result<()> {
+/// Connects to a running proxy and asks for its index lines: the stream, once the proxy
+/// has said `ok` (waited for no longer than [`REQUEST_TIMEOUT`]), with nothing of the
+/// first line after the answer taken. From then on it is read without a timeout: lines
+/// come when something happens.
+pub fn attach_stream(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
     let mut stream = connect(path)?;
-    stream.write_all(b"{\"cmd\":\"attach\"}\n")?;
-    let mut lines = io::BufReader::new(stream).lines();
-    match lines.next() {
-        Some(Ok(first)) if first.contains("\"ok\":true") => {}
-        Some(Ok(first)) => return Err(io::Error::other(format!("the proxy refused to attach: {first}"))),
-        Some(Err(e)) => return Err(e),
-        None => return Err(io::Error::other("the proxy closed the control socket")),
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+    stream.write_all(b"{\"cmd\":\"attach\"}\n").map_err(|e| unanswered(path, REQUEST_TIMEOUT, e))?;
+    // The answer, read byte by byte so that nothing of the first line after it is taken.
+    let mut answer = Vec::new();
+    let mut byte = [0u8];
+    loop {
+        match io::Read::read(&mut stream, &mut byte).map_err(|e| unanswered(path, REQUEST_TIMEOUT, e))? {
+            0 if answer.is_empty() => return Err(io::Error::other("the proxy closed the control socket")),
+            1 if byte[0] != b'\n' => answer.push(byte[0]),
+            _ => break,
+        }
     }
-    for line in lines {
+    let first = String::from_utf8_lossy(&answer);
+    if !first.contains("\"ok\":true") {
+        return Err(io::Error::other(format!("the proxy refused to attach: {first}")));
+    }
+    stream.set_read_timeout(None)?;
+    Ok(stream)
+}
+
+/// Attaches to a running proxy and hands `on_line` every index line as it is written,
+/// until the proxy stops or `on_line` returns false. Blocking; the proxy's first answer
+/// is waited for no longer than [`REQUEST_TIMEOUT`].
+pub fn attach(path: &Path, mut on_line: impl FnMut(&str) -> bool) -> io::Result<()> {
+    for line in io::BufReader::new(attach_stream(path)?).lines() {
         if !on_line(&line?) {
             break;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A proxy that is suspended (ctrl-Z, a debugger): its socket is bound, nobody accepts.
+    /// Whoever asks it gets an error after the timeout, not a wait without end.
+    #[test]
+    fn a_proxy_that_is_bound_and_says_nothing_is_an_error_after_the_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hung.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        for attach_too in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let asked = path.clone();
+            let began = Instant::now();
+            // On a thread of its own: a request that never returns must fail the test, not hang it.
+            std::thread::spawn(move || {
+                let got = if attach_too { attach(&asked, |_| true).map(|()| Value::Null) } else { request(&asked, "status") };
+                let _ = tx.send(got.map_err(|e| (e.kind(), e.to_string())));
+            });
+            let got = rx.recv_timeout(Duration::from_secs(10)).expect("the request never returned: it waits for the answer without a timeout");
+            let (kind, said) = got.expect_err("nobody answered, and it says somebody did");
+            assert_eq!(kind, io::ErrorKind::TimedOut, "{said}");
+            assert!(said.contains("did not answer within 3 s") && said.contains("hung.sock"), "{said}");
+            assert!(began.elapsed() >= Duration::from_secs(2), "it gave up after {:?}", began.elapsed());
+        }
+    }
 }

@@ -81,12 +81,21 @@ impl WinState {
         }
     }
 
-    /// A cURL command for the request of exchange `seq`, as it was recorded.
+    /// A cURL command for the request of exchange `seq`, as it was recorded: the command
+    /// alone, for the tests.
+    #[cfg(test)]
     pub fn curl_of(&self, seq: u64) -> Result<String, String> {
+        self.curl_noted_of(seq).map(|made| made.command)
+    }
+
+    /// [`WinState::curl_of`], with what is to be said beside the command: a body that is
+    /// not text is read by curl from the session's own file of it, which the note names.
+    pub fn curl_noted_of(&self, seq: u64) -> Result<crate::compose::curl::Rendered, String> {
         let reader = geist_core::session::Session::open(self.model.dir()).map_err(|e| e.to_string())?;
         let raw = reader.raw(seq).map_err(|e| format!("exchange {seq} has no request on record ({e})"))?;
-        let body = std::fs::read(reader.request_body_path(seq)).unwrap_or_default();
-        Ok(crate::compose::curl::render(&crate::compose::draft::Draft::from_entry(&raw, &body)))
+        let file = reader.request_body_path(seq);
+        let body = crate::actions::recorded_body(&file).map_err(|e| format!("the request body of exchange {seq} cannot be read: {e}"))?;
+        Ok(crate::compose::curl::render_noted(&crate::compose::draft::Draft::from_entry(&raw, &body), Some(&file)))
     }
 }
 
@@ -148,8 +157,12 @@ pub fn context_menu(s: &WinState, ui: &Rc<Ui>, at: rune::PointerPress) -> [El; 2
         .child(el().w_full().h(1.0).my(4.0).fill(ui.border))
         .child(item(ui, "Copy as cURL", "", one.is_some()).on_press_tx(move |s: &mut WinState, tx: &mut Tx| {
             s.context = None;
-            match one.map(|seq| s.curl_of(seq)) {
-                Some(Ok(command)) => tx.copy(command),
+            match one.map(|seq| s.curl_noted_of(seq)) {
+                Some(Ok(made)) => {
+                    tx.copy(made.command);
+                    s.status.error.clear();
+                    s.status.notice = made.note.map_or_else(|| "Copied as a cURL command.".to_string(), |note| format!("Copied as a cURL command. {note}"));
+                }
                 Some(Err(why)) => s.status.error = why,
                 None => {}
             }

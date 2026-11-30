@@ -93,9 +93,10 @@ pub fn list(s: &WinState, ui: &Rc<Ui>) -> El {
         scroll(ui, col().key(SCROLL_KEY).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(content))
             .on_scroll_offset(move |pos| at.set([pos.offset[1], pos.viewport[1]]))
     };
-    col().w_full().grow(1.0).min_h(0.0)
+    // The two views are two lists: a row of the one does not travel to its place in the other.
+    theme::swapped(format!("list-{:?}", s.view), col().w_full().grow(1.0).min_h(0.0)
         .child(columns(s, ui))
-        .child(el().w_full().grow(1.0).min_h(0.0).child(body))
+        .child(el().w_full().grow(1.0).min_h(0.0).child(body)))
 }
 
 /// The height of Find's panel under the list, and of one hit in it.
@@ -195,7 +196,7 @@ pub fn find_panel(ui: &Rc<Ui>, find: &Find) -> El {
         );
         scroll(ui, col().key("find-scroll").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(lines))
     };
-    col().key("find-panel").w_full().h(FIND_H).fill(ui.bg_secondary).border_sides([1.0, 0.0, 0.0, 0.0], ui.border)
+    col().key("find-panel").transition(rune::Transition::none()).w_full().h(FIND_H).fill(ui.bg_secondary).border_sides([1.0, 0.0, 0.0, 0.0], ui.border)
         .child(head)
         .child(el().w_full().h(1.0).fill(ui.border))
         .child(el().w_full().grow(1.0).min_h(0.0).fill(ui.bg_primary).child(body))

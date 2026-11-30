@@ -7,7 +7,7 @@
 //! of the feed's own waits for the lines and hands them over; the window takes them with
 //! [`Feed::poll`] when its waker has been called.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -59,7 +59,12 @@ pub fn apply(model: &mut Model, event: FeedEvent) {
         FeedEvent::Lagged => {
             let _ = model.heal();
         }
-        FeedEvent::Stopped => model.set_stopped(),
+        // The lines that end what was in flight are written while the proxy stops, and
+        // whoever told of the stop may not have handed them over: the disk has them.
+        FeedEvent::Stopped => {
+            let _ = model.heal();
+            model.set_stopped();
+        }
     }
 }
 
@@ -185,17 +190,10 @@ fn spawn(run: impl FnOnce() + Send + 'static) -> Option<JoinHandle<()>> {
 }
 
 /// Connects to a proxy's control socket and asks for its index lines. `None` when no proxy
-/// answers there or it refuses.
+/// answers there or it refuses; a proxy that is bound and says nothing is waited for no
+/// longer than the control socket's timeout.
 fn attach(control: &Path) -> Option<UnixStream> {
-    let mut stream = UnixStream::connect(control).ok()?;
-    stream.write_all(b"{\"cmd\":\"attach\"}\n").ok()?;
-    // The answer, read byte by byte so that nothing of the first line after it is taken.
-    let mut answer = Vec::new();
-    let mut byte = [0u8];
-    while std::io::Read::read(&mut stream, &mut byte).ok()? == 1 && byte[0] != b'\n' {
-        answer.push(byte[0]);
-    }
-    String::from_utf8_lossy(&answer).contains("\"ok\":true").then_some(stream)
+    geist_core::control::attach_stream(control).ok()
 }
 
 impl Drop for Feed {

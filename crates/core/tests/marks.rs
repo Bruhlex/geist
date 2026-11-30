@@ -187,3 +187,91 @@ fn two_writers_lose_no_mark() {
     selected.sort_unstable();
     assert_eq!(selected, (1..=200).chain(1001..=1200).collect::<Vec<u64>>());
 }
+
+/// Runs `job` on a thread of its own and fails when it has not returned in ten seconds:
+/// a read that blocks on a FIFO must fail the test, not hang the suite. `release` is run
+/// when it did block, to let the thread go.
+fn within_ten_seconds<T: Send + 'static>(what: &str, release: impl FnOnce(), job: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(job());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(got) => got,
+        Err(_) => {
+            release();
+            panic!("{what} did not return: it blocks on something that is not a regular file");
+        }
+    }
+}
+
+fn mkfifo(path: &Path) {
+    assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success());
+}
+
+/// A session directory somebody else made may hold `marks.json.tmp` as a link to a file of
+/// the user's. Writing the marks must not write through it.
+#[test]
+fn a_temporary_file_that_is_a_link_is_not_written_through() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("session");
+    std::fs::create_dir(&dir).unwrap();
+    let victim = tmp.path().join("victim.txt");
+    std::fs::write(&victim, "precious user file\n").unwrap();
+    std::os::unix::fs::symlink(&victim, dir.join("marks.json.tmp")).unwrap();
+
+    let written = marks::update(&dir, |m| m.selection = vec![4]).unwrap();
+    assert_eq!(written.selection, [4]);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious user file\n", "the link's target was written over");
+    let now = std::fs::symlink_metadata(dir.join("marks.json")).unwrap();
+    assert!(now.file_type().is_file(), "marks.json is the link that was planted");
+    assert_eq!(file(&dir)["selection"], json!([4]));
+    assert!(std::fs::symlink_metadata(dir.join("marks.json.tmp")).is_err(), "the temporary file is still there");
+
+    // The same for the lock: a link there is not opened, and nothing is written.
+    let other = tmp.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&victim, other.join("marks.lock")).unwrap();
+    let refused = marks::update(&other, |m| m.selection = vec![1]).unwrap_err();
+    assert!(refused.to_string().contains("marks.lock") && refused.to_string().contains("not a regular file"), "{refused}");
+    assert!(!other.join("marks.json").exists());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious user file\n");
+}
+
+/// `marks.json` (or the lock) as a FIFO: opening one for reading waits for a writer that
+/// never comes. It is not marks, and is said so at once.
+#[test]
+fn marks_that_are_a_fifo_do_not_block() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("session");
+    std::fs::create_dir(&dir).unwrap();
+    mkfifo(&dir.join("marks.json"));
+    let fifo = dir.join("marks.json");
+    let release = {
+        let fifo = fifo.clone();
+        move || drop(std::fs::OpenOptions::new().write(true).open(&fifo))
+    };
+    let at = dir.clone();
+    let (read, loaded, updated) = within_ten_seconds("reading marks.json", release, move || {
+        let read = marks::read(&at).map(|_| ()).map_err(|e| (e.kind(), e.to_string()));
+        let loaded = marks::load(&at);
+        // By now it was set aside, as any file that is no marks.
+        let updated = marks::update(&at, |m| m.selection = vec![2]).map(|m| m.selection).map_err(|e| e.to_string());
+        (read, loaded, updated)
+    });
+    let (kind, said) = read.unwrap_err();
+    assert_eq!(kind, std::io::ErrorKind::InvalidData, "{said}");
+    assert!(said.contains("not a regular file"), "{said}");
+    assert!(loaded.entries.is_empty() && loaded.selection.is_empty());
+    assert_eq!(updated, Ok(vec![2]));
+    assert!(std::fs::symlink_metadata(dir.join("marks.json")).unwrap().file_type().is_file());
+
+    let other = tmp.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    mkfifo(&other.join("marks.lock"));
+    let lock = other.join("marks.lock");
+    let release = move || drop(std::fs::OpenOptions::new().read(true).open(&lock));
+    let at = other.clone();
+    let refused = within_ten_seconds("locking the marks", release, move || marks::update(&at, |m| m.selection = vec![1]).map(|_| ()).map_err(|e| e.to_string()));
+    assert!(refused.unwrap_err().contains("not a regular file"));
+}

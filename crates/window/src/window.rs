@@ -333,9 +333,47 @@ impl WinState {
     /// port, whether the system points at it. Beside what the proxy says of the system
     /// proxy counts what is saved in the window's own config directory: the two are the
     /// same directory unless the proxy was started with another.
+    ///
+    /// The proxy is asked here, on the caller's thread, for no longer than the control
+    /// socket's timeout: for a window that is starting or has just got its proxy. Where a
+    /// person is waiting (the menu), [`WinState::refresh_status_soon`] asks on a worker.
     pub fn refresh_status(&mut self) {
-        let said = self.proxy().and_then(|(control, _)| control::request(&control, "status").ok()).filter(|said| said["ok"] == true);
-        let saved = self.config_dir.as_ref().map(|dir| self.status.address.parse::<SocketAddr>().is_ok_and(|http| sysproxy::points_at(dir, http)));
+        let asked = self.proxy().map(|(control, _)| control::request(&control, "status"));
+        if let Some(Err(e)) = &asked
+            && e.kind() == io::ErrorKind::TimedOut
+        {
+            self.status.error = e.to_string();
+        }
+        let said = asked.and_then(Result::ok).filter(|said| said["ok"] == true);
+        self.apply_status(said.as_ref());
+    }
+
+    /// [`WinState::refresh_status`] without waiting: what is saved in the window's own
+    /// config directory counts at once, and the proxy is asked on a worker; what it says
+    /// is taken when it has said it. A proxy that does not answer is said in the status
+    /// line after the timeout.
+    pub fn refresh_status_soon(&mut self) {
+        self.apply_status(None);
+        if let Some((control, _)) = self.proxy() {
+            self.jobs.status(control);
+        }
+    }
+
+    /// Whether the saved state in the window's config directory says the system points at
+    /// the proxy that is shown. Without a proxy here there is no address to compare with:
+    /// whatever is saved then is still to be put back, and counts. `None` without a
+    /// config directory.
+    fn saved_points_here(&self) -> Option<bool> {
+        self.config_dir.as_ref().map(|dir| match self.status.address.parse::<SocketAddr>() {
+            Ok(http) => sysproxy::points_at(dir, http),
+            Err(_) => sysproxy::status(dir).is_some(),
+        })
+    }
+
+    /// Takes what the proxy said of itself (`status`), when it said anything, and what is
+    /// saved of the system proxy.
+    pub(crate) fn apply_status(&mut self, said: Option<&serde_json::Value>) {
+        let saved = self.saved_points_here();
         if let Some(said) = &said {
             let text = |key: &str| said[key].as_str().map(str::to_string);
             (self.status.api, self.status.socks) = (text("api"), text("socks"));
@@ -343,6 +381,74 @@ impl WinState {
         if said.is_some() || saved.is_some() {
             self.status.system_proxy = said.is_some_and(|said| said["system_proxy"] == true) || saved == Some(true);
         }
+    }
+
+    /// What the window does when the app quits, in this order: the system's proxy
+    /// settings are put back when they point at the window's own proxy (through the runner
+    /// the window was given), the open drafts are written, and the proxy the window
+    /// started is stopped in order (what is in flight gets its end on record, a WebSocket
+    /// its close line, the control socket's file goes); a proxy that is only followed is
+    /// let go of. Returns what there is to say about it, for stderr: the window is gone.
+    ///
+    /// The toolkit ends the process when its quit hooks have run, without dropping
+    /// anything, so nothing here may be left to a destructor. And nothing here waits for
+    /// good: putting the system proxy back is given `within`, stopping the proxy what is
+    /// left of that and a second at least.
+    pub fn quit(&mut self, within: std::time::Duration) -> Vec<String> {
+        use std::sync::mpsc::channel;
+        let deadline = std::time::Instant::now() + within;
+        let left = || deadline.saturating_duration_since(std::time::Instant::now());
+        let mut said = Vec::new();
+
+        // First, while the proxy still answers: the system is not left pointing at a port
+        // that is closed.
+        if self.status.origin == Origin::Own
+            && let (Some(runners), Some(dir)) = (self.runners.clone(), self.config_dir.clone())
+            && let Ok(http) = self.status.address.parse::<SocketAddr>()
+            && sysproxy::points_at(&dir, http)
+        {
+            let (done, put_back) = channel();
+            let spawned = std::thread::Builder::new().name("geist-quit".into()).spawn(move || {
+                let _ = done.send(runners().and_then(|mut runner| sysproxy::off(&dir, &mut *runner)));
+            });
+            let again = "`geist system-proxy off` puts it back";
+            match spawned.map_err(|e| e.to_string()).and_then(|_| put_back.recv_timeout(left()).map_err(|_| format!("not within {} s", within.as_secs_f32()))) {
+                Ok(Ok(_)) => {
+                    self.status.system_proxy = false;
+                    said.push("system proxy off: the network services have what they had before".to_string());
+                }
+                Ok(Err(e)) => said.push(format!("the system proxy could not be put back ({e}): the system still points at {http}, where nothing listens now; {again}")),
+                Err(why) => said.push(format!("the system proxy was not put back ({why}): the system still points at {http}, where nothing listens now; {again}")),
+            }
+        }
+
+        // What was typed last.
+        self.compose.flush(None);
+
+        // The proxy: stopped on its runtime, and waited for on a thread that can be given up on.
+        if self.feed.control().is_some() || self._runtime.is_some() {
+            let own = self.status.origin == Origin::Own;
+            let feed = std::mem::replace(&mut self.feed, Feed::start(Source::Closed, || {}));
+            let runtime = self._runtime.take();
+            let (done, stopped) = channel();
+            let spawned = std::thread::Builder::new().name("geist-quit".into()).spawn(move || {
+                // Letting go of the feed stops a proxy of the window's own and waits until it has.
+                drop(feed);
+                if let Some(runtime) = runtime {
+                    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+                }
+                let _ = done.send(());
+            });
+            let wait = left().max(std::time::Duration::from_secs(1));
+            if spawned.is_err() || stopped.recv_timeout(wait).is_err() {
+                if own {
+                    said.push(format!("the proxy on {} did not stop within {} s: what was in flight may have no end on record", self.status.address, wait.as_secs_f32()));
+                }
+            } else {
+                self.model.set_stopped();
+            }
+        }
+        said
     }
 
     /// A window with nothing in it but the reason.
@@ -353,10 +459,22 @@ impl WinState {
     /// Shows the session in `dir` instead of what is shown now. A proxy that was followed
     /// is let go of; the window's own is stopped. A directory that is no session leaves
     /// everything as it is and is said in the status line.
+    ///
+    /// While the system's proxy settings point at the window's own proxy it is refused, as
+    /// stopping that proxy is: the system would be left pointing at a port nobody listens on.
     pub fn open_session(&mut self, dir: &Path) {
         self.menu = false;
+        if self.status.origin == Origin::Own && self.proxy().is_some() && (self.status.system_proxy || self.saved_points_here() == Some(true)) {
+            self.status.system_proxy = true;
+            self.status.error = "the system proxy points at this proxy, which opening a session would stop: switch it off first (Menu, System proxy), then open the session".into();
+            return;
+        }
         match WinState::of_session(dir) {
-            Ok(opened) => self.replace_session(opened),
+            Ok(opened) => {
+                self.replace_session(opened);
+                // What is saved of the system proxy is not the session's: it still counts.
+                self.apply_status(None);
+            }
             Err(e) => self.status.error = e.to_string(),
         }
     }
@@ -418,15 +536,26 @@ impl WinState {
             self.status.error = "this proxy has no control socket: it cannot be paused from here".into();
             return;
         };
-        match control::request_json(control, &json!({"cmd": "record", "on": on})) {
-            Ok(reply) if reply["ok"] == true => {
+        // Asked on a worker: a proxy that is stuck must not hold the window. What it
+        // answered is shown when it has ([`WinState::recording_switched`]).
+        self.status.error.clear();
+        self.jobs.record(control.to_path_buf(), on);
+    }
+
+    /// What the proxy on `control` answered to `record`: whether it records now, or why
+    /// nothing was switched.
+    pub(crate) fn recording_switched(&mut self, control: &Path, result: Result<bool, String>) {
+        // The answer of a proxy the window has let go of meanwhile says nothing about this one.
+        if self.feed.control() != Some(control) {
+            return;
+        }
+        match result {
+            Ok(now) => {
                 // What the index is about to say; said twice, it changes nothing.
-                let now = reply["recording"].as_bool().unwrap_or(on);
                 self.model.apply_line(&json!({"kind": "recording", "on": now}).to_string());
                 self.status.error.clear();
             }
-            Ok(reply) => self.status.error = format!("the proxy did not switch recording: {}", reply["error"].as_str().unwrap_or("no reason given")),
-            Err(e) => self.status.error = e.to_string(),
+            Err(why) => self.status.error = format!("recording was not switched: {why}"),
         }
     }
 
@@ -943,12 +1072,12 @@ pub fn view(s: &WinState, _: &mut Cx<WinState>) -> El {
             if let Some(find) = &s.find {
                 left = left.child(list::find_panel(&ui, find));
             }
-            row().w_full().grow(1.0).min_h(0.0)
+            theme::swapped("page-traffic", row().w_full().grow(1.0).min_h(0.0)
                 .child(left)
                 .child(el().w(1.0).h_full().fill(ui.border))
-                .child(detail(s, &ui))
+                .child(detail(s, &ui)))
         }
-        Screen::Compose => crate::compose::view::screen(s, &ui, &mut layer),
+        Screen::Compose => theme::swapped("page-compose", crate::compose::view::screen(s, &ui, &mut layer)),
     };
     if let (Screen::Traffic, Some(at)) = (s.screen, s.context) {
         layer.extend(crate::menu::context_menu(s, &ui, at));
@@ -959,7 +1088,12 @@ pub fn view(s: &WinState, _: &mut Cx<WinState>) -> El {
     if let Some(panel) = &s.certificate {
         layer.push(crate::menu::certificate_panel(&ui, panel));
     }
-    let base = col().w_full().h_full().fill(ui.bg_primary)
+    // What the window holds lands at once: a page, a tab's body, another exchange or draft
+    // takes the place of what was there in the same frame. Left to itself the toolkit fades
+    // every element in and out on a press and moves what it takes for the same element, so
+    // that one page was seen travelling into the next. (Colours keep their springs, and
+    // what is laid over the window, menus and dialogs, its own way of appearing.)
+    let base = col().w_full().h_full().fill(ui.bg_primary).instant_changes()
         // Before any field takes a key: these work wherever the focus is.
         .on_key_preview(shortcut)
         .child(toolbar(s, &ui, &mut layer))
@@ -1049,7 +1183,10 @@ fn toolbar(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
     // The window's own buttons sit over the left end of this bar on macOS, so it starts
     // clear of them; the bar is also what the window is dragged by.
     let lead = if cfg!(target_os = "macos") { 84.0 } else { 12.0 };
-    let mut bar = row().key("toolbar").w_full().h(44.0).pl(lead).pr(12.0).gap(12.0).center_y().window_drag()
+    // What the bar holds differs from one screen to the other: what stays (Pause, Menu) is
+    // at its new place at once, and what belongs to the list comes and goes with the list.
+    let (views, filter) = (theme::swapped("toolbar-views", views), filter.transition(rune::Transition::none()));
+    let mut bar = row().key("toolbar").w_full().h(44.0).pl(lead).pr(12.0).gap(12.0).center_y().window_drag().motion(rune::Spring::NONE)
         .fill(ui.bg_secondary).border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
         .child(screens)
         .child(left);
@@ -1060,14 +1197,15 @@ fn toolbar(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
     };
     bar = bar.child(pause);
     if s.screen == Screen::Traffic {
-        bar = bar.child(tool_button(ui, "Clear", false).key("clear").help("Hide what was recorded so far; no file is deleted")
+        bar = bar.child(tool_button(ui, "Clear", false).key("clear").transition(rune::Transition::none()).help("Hide what was recorded so far; no file is deleted")
             .on_press(|s: &mut WinState| s.clear()));
     }
     bar.child(tool_button(ui, "Menu ▾", s.menu).key(MENU_KEY).on_press(|s: &mut WinState| {
         s.menu = !s.menu;
         if s.menu {
-            // What the menu says of the proxy is what the proxy says now.
-            s.refresh_status();
+            // What the menu says of the proxy is what the proxy says now: asked on a
+            // worker, so that the menu opens whether or not the proxy answers.
+            s.refresh_status_soon();
         }
     }))
 }
@@ -1151,8 +1289,8 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
 /// The right-hand pane: the selected exchange, a tab of it at a time.
 fn detail(s: &WinState, ui: &Rc<Ui>) -> El {
     let Some(e) = s.selected.and_then(|seq| s.model.entry(seq)) else {
-        return el().grow(1.0).min_w(0.0).h_full().center()
-            .child(text("Select an exchange to see it in full.").font(font(400.0, 13.0, 18.0)).color(ui.text_muted));
+        return theme::swapped("detail-none", el().grow(1.0).min_w(0.0).h_full().center()
+            .child(text("Select an exchange to see it in full.").font(font(400.0, 13.0, 18.0)).color(ui.text_muted)));
     };
     let seq = e.seq;
     let many = s.also.len() + 1;
@@ -1172,9 +1310,10 @@ fn detail(s: &WinState, ui: &Rc<Ui>) -> El {
             .child(text(summary(e, s.model.stopped())).font(font(500.0, 12.0, 16.0)).color(outcome_ink(ui, e)).selectable(true).truncate().grow(1.0).min_w(0.0))
             .child(again))
         .child(detail::tab_bar(ui, &Tab::ALL, s.tab, |s, tab| s.tab = tab));
-    col().grow(1.0).min_w(0.0).h_full()
+    // Another exchange is another pane, head and all: nothing of the one before stays.
+    theme::swapped(format!("detail-of-{seq}"), col().grow(1.0).min_w(0.0).h_full()
         .child(head)
-        .child(detail::tab_body(ui, &s.detail, "detail", s.model.dir(), e.seq, e.conn, s.tab, |s| &mut s.detail))
+        .child(detail::tab_body(ui, &s.detail, "detail", s.model.dir(), e.seq, e.conn, s.tab, |s| &mut s.detail)))
 }
 
 fn status_line(s: &WinState, ui: &Rc<Ui>) -> El {

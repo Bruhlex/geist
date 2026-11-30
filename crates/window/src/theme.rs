@@ -111,6 +111,15 @@ pub fn mono(size: f32) -> TextStyle {
     font(400.0, size, size * 1.5).mono()
 }
 
+/// Content that takes the place of other content: a page, a tab's body, another exchange.
+/// `key` names what it shows, so that nothing of what was there before is taken for the
+/// same element (the toolkit would move it to its new place, and fade one page through
+/// the other), and it is there the frame it is shown and gone the frame it is replaced.
+/// Motion is for what stays and changes in place: a list that reflows, a folder that opens.
+pub fn swapped(key: impl Into<String>, content: El) -> El {
+    content.key(key).transition(rune::Transition::none())
+}
+
 /// A scrolling box: the content scrolls behind a 4-point bar. Bound its height.
 pub fn scroll(ui: &Ui, content: El) -> El {
     let style = ScrollBarStyle::from_kit(&ui.k).thumb(ui.scrollbar).thumb_hover(ui.scrollbar).width(4.0).hover_width(4.0);

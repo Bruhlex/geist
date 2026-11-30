@@ -123,7 +123,8 @@ fn render(marks: &Marks) -> String {
 /// when there is no `marks.json`, an error when there is one that cannot be read as marks.
 /// For whoever may not write to the session (the Data API).
 pub fn read(session_dir: &Path) -> io::Result<Marks> {
-    match fs::read(session_dir.join(FILE)) {
+    // Looked at before it is opened: a FIFO of that name would be waited on for good.
+    match crate::files::read_regular(&session_dir.join(FILE)) {
         Ok(bytes) => parse(&bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Marks::default()),
         Err(e) => Err(e),
@@ -132,6 +133,9 @@ pub fn read(session_dir: &Path) -> io::Result<Marks> {
 
 /// The lock every change is made under. Held until the file is dropped.
 fn lock(session_dir: &Path) -> io::Result<File> {
+    // Never through a link, and never something that is not a file (a FIFO would be
+    // waited on): the directory may have been made by somebody else.
+    crate::files::regular_or_absent(&session_dir.join(LOCK))?;
     let file = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(session_dir.join(LOCK))?;
     file.lock()?;
     Ok(file)
@@ -183,10 +187,16 @@ pub fn update(session_dir: &Path, change: impl FnOnce(&mut Marks)) -> io::Result
     }
     marks.entries.retain(|_, mark| !mark.is_empty());
     let temporary = session_dir.join(TEMPORARY);
+    // Whatever has that name goes first (a link itself, not what it points at), and the
+    // file is then made new: `create_new` refuses a name that exists, a link included, so
+    // nothing outside the directory is ever written through one.
+    match fs::remove_file(&temporary) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let written = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&temporary)
         .and_then(|mut file| file.write_all(render(&marks).as_bytes()))

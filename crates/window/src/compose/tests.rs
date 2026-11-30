@@ -139,13 +139,15 @@ fn params_and_url_stay_in_step() {
     params.swap(0, 2);
     params.push(Field::new("page size", "10&more"));
     draft.set_params(params);
-    assert_eq!(draft.url, "https://shop.example.com/search?tag=y&tag=z&q=a%20b&empty=&bare=&page%20size=10%26more#results");
+    // (What was not changed keeps its spelling: `bare` stays without an `=`. This test
+    // once asserted that it was rewritten as `bare=`; that was the fault.)
+    assert_eq!(draft.url, "https://shop.example.com/search?tag=y&tag=z&q=a%20b&empty=&bare&page%20size=10%26more#results");
 
     // Switched off, a parameter leaves the URL and keeps its place in the list …
     let mut params = draft.params.clone();
     params[1].on = false;
     draft.set_params(params);
-    assert_eq!(draft.url, "https://shop.example.com/search?tag=y&q=a%20b&empty=&bare=&page%20size=10%26more#results");
+    assert_eq!(draft.url, "https://shop.example.com/search?tag=y&q=a%20b&empty=&bare&page%20size=10%26more#results");
     // … also when the URL is typed into afterwards.
     draft.set_url("https://shop.example.com/search?tag=y&q=new#results");
     assert_eq!(draft.params, vec![Field::new("tag", "y"), Field { on: false, name: "tag".into(), value: "z".into() }, Field::new("q", "new")]);
@@ -370,7 +372,8 @@ fn curl_render_then_parse_round_trips() {
     }
 
     // What is switched off is not in the command; a form body is written as it is sent; a
-    // body that is no text is written so that a shell makes the same bytes of it.
+    // body that is no text is not written into the command at all (see
+    // `a_binary_body_is_read_from_a_file_by_the_curl_command`).
     let mut partly = get.clone();
     partly.headers[1].on = false;
     let mut params = partly.params.clone();
@@ -384,8 +387,8 @@ fn curl_render_then_parse_round_trips() {
     let mut binary = post.clone();
     binary.body = Body::Bytes(vec![0x00, 0xff, b'\'', b'a', 0x0a]);
     let command = curl::render(&binary);
-    assert!(command.contains("$'\\x00\\xff\\'a\\n'"), "{command}");
-    assert_eq!(curl::parse(&command).unwrap().body, binary.body);
+    assert!(command.ends_with("--data-binary @BODY_FILE"), "{command}");
+    assert_eq!(curl::parse(&command).unwrap().body, Body::File(PathBuf::from("BODY_FILE")));
 }
 
 fn draft_named(id: u64, name: &str) -> Draft {
@@ -682,4 +685,298 @@ fn open_drafts_survive_a_restart() {
     let mut c = c;
     let id = c.new_draft().draft.id;
     assert!(c.open[..2].iter().all(|open| open.draft.id != id));
+}
+
+/// What "Format JSON" makes of a body is sent: it moves white space and nothing else.
+#[test]
+fn format_json_changes_no_value() {
+    use super::OpenDraft;
+    for body in [
+        r#"{"id":18446744073709551616,"amount":10.0,"tiny":0.1000000000000000055511151231257827}"#,
+        r#"{"id":12345678901234567890123,"price":1.10}"#,
+        r#"{"a":1,"a":2}"#,
+        r#"{"e":"é\/","list":[1,[],{}]}"#,
+    ] {
+        let mut draft = Draft::new(1);
+        draft.body = Body::Text(body.into());
+        let mut open = OpenDraft::new(draft, None);
+        assert_eq!(open.format_json(), Ok(()), "{body}");
+        let Body::Text(after) = &open.draft.body else { panic!() };
+        assert!(after.contains('\n'), "it was not indented: {after}");
+        // Without the white space outside its strings it is what it was, byte for byte.
+        let packed: String = after.split('\n').map(str::trim_start).collect::<Vec<_>>().join("").replace("\": ", "\":");
+        assert_eq!(packed, body);
+        assert_eq!(open.edits.body.text, *after, "the field shows it");
+    }
+    // What is no JSON is said, and stays as it is.
+    let mut draft = Draft::new(1);
+    draft.body = Body::Text("{\"a\":".into());
+    let mut open = OpenDraft::new(draft, None);
+    let why = open.format_json().unwrap_err();
+    assert!(why.starts_with("the body is not JSON"), "{why}");
+    assert_eq!(open.draft.body, Body::Text("{\"a\":".into()));
+}
+
+/// The arguments a shell hands to `curl` for `command`, one per line in angle brackets.
+fn shell_words(shell: &str, command: &str) -> String {
+    let script = format!("curl() {{ for a in \"$@\"; do printf '<%s>\\n' \"$a\"; done; }}\n{command}\n");
+    let out = std::process::Command::new(shell).arg("-c").arg(&script).output().unwrap();
+    assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A body that is not text cannot be an argument of a command (no argument holds a NUL
+/// byte): the command reads it from a file, and says which file is meant.
+#[test]
+fn a_binary_body_is_read_from_a_file_by_the_curl_command() {
+    let mut draft = Draft::new(1);
+    draft.method = "POST".into();
+    draft.set_url("https://shop.example.com/upload");
+    draft.headers = on(&[("Content-Type", "application/octet-stream")]);
+    draft.body = Body::Bytes(vec![0x1f, 0x8b, 0x08, 0x00, 0xff, b'\'', b'a', 0x0a, 0x00, b'z']);
+
+    // Nothing names a file that holds it: a placeholder, and a note that says so.
+    let made = curl::render_noted(&draft, None);
+    assert!(made.command.contains("--data-binary @BODY_FILE"), "{}", made.command);
+    assert!(!made.command.contains("$'") && !made.command.contains("\\x") && !made.command.contains('\0'), "{}", made.command);
+    let note = made.note.expect("a placeholder is explained");
+    assert!(note.contains("BODY_FILE") && note.contains("10 bytes") && note.contains("not text"), "{note}");
+    assert_eq!(curl::render(&draft), made.command);
+
+    // A recorded body is in a file already: that file is named, quoted for the shell.
+    let file = Path::new("/tmp/a session's dir/raw/000012.req");
+    let made = curl::render_noted(&draft, Some(file));
+    assert!(made.note.as_deref().is_some_and(|note| note.contains("/tmp/a session's dir/raw/000012.req")), "{:?}", made.note);
+    for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+        let words = shell_words(shell, &made.command);
+        assert!(words.contains("<--data-binary>\n<@/tmp/a session's dir/raw/000012.req>\n"), "{shell}: {words}");
+        assert!(words.contains("<https://shop.example.com/upload>"), "{shell}: {words}");
+    }
+
+    // Text with a NUL in it is no argument either.
+    draft.body = Body::Text("a\0b".into());
+    let made = curl::render_noted(&draft, None);
+    assert!(made.command.contains("--data-binary @BODY_FILE") && !made.command.contains('\0') && made.note.is_some(), "{}", made.command);
+
+    // Text is written into the command as before, and nothing is noted.
+    draft.body = Body::Text("it's text".into());
+    let made = curl::render_noted(&draft, Some(file));
+    assert!(made.command.contains("--data-raw 'it'\\''s text'") && made.note.is_none(), "{}", made.command);
+}
+
+/// curl reads `[1-3]` and `{a,b}` in a URL as ranges and lists of its own: a URL that has
+/// such characters is sent as it is only with `--globoff`.
+#[test]
+fn a_url_with_brackets_or_braces_is_sent_as_it_is() {
+    for (url, globoff) in [
+        ("https://shop.example.com/items?ids[]=1&ids[]=2", true),
+        ("https://shop.example.com/v1/{id}/x", true),
+        ("https://[::1]:8443/x", true),
+        ("https://shop.example.com/plain?a=1", false),
+    ] {
+        let mut draft = Draft::new(1);
+        draft.set_url(url);
+        let command = curl::render(&draft);
+        assert_eq!(command.contains("--globoff"), globoff, "{command}");
+        assert!(command.starts_with("curl "), "{command}");
+        let back = curl::parse(&command).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_eq!((back.url.as_str(), back.method.as_str()), (url, "GET"), "{command}");
+        for shell in ["/bin/sh", "/bin/zsh"] {
+            assert!(shell_words(shell, &command).contains(&format!("<{url}>\n")), "{shell}: {command}");
+        }
+    }
+}
+
+/// What nobody touched goes out byte for byte: a parameter without `=`, an empty one,
+/// characters a browser would have encoded. Only the row that is edited is written anew.
+#[test]
+fn parameters_that_are_not_touched_keep_their_bytes() {
+    use super::{List, OpenDraft};
+    let urls = [
+        "https://h.example/p?debug&x=1",
+        "https://h.example/p?",
+        "https://h.example/p?a=1&&b=2",
+        "https://h.example/p?a=1&",
+        "https://h.example/p?=",
+        "https://h.example/p?a=1&=&b=2",
+        "https://h.example/p?=v",
+        "https://h.example/p?q=a+b&r=%2F%20&s=a=b",
+        "https://h.example/p?q=caf\u{e9}",
+        "https://h.example/p?q=a;b",
+        "https://h.example/p?x=1#frag?y=2",
+    ];
+    for url in urls {
+        let raw = recorded("GET", url, "HTTP/1.1", &[("Host", "h.example")]);
+        let draft = Draft::from_entry(&raw, b"");
+        assert_eq!(draft.to_request().unwrap().url, url, "nothing was edited");
+        // Through the fields and back, as after any keystroke elsewhere.
+        let mut open = OpenDraft::new(draft.clone(), None);
+        open.absorb();
+        assert_eq!((open.draft.url.as_str(), open.draft.to_request().unwrap().url.as_str()), (url, url), "absorbed");
+        // "Add parameter", and nothing typed into the new row.
+        open.add_row(List::Params);
+        assert_eq!((open.draft.url.as_str(), open.draft.to_request().unwrap().url.as_str()), (url, url), "a row was added");
+        assert_eq!(open.edits.url.text, url);
+    }
+
+    // Another row is edited: the rest stays as it stands.
+    let edited = |url: &str, row: usize, value: &str| {
+        let raw = recorded("GET", url, "HTTP/1.1", &[("Host", "h.example")]);
+        let mut open = OpenDraft::new(Draft::from_entry(&raw, b""), None);
+        open.edits.params[row].value.replace_text(value);
+        open.absorb();
+        assert_eq!(open.edits.url.text, open.draft.url);
+        open.draft.to_request().unwrap().url
+    };
+    assert_eq!(edited("https://h.example/p?debug&x=1", 1, "2"), "https://h.example/p?debug&x=2");
+    assert_eq!(edited("https://h.example/p?a=1&=&b=2", 2, "3"), "https://h.example/p?a=1&=&b=3");
+    assert_eq!(edited("https://h.example/p?q=caf\u{e9}&n=1#top", 1, "2"), "https://h.example/p?q=caf\u{e9}&n=2#top");
+    assert_eq!(edited("https://h.example/p?q=a+b&r=%2F%20&s=a=b", 0, "c d"), "https://h.example/p?q=c%20d&r=%2F%20&s=a=b");
+    // The row that is edited is written as a parameter is: with its `=`, and encoded.
+    assert_eq!(edited("https://h.example/p?debug&x=1", 0, "on"), "https://h.example/p?debug=on&x=1");
+    assert_eq!(edited("https://h.example/p?q=caf\u{e9}", 0, "caf\u{e9}s"), "https://h.example/p?q=caf%C3%A9s");
+
+    // Two parameters that say the same keep their own spelling each, in their order.
+    let mut draft = Draft::new(1);
+    draft.set_url("https://h.example/p?t&t=&t");
+    assert_eq!(draft.params, on(&[("t", ""), ("t", ""), ("t", "")]));
+    let mut params = draft.params.clone();
+    params.push(Field::new("z", "1"));
+    draft.set_params(params);
+    assert_eq!(draft.url, "https://h.example/p?t&t=&t&z=1");
+    // Rows that say the same cannot be told apart: of three, the one that is left takes
+    // the first spelling. Removed or switched off, a row leaves the URL.
+    let mut params = draft.params.clone();
+    params.remove(0);
+    params[1].on = false;
+    draft.set_params(params);
+    assert_eq!(draft.url, "https://h.example/p?t&z=1");
+    assert_eq!(draft.params.len(), 3);
+}
+
+fn saved_urls(dir: &Path) -> Vec<String> {
+    let mut urls: Vec<String> = Saved::load(dir).0.folders.iter().flat_map(|f| f.drafts.iter().map(|d| d.url.clone())).collect();
+    urls.sort();
+    urls
+}
+
+fn open_urls(dir: &Path) -> Vec<String> {
+    let mut urls: Vec<String> = Open::load(dir).0.drafts.iter().map(|d| d.url.clone()).collect();
+    urls.sort();
+    urls
+}
+
+/// Two windows keep their requests in the same three files. What one of them writes is
+/// what is on the disk now with its own changes, not what it had in memory when it started.
+#[test]
+fn two_windows_do_not_write_over_each_other() {
+    use super::{Compose, Target};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("config");
+    let (mut a, mut b) = (Compose::load(&dir, None), Compose::load(&dir, None));
+    let make = |c: &mut Compose, url: &str| {
+        let open = c.new_draft();
+        open.draft.set_url(url);
+        open.refresh();
+        c.save_current(0);
+        assert!(!c.notice.contains("could not"), "{}", c.notice);
+        c.current().unwrap().draft.id
+    };
+    let first = make(&mut a, "https://h.example/from-a");
+    make(&mut a, "https://h.example/from-a-2");
+    make(&mut b, "https://h.example/from-b");
+    assert_eq!(saved_urls(&dir), ["https://h.example/from-a", "https://h.example/from-a-2", "https://h.example/from-b"], "one window's save lost the other's requests");
+    // Whoever saved last shows what the other one saved, too.
+    assert_eq!(b.saved.folders.iter().map(|f| f.drafts.len()).sum::<usize>(), 3);
+
+    // What one window deletes is not brought back by the other's next save.
+    a.delete(Target::Saved(first));
+    assert_eq!(saved_urls(&dir), ["https://h.example/from-a-2", "https://h.example/from-b"]);
+    make(&mut b, "https://h.example/from-b-2");
+    assert_eq!(saved_urls(&dir), ["https://h.example/from-a-2", "https://h.example/from-b", "https://h.example/from-b-2"]);
+    // A change made in one window to a request the other one has, too, stays.
+    let shared = b.saved.folders[0].drafts.iter().find(|d| d.url.ends_with("/from-a-2")).unwrap().id;
+    b.open_saved(shared);
+    b.current_mut().unwrap().draft.method = "PUT".into();
+    b.save_current(0);
+    make(&mut a, "https://h.example/from-a-3");
+    assert_eq!(Saved::load(&dir).0.get(shared).map(|d| d.method.clone()), Some("PUT".into()), "an older copy was written over a newer one");
+
+    // The open drafts of both are kept, each window's own.
+    a.flush(None);
+    b.flush(None);
+    let all = open_urls(&dir);
+    for url in ["https://h.example/from-a", "https://h.example/from-a-2", "https://h.example/from-a-3", "https://h.example/from-b", "https://h.example/from-b-2"] {
+        assert!(all.iter().any(|have| have == url), "{url} is not among the open drafts on disk: {all:?}");
+    }
+    // A draft one window closes leaves the file; the other window's stay.
+    let before = open_urls(&dir).len();
+    let at = a.open.iter().position(|open| open.draft.url.ends_with("/from-a-3")).unwrap();
+    a.close(at);
+    a.flush(None);
+    let after = open_urls(&dir);
+    assert_eq!(after.len(), before - 1);
+    assert!(!after.iter().any(|url| url.ends_with("/from-a-3")) && after.iter().any(|url| url.ends_with("/from-b-2")), "{after:?}");
+    // And neither window has taken the other's tabs.
+    assert!(a.open.iter().all(|open| open.draft.url.contains("/from-a")) && b.open.iter().all(|open| !open.draft.url.contains("/from-a-3")));
+
+    // The history is added to, not replaced.
+    a.history.push(&draft_named(1, "sent by a"), 1, Path::new("/tmp/sessions/one"), 100);
+    a.write_history();
+    b.history.push(&draft_named(2, "sent by b"), 1, Path::new("/tmp/sessions/two"), 200);
+    b.write_history();
+    a.history.sent[0].status = Some(204);
+    a.write_history();
+    let (history, _) = History::load(&dir);
+    assert_eq!(history.sent.iter().map(|sent| (sent.draft.name.as_str(), sent.status)).collect::<Vec<_>>(), [("sent by b", None), ("sent by a", Some(204))]);
+    assert_eq!(files(&dir), ["compose-history.json", "compose-open.json", "compose.json"], "nothing else is left in the directory");
+}
+
+/// A file that cannot be read is not a file that is empty: nothing is written over it.
+#[test]
+fn a_file_that_cannot_be_read_is_not_written_over() {
+    use super::Compose;
+    use std::os::unix::fs::PermissionsExt;
+    let precious = || Saved { folders: vec![Folder { name: "Precious".into(), drafts: (1..=20).map(|n| draft_named(n, &format!("kept {n}"))).collect() }] };
+    let add = |c: &mut Compose| {
+        c.new_draft().draft.set_url("https://h.example/new");
+        c.save_current(0);
+    };
+
+    // One byte of it has gone bad: it is no text any more. Set aside, like any file that
+    // is not what this program wrote, and the window starts with nothing saved.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("config");
+    precious().save(&dir).unwrap();
+    let path = dir.join("compose.json");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[40] = 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    let mut c = Compose::load(&dir, None);
+    assert!(c.notice.contains("compose.json.broken"), "{}", c.notice);
+    assert_eq!(std::fs::read(dir.join("compose.json.broken")).unwrap(), bytes, "what was there is kept, byte for byte");
+    add(&mut c);
+    assert_eq!(saved_urls(&dir), ["https://h.example/new"]);
+    assert_eq!(std::fs::read(dir.join("compose.json.broken")).unwrap(), bytes);
+
+    // It cannot be read at all (no permission): it is left alone for as long as the
+    // window is open, and the window says so, when it opens and whenever it would write.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("config");
+    precious().save(&dir).unwrap();
+    let path = dir.join("compose.json");
+    let before = std::fs::read(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let mut c = Compose::load(&dir, None);
+    assert!(c.notice.contains("compose.json") && c.notice.contains("could not be read") && c.notice.contains("nothing is written to it"), "{}", c.notice);
+    c.notice.clear();
+    add(&mut c);
+    assert!(c.notice.contains("not written") && c.notice.contains("compose.json"), "{}", c.notice);
+    // The other two files are written as ever.
+    c.flush(None);
+    assert_eq!(open_urls(&dir), ["https://h.example/new"]);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before, "the file that could not be read was written over");
+    assert_eq!(Saved::load(&dir).0, precious());
+    assert_eq!(files(&dir), ["compose-open.json", "compose.json"]);
 }

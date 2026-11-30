@@ -749,6 +749,10 @@ fn a_hundred_thousand_entries_load_and_filter_quickly() {
     }
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("index.jsonl"), &index).unwrap();
+    // What makes the opening quick is that such lines are read without the JSON parser.
+    // The time alone does not show it on a fast machine: every exchange's line is asked.
+    let slow = index.lines().filter(|line| !line.contains("\"kind\":\"conn\"") && !reads_fast(line)).count();
+    assert_eq!(slow, 0, "{slow} of the exchanges' lines are read by the JSON parser, not by the fast reader");
 
     let begun = Instant::now();
     let model = Model::open(tmp.path()).unwrap();

@@ -422,7 +422,7 @@ pub(crate) fn exchange_text(x: &ExchangeView<'_>) -> String {
 }
 
 /// How much of one WebSocket message the list shows.
-const WS_MESSAGE_SHOWN: usize = 4096;
+pub(crate) const WS_MESSAGE_SHOWN: usize = 4096;
 
 /// The WebSocket messages of an exchange as a list: a line per message (when its first
 /// frame had passed, `>>>` from the client or `<<<` from the site, its number, what it is,

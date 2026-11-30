@@ -630,7 +630,7 @@ fn identity(s: &WinState, ui: &Ui, open: &OpenDraft) -> El {
 fn editor(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
     let c = &s.compose;
     let frame = col().grow(1.25).min_w(0.0).h_full().child(draft_tabs(s, ui));
-    let Some(open) = c.current() else { return frame.child(nothing_open(ui)) };
+    let Some(open) = c.current() else { return frame.child(theme::swapped("compose-nothing-open", nothing_open(ui))) };
     let d = &open.draft;
 
     let name = row().w_full().gap(8.0).center_y()
@@ -643,8 +643,9 @@ fn editor(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
         .child(tool_button(ui, "Copy as cURL", false).key("compose-copy-curl").help("Copy a cURL command that sends this request")
             .on_press_tx(|s: &mut WinState, tx: &mut Tx| {
                 if let Some(open) = s.compose.current() {
-                    tx.copy(super::curl::render(&open.draft));
-                    s.compose.notice = "Copied as a cURL command.".into();
+                    let made = open.curl();
+                    tx.copy(made.command);
+                    s.compose.notice = made.note.map_or_else(|| "Copied as a cURL command.".to_string(), |note| format!("Copied as a cURL command. {note}"));
                 }
             }))
         .child(tool_button(ui, "Save  ⌘S", false).key("compose-save").help("Keep this request in the list on the left").on_press(|s: &mut WinState| s.compose.save_current(0)));
@@ -672,7 +673,7 @@ fn editor(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
     let key = format!("compose-section-{}-{:?}", d.id, open.section);
     let content = match open.section {
         // The body's box fills the section and scrolls by itself.
-        Section::Body => el().w_full().grow(1.0).min_h(0.0).padding(14.0).child(body(ui, open)),
+        Section::Body => el().w_full().grow(1.0).min_h(0.0).padding(14.0).child(theme::swapped(format!("compose-body-of-{}-{:?}", d.id, open.body_kind()), body(ui, open))),
         section => {
             let inner = match section {
                 Section::Params => params(ui, open),
@@ -682,6 +683,9 @@ fn editor(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
             el().w_full().grow(1.0).min_h(0.0).child(scroll(ui, col().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(14.0).child(inner)))
         }
     };
+    // Another draft is another editor, and another section another content: shown at once,
+    // with nothing of the one before in it.
+    let (top, content) = (theme::swapped(format!("compose-top-{}", d.id), top), theme::swapped(format!("compose-content-{}-{:?}", d.id, open.section), content));
     let mut frame = frame.child(top).child(el().w_full().h(1.0).fill(ui.border)).child(content);
     if !c.notice.is_empty() {
         frame = frame.child(row().w_full().px(14.0).py(7.0).gap(8.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], ui.border).fill(ui.bg_secondary)
@@ -694,7 +698,16 @@ fn editor(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
 // ── The answer ──────────────────────────────────────────────────────────────────────────────
 
 fn answer(s: &WinState, ui: &Rc<Ui>) -> El {
-    let pane = col().grow(1.0).min_w(0.0).h_full().fill(ui.bg_primary);
+    // Keyed by the draft and by what there is of its answer: each is a pane of its own.
+    let what = s.compose.current().map_or("none".to_string(), |open| {
+        format!("{}-{}", open.draft.id, match open.answer.as_ref().map(|answer| &answer.state) {
+            None => "unsent".to_string(),
+            Some(AnswerState::Sending) => "sending".to_string(),
+            Some(AnswerState::Refused(_)) => "refused".to_string(),
+            Some(AnswerState::Begun(seq)) => format!("exchange-{seq}"),
+        })
+    });
+    let pane = theme::swapped(format!("compose-answer-{what}"), col().grow(1.0).min_w(0.0).h_full().fill(ui.bg_primary));
     let middle = |what: &str| el().w_full().grow(1.0).min_h(0.0).center().px(36.0).child(text(what).font(font(400.0, 13.0, 19.0)).color(ui.text_muted).w_full().wrap().align(Align::Center).selectable(true));
     let Some(open) = s.compose.current() else { return pane.child(middle("The answer to what you send is shown here.")) };
     let (Some(answer), Some((line, wrong))) = (&open.answer, s.answer_line(open)) else {

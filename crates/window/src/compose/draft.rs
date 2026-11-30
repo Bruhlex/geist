@@ -10,7 +10,10 @@
 //! query taken apart, each piece as it stands in the URL (percent-encoding is not undone:
 //! what is shown is what is sent). [`Draft::set_url`] reads the parameters out of a new
 //! URL, [`Draft::set_params`] writes changed parameters back into it; a parameter that is
-//! switched off is not in the URL and keeps its place in the list.
+//! switched off is not in the URL and keeps its place in the list. Writing back touches
+//! only what was changed: a parameter that was not keeps the bytes it has in the URL
+//! (`?debug` stays `?debug`, raw `é` stays raw), and a change that changes nothing that is
+//! sent leaves the URL alone.
 //!
 //! **Content-Length.** A `content-length` line that is there follows the body, in its
 //! place, unless the person typed its value themselves ([`Draft::content_length_typed`]):
@@ -152,12 +155,50 @@ pub fn query_fields(url: &str) -> Vec<Field> {
     }).collect()
 }
 
-/// `url` with `fields` as its query: those that are switched on, in order.
+/// The pieces of `url`'s query as they stand between its `&`s, the empty ones left out:
+/// what [`query_fields`] reads the parameters from, one piece each.
+fn query_pieces(url: &str) -> Vec<&str> {
+    parts(url).1.map_or_else(Vec::new, |query| query.split('&').filter(|piece| !piece.is_empty()).collect())
+}
+
+/// The pieces of a query that says `fields` (those that are switched on, in order), each
+/// taken from `url` as it stands there when `url` has it: a parameter nobody touched keeps
+/// its bytes, be it `debug` without an `=`, a lone `=`, or characters that would be
+/// percent-encoded if they were written anew. Only what `url` does not have is written
+/// anew, as `name=value`, encoded as far as a query needs it.
+fn pieces_for(url: &str, fields: &[Field]) -> Vec<String> {
+    let there = query_pieces(url);
+    let said: Vec<(&str, &str)> = there.iter().map(|piece| piece.split_once('=').unwrap_or((piece, ""))).collect();
+    let mut taken = vec![false; there.len()];
+    // Where the last piece was taken from: two that say the same are told apart by order.
+    let mut after = 0;
+    let mut out = Vec::new();
+    for field in fields.iter().filter(|f| f.on) {
+        let says = |at: &usize| !taken[*at] && said[*at] == (field.name.as_str(), field.value.as_str());
+        let found = (after..there.len()).find(says).or_else(|| (0..after.min(there.len())).find(says));
+        match found {
+            Some(at) => {
+                taken[at] = true;
+                after = at + 1;
+                out.push(there[at].to_string());
+            }
+            // A row nothing was typed into yet is not a parameter.
+            None if field.is_blank() => {}
+            None => out.push(format!("{}={}", encode_piece(&field.name, true), encode_piece(&field.value, false))),
+        }
+    }
+    out
+}
+
+/// `url` with `fields` as its query: those that are switched on, in order. A parameter
+/// `url` has already is written as it stands there ([`pieces_for`]); when the query would
+/// say what it says now, `url` comes back untouched, down to an `&` too many.
 pub fn with_query(url: &str, fields: &[Field]) -> String {
+    let query = pieces_for(url, fields);
+    if query == query_pieces(url) {
+        return url.to_string();
+    }
     let (base, _, fragment) = parts(url);
-    let query: Vec<String> = fields.iter().filter(|f| f.on && !f.is_blank())
-        .map(|f| format!("{}={}", encode_piece(&f.name, true), encode_piece(&f.value, false)))
-        .collect();
     if query.is_empty() { format!("{base}{fragment}") } else { format!("{base}?{}{fragment}", query.join("&")) }
 }
 
@@ -290,12 +331,9 @@ impl Draft {
             return Err("the request has no URL yet".into());
         }
         // The URL is sent as it was typed whenever it says what the parameters say; only a
-        // draft whose two halves have come apart is put together again from the list.
-        let wanted: Vec<(String, String)> = self.params.iter().filter(|p| p.on && !p.is_blank())
-            .map(|p| (encode_piece(&p.name, true), encode_piece(&p.value, false)))
-            .collect();
-        let there: Vec<(String, String)> = query_fields(url).into_iter().map(|p| (p.name, p.value)).collect();
-        let url = if wanted == there { url.to_string() } else { with_query(url, &self.params) };
+        // draft whose two halves have come apart is put together again from the list, and
+        // then too every parameter the URL has keeps the bytes it has there.
+        let url = with_query(url, &self.params);
         let body = self.body_bytes()?;
         let mut headers = lines(&self.headers)?;
         if !self.content_length_typed {
