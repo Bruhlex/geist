@@ -130,7 +130,10 @@ fn text_response(out: &mut Respond, status: u16, text: &str) {
 /// One stream: one request and its response.
 async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Option<Arc<ClientIdentity>>) {
     let shared = &ctx.shared;
-    let Request { stream, headers: req_headers, body: recv, respond: mut out, .. } = request;
+    let Request { stream, headers: mut req_headers, body: recv, respond: mut out, .. } = request;
+    // The marker of a request Chrome made for the bridge comes off before anything else
+    // is made of the fields (see [`crate::bridge`]).
+    let bridged = crate::bridge::claim(shared, &mut req_headers, None);
     let pseudo = |name: &str| req_headers.iter().find(|h| h.name == name).map(|h| String::from_utf8_lossy(&h.value).into_owned());
     let method = pseudo(":method").unwrap_or_default();
     let scheme = pseudo(":scheme").unwrap_or_else(|| "https".to_string());
@@ -156,6 +159,7 @@ async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Opti
         return;
     };
 
+    crate::bridge::link(shared, bridged, &mut record);
     claim_identity(&mut record, identity.as_ref(), &url);
     for note in ctx.notes.iter() {
         record.note(note);

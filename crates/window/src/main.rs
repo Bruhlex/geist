@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use rune::{App, AppSpec, Waker};
 use geist_core::upstream::UpstreamConfig;
-use geist_core::{Config, Control, Limits, LocalTargets, Probe, Proxy, control, default_config_dir, session};
+use geist_core::{Config, Control, Limits, LocalTargets, Probe, Proxy, bridge, control, default_config_dir, session};
 
 use window::WinState;
 
@@ -103,7 +103,11 @@ static ARGS: OnceLock<Args> = OnceLock::new();
 /// runs on.
 fn start_proxy(args: &Args) -> io::Result<(geist_core::RunningProxy, tokio::runtime::Runtime)> {
     let listen = args.listen.unwrap_or_else(|| DEFAULT_HTTP.parse().expect("the default address"));
-    let cfg = Config {
+    // The bridge to the Chrome extension is on in the window's proxy, on its usual port.
+    // When that port is taken (another proxy has it), the proxy starts without: the
+    // "Chrome extension…" panel then says that there is no bridge.
+    let bridge_addr = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), bridge::DEFAULT_PORT);
+    let cfg = |with_bridge: bool| Config {
         listen,
         // `run` listens for SOCKS5 beside HTTP. Beside another port than the default one,
         // the system picks the port.
@@ -118,9 +122,13 @@ fn start_proxy(args: &Args) -> io::Result<(geist_core::RunningProxy, tokio::runt
         limits: Limits::default(),
         local_targets: LocalTargets::FromLoopbackOnly,
         api: None,
+        bridge: with_bridge.then(|| bridge::Options::at(bridge_addr)),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let running = runtime.block_on(Proxy::start(cfg))?;
+    let running = match runtime.block_on(Proxy::start(cfg(true))) {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse && e.to_string().contains("bridge") => runtime.block_on(Proxy::start(cfg(false)))?,
+        started => started?,
+    };
     Ok((running, runtime))
 }
 

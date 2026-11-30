@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use geist_core::api;
+use geist_core::bridge;
 use geist_core::http1::Header;
 use geist_core::marks::{self, Mark, Marks};
 use geist_core::replay::{self, ComposeRequest};
@@ -132,6 +133,12 @@ enum Command {
         #[command(subcommand)]
         command: SystemProxyCommand,
     },
+    /// The bridge to the Chrome extension: its token, whether an extension is connected, and
+    /// what the extension can be asked from here
+    Bridge {
+        #[command(subcommand)]
+        command: BridgeCommand,
+    },
     /// Open the window: on a session directory, on the proxy that is running, or with a proxy of its own
     Window {
         /// Handed to the window as they are: [SESSION_DIR] [--control PATH] [--listen ADDR]
@@ -178,6 +185,44 @@ struct ComposeArgs {
     wait: bool,
     #[command(flatten)]
     control: ControlArgs,
+}
+
+#[derive(Subcommand)]
+enum BridgeCommand {
+    /// Where a running proxy's bridge listens, whether an extension is connected, and what
+    /// the extension last said of itself
+    Status(ControlArgs),
+    /// Print the token to paste into the extension's options (made when there is none)
+    Token {
+        /// Replace the token: every extension paired with the old one is disconnected and
+        /// has to be given the new one
+        #[arg(long)]
+        new: bool,
+        #[command(flatten)]
+        ca: CaDir,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
+    /// Print the cookies Chrome would send for a URL, and those of the same host it would not
+    Cookies {
+        url: String,
+        /// Print them as the value of a `Cookie` header and nothing else
+        #[arg(long)]
+        header: bool,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
+    /// Send the Chrome profile the extension is in through the running proxy, or put back
+    /// what its proxy setting was
+    Proxy {
+        state: OnOff,
+        /// Only this host (`shop.example.com`, `*.example.com`); may be given more than once.
+        /// Without one: every site
+        #[arg(long = "host", value_name = "HOST")]
+        hosts: Vec<String>,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
 }
 
 #[derive(Subcommand)]
@@ -318,6 +363,11 @@ struct RunArgs {
     /// every program on this machine that asks
     #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "7777")]
     api: Option<u16>,
+    /// Listen for the Chrome extension (`extension/`) on 127.0.0.1, port 7778 unless one is
+    /// given: Compose can then use Chrome's cookies and send through Chrome. The extension
+    /// pairs with the token `geist bridge token` prints
+    #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "7778")]
+    bridge: Option<u16>,
 }
 
 fn at_least_one(text: &str) -> Result<usize, String> {
@@ -478,6 +528,7 @@ fn main() -> ExitCode {
         Some(Command::Api { port, sessions }) => done(serve_api(port, &sessions)),
         Some(Command::Ca { command }) => done(ca(command)),
         Some(Command::SystemProxy { command }) => done(system_proxy(command)),
+        Some(Command::Bridge { command }) => done(bridge_command(command)),
         Some(Command::Window { args }) => window(&args),
     };
     match result {
@@ -1083,6 +1134,87 @@ fn system_proxy_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// One cookie as `bridge cookies` lists it: `name=value`, then where it belongs and how.
+fn cookie_line(cookie: &serde_json::Value) -> String {
+    let text = |key: &str| cookie[key].as_str().unwrap_or_default();
+    let mut line = format!("{}={}  {}{}", text("name"), text("value"), text("domain"), text("path"));
+    for (key, label) in [("secure", "Secure"), ("httpOnly", "HttpOnly"), ("hostOnly", "host-only"), ("session", "session")] {
+        if cookie[key] == true {
+            line.push_str(&format!("  {label}"));
+        }
+    }
+    if let Some(same_site) = cookie["sameSite"].as_str().filter(|s| *s != "unspecified") {
+        line.push_str(&format!("  SameSite={same_site}"));
+    }
+    if let Some(site) = cookie["partitionKey"]["topLevelSite"].as_str() {
+        line.push_str(&format!("  partitioned for {site}"));
+    }
+    line
+}
+
+/// `bridge …`: the token is read from (and made in) the configuration directory; everything
+/// else is asked of the running proxy, which asks the extension.
+fn bridge_command(command: BridgeCommand) -> io::Result<()> {
+    match command {
+        BridgeCommand::Status(args) => print(&format!("{}\n", asked(&args.path(), &serde_json::json!({"cmd": "bridge", "op": "status"}))?)),
+        BridgeCommand::Token { new, ca, control } => {
+            let dir = ca.path();
+            let token = match new {
+                false => bridge::load_or_create_token(&dir)?,
+                // A proxy that is running replaces it itself, and lets go of the extension
+                // that had the old one. One that is not there has nothing to let go of.
+                true => match control::request_json(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "new-token"})) {
+                    Ok(reply) if reply["ok"] == true => bridge::load_or_create_token(&dir)?,
+                    _ => bridge::new_token(&dir)?,
+                },
+            };
+            if new {
+                eprintln!("a new token: paste it into the extension's options again (the old one no longer pairs)");
+            }
+            print_exact(&format!("{token}\n"))
+        }
+        BridgeCommand::Cookies { url, header, control } => {
+            let reply = asked(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "cookies", "url": url}))?;
+            if header {
+                return print(&format!("{}\n", reply["header"].as_str().unwrap_or_default()));
+            }
+            let mut out = String::new();
+            for cookie in reply["cookies"].as_array().into_iter().flatten() {
+                out.push_str(&cookie_line(cookie));
+                out.push('\n');
+            }
+            for left in reply["left_out"].as_array().into_iter().flatten() {
+                let text = |key: &str| left[key].as_str().unwrap_or_default();
+                out.push_str(&format!("not sent: {}  {}{}  ({})\n", text("name"), text("domain"), text("path"), text("why")));
+            }
+            if let Some(note) = reply["note"].as_str() {
+                out.push_str(&format!("note: {note}\n"));
+            }
+            if out.is_empty() {
+                out.push_str("Chrome holds no cookies for this URL\n");
+            }
+            print(&out)
+        }
+        BridgeCommand::Proxy { state, hosts, control } => {
+            if let Some(bad) = hosts.iter().find(|host| !bridge::is_host_pattern(host)) {
+                return Err(io::Error::other(format!("--host {bad:?} is not a host name: write shop.example.com or *.example.com")));
+            }
+            let reply = asked(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "proxy", "on": state == OnOff::On, "hosts": hosts}))?;
+            let proxy = &reply["proxy"];
+            let said = match (proxy["on"] == true, proxy["server"].as_str(), proxy["restored"].as_bool()) {
+                (true, server, _) => {
+                    let only: Vec<&str> = proxy["hosts"].as_array().into_iter().flatten().filter_map(|host| host.as_str()).collect();
+                    let scope = if only.is_empty() { "every site".to_string() } else { format!("only {}", only.join(", ")) };
+                    format!("Chrome is sent through the proxy at {} ({scope})", server.unwrap_or("its HTTP port"))
+                }
+                (false, _, Some(false)) => "Chrome is not going through the proxy, but its proxy setting is not what it was before: something else changed it meanwhile".to_string(),
+                (false, ..) => "Chrome is not going through the proxy: its proxy setting is what it was before".to_string(),
+            };
+            print(&format!("{said}\n"))
+        }
+    }
+}
+
 /// Asks the proxy to stop and returns when it says it has.
 fn stop(args: &ControlArgs) -> io::Result<()> {
     let reply = control::request(&args.path(), "stop")?;
@@ -1240,6 +1372,7 @@ fn run(args: RunArgs) -> io::Result<()> {
         limits: Limits { max_connections: args.max_connections, ..Limits::default() },
         local_targets: if args.allow_local_targets { LocalTargets::Always } else { LocalTargets::FromLoopbackOnly },
         api: args.api.map(api_addr),
+        bridge: args.bridge.map(|port| bridge::Options::at(api_addr(port))),
     };
     if let Some(warning) = network_warning(&network, args.allow_local_targets) {
         eprintln!("{warning}");
@@ -1267,6 +1400,9 @@ fn run(args: RunArgs) -> io::Result<()> {
         }
         if let Some(api) = running.api_addr() {
             println!("data api     http://{api}");
+        }
+        if let Some(bridge) = running.bridge_addr() {
+            println!("bridge       ws://{bridge} for the Chrome extension (its token: `geist bridge token`)");
         }
         // `mirror`, `profile:NAME` or `plain`, and the upstream proxy after it.
         let upstream = running.upstream_label();
@@ -1395,6 +1531,39 @@ mod tests {
             _ => panic!("`api a b` is not an `api`"),
         }
         assert!(Cli::try_parse_from(["geist", "api"]).is_err());
+    }
+
+    #[test]
+    fn the_bridge_is_off_unless_asked_for_and_on_port_7778_unless_told() {
+        let run = |args: &[&str]| match Cli::try_parse_from([&["geist", "run"], args].concat()).map(|cli| cli.command) {
+            Ok(Some(Command::Run(args))) => args.bridge,
+            _ => panic!("{args:?} is not a `run`"),
+        };
+        assert_eq!(run(&[]), None);
+        assert_eq!(run(&["--bridge"]), Some(7778));
+        assert_eq!(run(&["--bridge", "7790", "--api"]), Some(7790));
+        // A port, never an address: there is no way to name another interface.
+        assert!(Cli::try_parse_from(["geist", "run", "--bridge", "0.0.0.0:7778"]).is_err());
+        let bridge = |args: &[&str]| match Cli::try_parse_from([&["geist", "bridge"], args].concat()).map(|cli| cli.command) {
+            Ok(Some(Command::Bridge { command })) => command,
+            _ => panic!("{args:?} is not a `bridge`"),
+        };
+        assert!(matches!(bridge(&["status"]), BridgeCommand::Status(_)));
+        assert!(matches!(bridge(&["token"]), BridgeCommand::Token { new: false, .. }));
+        assert!(matches!(bridge(&["token", "--new"]), BridgeCommand::Token { new: true, .. }));
+        assert!(matches!(bridge(&["cookies", "https://shop.test/"]), BridgeCommand::Cookies { header: false, .. }));
+        match bridge(&["proxy", "on", "--host", "shop.test", "--host", "*.cdn.test"]) {
+            BridgeCommand::Proxy { state, hosts, .. } => assert!(state == OnOff::On && hosts == ["shop.test", "*.cdn.test"]),
+            _ => panic!("not a `bridge proxy`"),
+        }
+        assert!(matches!(bridge(&["proxy", "off"]), BridgeCommand::Proxy { state: OnOff::Off, .. }));
+        // No way to have Chrome fetch from the command line's side of the network: `fetch`
+        // is the window's, over the control socket.
+        assert!(Cli::try_parse_from(["geist", "bridge", "fetch", "https://shop.test/"]).is_err());
+        assert_eq!(
+            cookie_line(&serde_json::json!({"name": "sid", "value": "1", "domain": "shop.test", "path": "/", "secure": true, "httpOnly": true, "sameSite": "lax", "partitionKey": {"topLevelSite": "https://shop.test"}})),
+            "sid=1  shop.test/  Secure  HttpOnly  SameSite=lax  partitioned for https://shop.test"
+        );
     }
 
     #[test]

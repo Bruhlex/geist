@@ -1,6 +1,7 @@
 //! The core of Geist: everything but the interface.
 
 pub mod api;
+pub mod bridge;
 pub mod ca;
 pub mod caserve;
 mod connstore;
@@ -128,6 +129,10 @@ pub struct Config {
     /// The Data API: a read-only HTTP interface to this run's session, see [`api`]. `None`
     /// for none. The address must be a loopback one; any other is refused at start.
     pub api: Option<SocketAddr>,
+    /// The bridge to the Chrome extension: a WebSocket on a port of its own, see
+    /// [`bridge`]. `None` for none. The address must be a loopback one; any other is
+    /// refused at start.
+    pub bridge: Option<bridge::Options>,
 }
 
 pub struct Proxy;
@@ -143,6 +148,9 @@ impl Proxy {
         // found out one failed tunnel at a time.
         if let Some(addr) = cfg.api {
             api::check_loopback(addr)?;
+        }
+        if let Some(options) = &cfg.bridge {
+            bridge::check_loopback(options.addr)?;
         }
         if let Some(url) = &cfg.upstream.proxy {
             tls::check_upstream_proxy(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -160,6 +168,18 @@ impl Proxy {
         };
         let socks_addr = socks.as_ref().map(|l| l.local_addr()).transpose()?;
         let api = cfg.api.map(api::bind).transpose()?;
+        // The bridge's port, and the token an extension pairs with: made now when there is
+        // none, so that it can be read out and pasted before the first exchange.
+        let bridge = match cfg.bridge {
+            Some(options) => {
+                let listener = bridge::bind(&options).await?;
+                let token = bridge::load_or_create_token(&cfg.ca_dir)?;
+                let bridge = bridge::Bridge::new(&listener, options, &cfg.ca_dir, http_addr, token)?;
+                Some((listener, Arc::new(bridge)))
+            }
+            None => None,
+        };
+        let (bridge_listener, bridge) = bridge.unzip();
         let control = match &cfg.control {
             Control::Off => None,
             Control::PerPort => Some(control::default_control_path(http_addr.port())),
@@ -221,6 +241,7 @@ impl Proxy {
             stopped: tokio::sync::watch::channel(false).0,
             stopping: tokio::sync::Mutex::new(()),
             api: std::sync::Mutex::new(None),
+            bridge,
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {
@@ -234,6 +255,9 @@ impl Proxy {
             None => None,
         };
         listener::spawn_listeners(http, socks, shared.clone());
+        if let Some(listener) = bridge_listener {
+            bridge::spawn(listener, shared.clone());
+        }
         if let Some(listener) = control_listener {
             control::spawn(listener, shared.clone());
         }
@@ -286,6 +310,11 @@ impl RunningProxy {
     /// Where the Data API listens, when it was asked for.
     pub fn api_addr(&self) -> Option<SocketAddr> {
         self.api_addr
+    }
+
+    /// Where the bridge to the Chrome extension listens, when it was asked for.
+    pub fn bridge_addr(&self) -> Option<SocketAddr> {
+        self.shared.bridge.as_ref().map(|bridge| bridge.addr())
     }
 
     pub fn session(&self) -> &Arc<Session> {

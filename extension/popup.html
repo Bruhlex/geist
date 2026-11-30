@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Geist</title>
+  <link rel="stylesheet" href="pages.css">
+</head>
+<body class="popup">
+  <header>
+    <h1>Geist</h1>
+    <span id="state" class="pill">…</span>
+  </header>
+
+  <section>
+    <p id="line"></p>
+    <p id="note" class="warn" hidden></p>
+    <div class="row">
+      <button id="switch" class="primary" type="button">…</button>
+      <button id="off-now" class="danger" type="button" hidden>Switch off</button>
+    </div>
+    <label class="choice"><input type="radio" name="scope" id="scope-all" value="all" checked> Every site</label>
+    <label class="choice"><input type="radio" name="scope" id="scope-hosts" value="hosts"> <span id="scope-hosts-label">Only the hosts in the options</span></label>
+  </section>
+
+  <section>
+    <h2>Connection to the proxy</h2>
+    <p id="bridge"></p>
+    <button id="reconnect" type="button" hidden>Try again now</button>
+  </section>
+
+  <section>
+    <h2>Access to sites</h2>
+    <p id="access"></p>
+    <button id="grant" type="button" hidden>Allow on every site</button>
+  </section>
+
+  <footer>
+    <a id="certificate" href="http://geist.proxy/" target="_blank" rel="noreferrer">Certificate</a>
+    <a id="options" href="options.html" target="_blank">Options</a>
+  </footer>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
