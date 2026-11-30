@@ -200,17 +200,6 @@ fn setup(s: &mut WinState, waker: Waker) {
     if rune::is_headless() {
         return;
     }
-    // The configuration of the earlier name is copied before anything looks for it. When
-    // that fails nothing is started: a proxy of the window's would make a new CA where the
-    // copy belongs.
-    match geist_core::migrate::config_dir() {
-        Ok(Some(copied)) => eprintln!("geist-window: {copied}"),
-        Ok(None) => {}
-        Err(e) => {
-            *s = WinState::failed(e.to_string());
-            return;
-        }
-    }
     let args = ARGS.get().cloned().unwrap_or_default();
     *s = open(&args, waker.clone());
     // What is saved, what was sent, and the drafts that were open when the window closed.

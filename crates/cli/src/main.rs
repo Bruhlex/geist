@@ -16,7 +16,7 @@ use geist_core::rules::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Mat
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
-use geist_core::{Ca, Config, Control, Limits, LocalTargets, Probe, Proxy, caserve, control, default_config_dir, migrate, qr, session, sysproxy, wg};
+use geist_core::{Ca, Config, Control, Limits, LocalTargets, Probe, Proxy, caserve, control, default_config_dir, qr, session, sysproxy, wg};
 
 #[derive(Parser)]
 #[command(name = "geist", version, about = "Intercepts other programs' HTTP and HTTPS and records it")]
@@ -812,22 +812,8 @@ struct CaDir {
 }
 
 impl CaDir {
-    /// The one given, or the default one, into which the configuration of the earlier name
-    /// is copied the first time it is wanted ([`migrate_once`]).
     fn path(&self) -> PathBuf {
-        match &self.ca_dir {
-            Some(dir) => dir.clone(),
-            None => {
-                migrate_once();
-                default_config_dir()
-            }
-        }
-    }
-
-    /// The configuration directory of the earlier name when this one is the default: where
-    /// a version of that name may have saved what the system's proxy settings were.
-    fn earlier(&self) -> Option<PathBuf> {
-        self.ca_dir.is_none().then(migrate::earlier_config_dir)
+        self.ca_dir.clone().unwrap_or_else(default_config_dir)
     }
 
     /// The CA that is there. The commands that act on a CA do not make one in passing.
@@ -841,21 +827,6 @@ impl CaDir {
         }
         Ca::load_or_create(&dir)
     }
-}
-
-/// Copies the configuration directory of the earlier name to the default one when that is
-/// not there yet ([`migrate::config_dir`]), once, and says so. When the copy fails the
-/// command ends here: going on, it would make a new CA where the copy belongs.
-fn migrate_once() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| match migrate::config_dir() {
-        Ok(Some(copied)) => eprintln!("geist: {copied}"),
-        Ok(None) => {}
-        Err(e) => {
-            eprintln!("geist: {e}");
-            std::process::exit(1);
-        }
-    });
 }
 
 #[derive(Subcommand)]
@@ -1930,20 +1901,11 @@ fn system_proxy(command: SystemProxyCommand) -> io::Result<()> {
             }
         }
         SystemProxyCommand::Off { dir } => {
-            let (earlier, dir) = (dir.earlier(), dir.path());
-            match sysproxy::off_or_earlier(&dir, earlier.as_deref(), &mut SystemRunner)? {
-                sysproxy::PutBack::Saved => println!("system proxy off: the network services have what they had before"),
-                sysproxy::PutBack::Earlier(file) => {
-                    println!("system proxy off: the network services have what they had before, as saved under the earlier name in {}", file.display())
-                }
-                sysproxy::PutBack::EarlierNoLonger(file) => println!(
-                    "nothing to put back: no saved state in {}; the one saved under the earlier name in {} is for a proxy the system no longer points at; nothing was changed",
-                    dir.join(sysproxy::STATE_FILE).display(),
-                    file.display()
-                ),
-                sysproxy::PutBack::Nothing => {
-                    println!("nothing to put back: no saved state in {}; nothing was changed", dir.join(sysproxy::STATE_FILE).display())
-                }
+            let dir = dir.path();
+            if sysproxy::off(&dir, &mut SystemRunner)? {
+                println!("system proxy off: the network services have what they had before");
+            } else {
+                println!("nothing to put back: no saved state in {}; nothing was changed", dir.join(sysproxy::STATE_FILE).display());
             }
             Ok(())
         }
@@ -2467,17 +2429,10 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         eprintln!("{warning}");
     }
     // What a run that was killed left changed is put back before anything else is done:
-    // the system may be pointing at a port nobody listens on. So is what a run under the
-    // earlier name left, as long as the system still points at that proxy.
+    // the system may be pointing at a port nobody listens on.
     let config_dir = args.ca.path();
-    if args.system_proxy {
-        match sysproxy::off_or_earlier(&config_dir, args.ca.earlier().as_deref(), &mut *runner)? {
-            sysproxy::PutBack::Saved => eprintln!("system proxy: put back the settings an earlier run left changed"),
-            sysproxy::PutBack::Earlier(file) => {
-                eprintln!("system proxy: put back the settings a run under the earlier name left changed (saved in {})", file.display())
-            }
-            sysproxy::PutBack::Nothing | sysproxy::PutBack::EarlierNoLonger(_) => {}
-        }
+    if args.system_proxy && config_dir.join(sysproxy::STATE_FILE).exists() && sysproxy::off(&config_dir, &mut *runner)? {
+        eprintln!("system proxy: put back the settings an earlier run left changed");
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;

@@ -1332,59 +1332,6 @@ fn system_proxy_status_reads_the_saved_state_only() {
     assert!(stderr(&out).contains("cannot be read"), "{out:?}");
 }
 
-/// The configuration directory of the earlier name is copied to the default one the first
-/// time a command uses that, once, and said so. With a home directory of the test's own:
-/// the default directories are under it.
-#[test]
-fn the_configuration_of_the_earlier_name_is_copied_the_first_time() {
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let config = if cfg!(target_os = "macos") { home.join("Library").join("Application Support") } else { home.join(".config") };
-    let (earlier, new) = (config.join("geist"), config.join("geist"));
-    let at_home = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_geist")).args(args).env("HOME", &home).env("XDG_CONFIG_HOME", home.join(".config")).output().unwrap()
-    };
-    // A CA and a saved system proxy state, where the earlier name kept them.
-    assert!(ca_init(&earlier).status.success());
-    let setting = r#"{"enabled":false,"server":"","port":0,"authenticated":false}"#;
-    std::fs::write(
-        earlier.join("system-proxy.json"),
-        format!(r#"{{"version":1,"http":"127.0.0.1:9999","socks":null,"socks_changed":false,"services":[{{"name":"Wi-Fi","web":{setting},"secure":{setting},"socks":{setting},"bypass":[]}}]}}"#),
-    )
-    .unwrap();
-    std::fs::set_permissions(earlier.join("system-proxy.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
-    let files = ["ca.pem", "ca.key", "system-proxy.json"];
-    let before: Vec<Vec<u8>> = files.iter().map(|name| std::fs::read(earlier.join(name)).unwrap()).collect();
-
-    // A command that does not use the configuration directory leaves it be.
-    let out = at_home(&["status", "--control", tmp.path().join("nobody.sock").to_str().unwrap()]);
-    assert!(!out.status.success() && !stderr(&out).contains("copied"), "{out:?}");
-    assert!(!new.exists());
-
-    let out = at_home(&["system-proxy", "status"]);
-    assert!(out.status.success(), "{out:?}");
-    let said = stderr(&out);
-    assert_eq!(said.lines().count(), 1, "{said}");
-    assert!(said.starts_with("geist: copied the configuration of Geist") && said.contains(earlier.to_str().unwrap()) && said.contains(new.to_str().unwrap()), "{said}");
-    // What was saved is read from the copy.
-    assert!(stdout(&out).contains("127.0.0.1:9999") && stdout(&out).contains(new.join("system-proxy.json").to_str().unwrap()), "{}", stdout(&out));
-    for (name, bytes) in files.iter().zip(&before) {
-        assert_eq!(&std::fs::read(new.join(name)).unwrap(), bytes, "{name}");
-        assert_eq!(&std::fs::read(earlier.join(name)).unwrap(), bytes, "{name}");
-    }
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    assert_eq!((mode(&new), mode(&new.join("ca.key")), mode(&new.join("system-proxy.json"))), (0o700, 0o600, 0o600));
-
-    // The CA is the one there was, by the name it has; and nothing is copied again.
-    let out = at_home(&["ca", "init"]);
-    assert!(out.status.success() && stderr(&out).is_empty(), "{out:?}");
-    assert!(stdout(&out).contains("already exists") && stdout(&out).contains(new.join("ca.pem").to_str().unwrap()), "{}", stdout(&out));
-    let out = at_home(&["ca", "export"]);
-    assert_eq!(out.stdout, before[0]);
-    assert_eq!(&std::fs::read(earlier.join("ca.pem")).unwrap(), &before[0]);
-}
-
 fn geist_with(args: &[&str], env: &[(&str, &str)], stdin: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_geist"));
     // No editor of the machine's is ever started by a test: only what the test names.

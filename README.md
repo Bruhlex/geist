@@ -1,7 +1,5 @@
 # Geist
 
-Called Geist until 2026-11-30, the name the older documents under `docs/superpowers/` still use; the first time Geist uses its configuration directory, the one of that name (`geist`, beside it) is copied to it and left as it was.
-
 A man-in-the-middle proxy for reading what other programs send: point a browser, `curl`
 or an app at it, and every HTTP and HTTPS exchange is written to a session directory as
 plain files that a person or an agent can read. Requests are forwarded to the site

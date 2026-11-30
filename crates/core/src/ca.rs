@@ -248,26 +248,18 @@ fn read_public_key(cert_pem: &str) -> io::Result<Vec<u8>> {
     Ok(cert.public_key().raw.to_vec())
 }
 
-/// The name of the configuration directory, in the user's ([`user_config_dir`]).
-pub const CONFIG_DIR_NAME: &str = "geist";
-
 /// Where the CA lives unless told otherwise: `<config dir>/geist`.
 pub fn default_config_dir() -> PathBuf {
-    user_config_dir().join(CONFIG_DIR_NAME)
-}
-
-/// The user's configuration directory: `~/Library/Application Support` on macOS, else
-/// `$XDG_CONFIG_HOME` or `~/.config`.
-pub fn user_config_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    if cfg!(target_os = "macos") {
+    let base = if cfg!(target_os = "macos") {
         home.join("Library").join("Application Support")
     } else {
         match std::env::var_os("XDG_CONFIG_HOME") {
             Some(dir) if !dir.is_empty() => PathBuf::from(dir),
             _ => home.join(".config"),
         }
-    }
+    };
+    base.join("geist")
 }
 
 #[cfg(test)]
@@ -414,7 +406,7 @@ mod tests {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = CertificateParams::default();
         params.distinguished_name = DistinguishedName::new();
-        params.distinguished_name.push(DnType::CommonName, "Geist CA (old-mac)");
+        params.distinguished_name.push(DnType::CommonName, "Earlier Proxy CA (old-mac)");
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let cert_pem = params.self_signed(&key).unwrap().pem();
@@ -423,12 +415,12 @@ mod tests {
         std::fs::set_permissions(tmp.path().join("ca.key"), std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let ca = Ca::load_or_create(tmp.path()).unwrap();
-        assert_eq!(ca.common_name(), "Geist CA (old-mac)");
+        assert_eq!(ca.common_name(), "Earlier Proxy CA (old-mac)");
         assert_eq!(ca.cert_pem(), cert_pem);
         assert_eq!(std::fs::read_to_string(tmp.path().join("ca.pem")).unwrap(), cert_pem);
         verify(&ca, "example.com", "example.com").unwrap();
         // `ca uninstall` looks for it by the name it has.
         #[cfg(target_os = "macos")]
-        assert!(crate::trust::uninstall_command(&ca).unwrap().args.contains(&"Geist CA (old-mac)".to_string()));
+        assert!(crate::trust::uninstall_command(&ca).unwrap().args.contains(&"Earlier Proxy CA (old-mac)".to_string()));
     }
 }
