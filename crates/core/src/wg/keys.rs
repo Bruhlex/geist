@@ -32,8 +32,11 @@ use serde_json::{Value, json};
 use super::endpoint::PeerId;
 use super::{SERVER_ADDR, SUBNET};
 
-/// How long a peer's name may be, in bytes.
-pub const MAX_NAME: usize = 63;
+/// How long a peer's name may be, in characters (which are bytes: see [`check_peer_name`]).
+pub const MAX_NAME: usize = 32;
+/// How long a name may be that a state file already holds: files written before names
+/// were as narrow as they are now are still read.
+const MAX_STORED_NAME: usize = 63;
 /// The last octets peers are given: `.2` to `.254` of the tunnel's network.
 const HOSTS: std::ops::RangeInclusive<u8> = 2..=254;
 
@@ -126,15 +129,36 @@ fn key_pair(of: &Value, whose: &str) -> Result<([u8; 32], [u8; 32]), String> {
     Ok((private, public))
 }
 
-fn check_name(name: &str) -> Result<(), String> {
+/// What a name in a state file must be to be read: one line, not too long.
+fn check_stored_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err("a peer needs a name".to_string());
     }
     if name != name.trim() || name.chars().any(char::is_control) {
         return Err("a peer's name is one line of text, without spaces around it".to_string());
     }
+    if name.len() > MAX_STORED_NAME {
+        return Err(format!("a peer's name is at most {MAX_STORED_NAME} bytes long"));
+    }
+    Ok(())
+}
+
+/// What a new peer may be called: 1 to [`MAX_NAME`] characters, each a letter or digit of
+/// ASCII, a space, `.`, `_` or `-`, and no space at either end. The name is shown on
+/// terminals, in the window, on the page a device is served and in records: it is kept
+/// to what is a name in all of them and nothing else in any.
+pub fn check_peer_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("a device needs a name".to_string());
+    }
     if name.len() > MAX_NAME {
-        return Err(format!("a peer's name is at most {MAX_NAME} bytes long"));
+        return Err(format!("a device's name is at most {MAX_NAME} characters long"));
+    }
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'-')) {
+        return Err("a device's name is made of letters, digits, spaces and . _ - (ASCII only)".to_string());
+    }
+    if name != name.trim() {
+        return Err("a device's name has no space at its beginning or end".to_string());
     }
     Ok(())
 }
@@ -152,7 +176,7 @@ impl State {
         for (at, entry) in json["peers"].as_array().ok_or("it has no list of peers")?.iter().enumerate() {
             let whose = format!("peer {}", at + 1);
             let name = entry["name"].as_str().ok_or_else(|| format!("{whose} has no name"))?;
-            check_name(name).map_err(|why| format!("{whose}: {why}"))?;
+            check_stored_name(name).map_err(|why| format!("{whose}: {why}"))?;
             let (private_key, public_key) = key_pair(entry, &whose)?;
             let address: Ipv4Addr = entry["address"].as_str().and_then(|a| a.parse().ok()).ok_or_else(|| format!("{whose} has no address"))?;
             if !super::in_subnet(address) || !HOSTS.contains(&address.octets()[3]) {
@@ -246,14 +270,14 @@ impl Peers {
     }
 
     /// Makes a peer: a key pair of its own and the lowest address that is free. The name
-    /// is what people call the device; it must be one line, at most [`MAX_NAME`] bytes, and
-    /// not another peer's. Refused names are `InvalidInput`.
+    /// is what people call the device; it must be one [`check_peer_name`] accepts and not
+    /// another peer's. Refused names are `InvalidInput`.
     pub fn add(&self, name: &str) -> io::Result<Peer> {
         let refused = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
-        check_name(name).map_err(refused)?;
+        check_peer_name(name).map_err(refused)?;
         let mut state = self.lock();
         if state.peers.iter().any(|p| p.name == name) {
-            return Err(refused(format!("there is a peer named {name:?} already")));
+            return Err(refused(format!("there is a device named {name:?} already")));
         }
         let host = HOSTS.clone().find(|host| !state.peers.iter().any(|p| p.address.octets()[3] == *host)).ok_or_else(|| refused(format!("no address is free in {SUBNET}: remove a peer first")))?;
         let [a, b, c, _] = SERVER_ADDR.octets();
@@ -369,6 +393,25 @@ mod tests {
             let said = State::parse(&bad).map(|_| ()).unwrap_err();
             assert!(said.contains(why), "{said}");
         }
+    }
+
+    #[test]
+    fn a_new_name_is_narrow_and_a_stored_one_is_still_read() {
+        for good in ["a", "iPhone", "Anna_s iPad 2.0-x", &"x".repeat(MAX_NAME)] {
+            assert_eq!(check_peer_name(good), Ok(()), "{good:?}");
+        }
+        for bad in ["", " ", " a", "a ", "a\tb", "a\nb", "Anna's iPad", "a/b", "a\\b", "<b>", "a&b", "caf\u{e9}", "\u{202e}abc", "a\u{1b}[0m", &"x".repeat(MAX_NAME + 1)] {
+            assert!(check_peer_name(bad).is_err(), "{bad:?} was taken for a name");
+        }
+        // What an older state file may hold is read, and can be removed.
+        let private = [5u8; 32];
+        let state = json!({
+            "version": 1,
+            "server": {"private_key": BASE64.encode([1u8; 32]), "public_key": BASE64.encode(public_of(&[1u8; 32]))},
+            "subnet": SUBNET,
+            "peers": [{"name": "Anna's iPad", "private_key": BASE64.encode(private), "public_key": BASE64.encode(public_of(&private)), "address": "10.77.0.2", "created": ""}],
+        });
+        assert_eq!(State::parse(&state).map(|s| s.peers[0].name.clone()), Ok("Anna's iPad".to_string()));
     }
 
     #[test]

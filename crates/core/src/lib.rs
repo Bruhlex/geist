@@ -14,6 +14,7 @@ mod listener;
 pub mod marks;
 mod mirror;
 pub mod process;
+pub mod qr;
 pub mod render;
 pub mod replay;
 pub mod rules;
@@ -216,7 +217,13 @@ impl Proxy {
         // yet) and its port bound: the last thing that listens.
         let wireguard = match &cfg.wireguard {
             Some(wireguard) => {
-                let bound = async { wg::Endpoint::bind(wireguard, wg::Peers::load(&wireguard.state)?).await };
+                let bound = async {
+                    // What would be put in every profile is looked at before anything listens.
+                    if let Some(host) = &wireguard.host {
+                        wg::check_endpoint_host(host).map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, format!("the WireGuard host: {why}")))?;
+                    }
+                    wg::Endpoint::bind(wireguard, wg::Peers::load(&wireguard.state)?).await
+                };
                 match bound.await {
                     Ok(endpoint) => Some(endpoint),
                     Err(e) => {
@@ -311,7 +318,8 @@ impl Proxy {
             control::spawn(listener, shared.clone());
         }
         if let Some(endpoint) = wireguard {
-            let stack = Arc::new(wg::Stack::start(endpoint, shared.clone()));
+            let host = cfg.wireguard.as_ref().and_then(|wireguard| wireguard.host.clone());
+            let stack = Arc::new(wg::Stack::start(endpoint, shared.clone(), host));
             *shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()) = Some(stack);
         }
         Ok(RunningProxy { shared, api_addr })

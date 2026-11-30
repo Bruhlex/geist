@@ -31,7 +31,7 @@ impl Server {
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("config").join("wireguard.json");
         let peers = Peers::load(&state).unwrap();
-        let endpoint = Endpoint::bind(&WgConfig { listen: "127.0.0.1:0".parse().unwrap(), state }, peers.clone()).await.unwrap();
+        let endpoint = Endpoint::bind(&WgConfig { listen: "127.0.0.1:0".parse().unwrap(), state, host: None }, peers.clone()).await.unwrap();
         Server { _tmp: tmp, peers, endpoint }
     }
 
@@ -242,7 +242,7 @@ async fn the_state_file_is_private_and_round_trips() {
 
     let peers = Peers::load(&state).unwrap();
     let phone = peers.add("iPhone").unwrap();
-    let tablet = peers.add("Anna's iPad").unwrap();
+    let tablet = peers.add("Anna_s iPad 2.0-x").unwrap();
     assert_eq!((phone.address, tablet.address), (Ipv4Addr::new(10, 77, 0, 2), Ipv4Addr::new(10, 77, 0, 3)));
     assert_ne!(phone.public_key, tablet.public_key);
     assert_eq!((mode(&dir), mode(&state)), (0o700, 0o600));
@@ -283,14 +283,16 @@ async fn the_state_file_is_private_and_round_trips() {
     let listed = again.list();
     assert_eq!(listed.iter().map(|p| (p.name.as_str(), p.address, p.public_key, p.created.as_str())).collect::<Vec<_>>(), [
         ("iPhone", phone.address, phone.public_key, phone.created.as_str()),
-        ("Anna's iPad", tablet.address, tablet.public_key, tablet.created.as_str()),
+        ("Anna_s iPad 2.0-x", tablet.address, tablet.public_key, tablet.created.as_str()),
     ]);
     assert_eq!(again.server_public_key().to_vec(), BASE64.decode(json["server"]["public_key"].as_str().unwrap()).unwrap());
     assert_eq!(again.profile("iPhone", "192.0.2.1:51820").unwrap(), profile);
     assert_eq!(std::fs::read_to_string(&state).unwrap(), text, "loading changed the file");
 
     // Names are one per peer and fit on a line; an address that became free is given again.
-    for bad in ["iPhone", "", "  ", "two\nlines", &"x".repeat(200)] {
+    // (1 to 32 of letters, digits, space, `.`, `_` and `-`: nothing a terminal, a page or a
+    // file name could take for anything but a name.)
+    for bad in ["iPhone", "", "  ", " iPad", "iPad ", "two\nlines", &"x".repeat(200), &"x".repeat(33), "Anna's iPad", "a/b", "<b>", "caf\u{e9}", "a\u{1b}[2J"] {
         let refused = again.add(bad).expect_err("a name that must be refused");
         assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}: {refused}");
     }
@@ -298,7 +300,9 @@ async fn the_state_file_is_private_and_round_trips() {
     assert!(!again.remove("iPhone").unwrap());
     assert_eq!(again.profile("iPhone", "192.0.2.1:51820"), None);
     assert_eq!(again.add("Pixel").unwrap().address, Ipv4Addr::new(10, 77, 0, 2));
-    assert_eq!(Peers::load(&state).unwrap().list().iter().map(|p| p.name.clone()).collect::<Vec<_>>(), ["Anna's iPad", "Pixel"]);
+    assert_eq!(again.add(&"x".repeat(32)).unwrap().address, Ipv4Addr::new(10, 77, 0, 4));
+    assert!(again.remove(&"x".repeat(32)).unwrap());
+    assert_eq!(Peers::load(&state).unwrap().list().iter().map(|p| p.name.clone()).collect::<Vec<_>>(), ["Anna_s iPad 2.0-x", "Pixel"]);
 
     // A file that is not the state is an error that names the file and shows nothing of it.
     std::fs::write(&state, format!("{{\"version\":1,\"server\":{{\"private_key\":\"{}\"", "c2VjcmV0")).unwrap();
@@ -387,7 +391,7 @@ impl Tunnel {
     /// local targets are allowed here, and the test of the rule switches that off again.
     async fn start(configure: impl FnOnce(&mut Config)) -> Tunnel {
         let proxy = common::start_proxy(|cfg| {
-            cfg.wireguard = Some(WgConfig { listen: "127.0.0.1:0".parse().unwrap(), state: cfg.ca_dir.join("wireguard.json") });
+            cfg.wireguard = Some(WgConfig { listen: "127.0.0.1:0".parse().unwrap(), state: cfg.ca_dir.join("wireguard.json"), host: None });
             cfg.local_targets = LocalTargets::Always;
             configure(cfg);
         })
@@ -850,12 +854,14 @@ async fn the_server_answers_a_ping_and_refuses_the_rest_of_its_network() {
     // TCP to the tunnel's own network — the server's address or another peer's — is
     // refused at once: it is not a way to this machine's real network, where such an
     // address may be somebody's.
-    for to in ["10.77.0.1:80", "10.77.0.3:22"] {
+    // (But for what the server itself serves there: DNS on port 53 and its page on port
+    // 80, see below.)
+    for to in ["10.77.0.1:8080", "10.77.0.3:22", "10.77.0.3:80", "10.77.0.3:53"] {
         let refused = phone.connect_within(to.parse().unwrap(), LONG).await;
         assert_eq!(refused.err().map(|e| e.kind()), Some(std::io::ErrorKind::ConnectionRefused), "{to}");
     }
     let stats = tunnel.stack().stats();
-    assert_eq!((stats.tcp_refused, stats.tcp_accepted, tunnel.stack().connections()), (2, 0, 0), "{stats:?}");
+    assert_eq!((stats.tcp_refused, stats.tcp_accepted, tunnel.stack().connections()), (4, 0, 0), "{stats:?}");
     assert!(tunnel.proxy.entries(0).await.is_empty());
 }
 
@@ -1061,4 +1067,543 @@ async fn a_device_that_only_listens_is_still_found_when_the_peers_change() {
     tokio::time::timeout(LONG, stream.read_to_end(&mut rest)).await.expect("the rest of the response did not find the phone").unwrap();
     assert_eq!(rest, b"/later");
     assert_eq!(tunnel.proxy.entries(1).await[0].json["status"], 200);
+}
+
+// ---------------------------------------------------------------------------------------
+// Task 3: DNS, names, and the server's own page.
+
+use std::sync::atomic::AtomicUsize;
+use geist_core::wg::dns::Lookup;
+
+const SERVER: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
+const DNS: SocketAddrV4 = SocketAddrV4::new(SERVER, 53);
+const A: u16 = 1;
+const AAAA: u16 = 28;
+
+/// A DNS query as a device sends it: one question, recursion desired, class `class`.
+fn dns_query_of(id: u16, name: &str, qtype: u16, class: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.').filter(|label| !label.is_empty()) {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&class.to_be_bytes());
+    out
+}
+
+fn dns_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
+    dns_query_of(id, name, qtype, 1)
+}
+
+/// A DNS answer, as far as these tests look at one.
+#[derive(Debug)]
+struct DnsAnswer {
+    id: u16,
+    flags: u16,
+    rcode: u8,
+    truncated: bool,
+    /// The question section, as it came back.
+    question: Vec<u8>,
+    addresses: Vec<Ipv4Addr>,
+    ttls: Vec<u32>,
+}
+
+/// Reads an answer to `query`: the header, the question said back, and A records that
+/// name the question by pointer.
+fn dns_answer(bytes: &[u8], query: &[u8]) -> DnsAnswer {
+    let n = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
+    let (id, flags, questions, answers) = (n(0), n(2), n(4), n(6));
+    assert_eq!((questions, n(8), n(10)), (1, 0, 0), "not one question and only answers: {bytes:?}");
+    let question = &query[12..];
+    assert_eq!(&bytes[12..12 + question.len()], question, "the question did not come back as it was asked");
+    let mut at = 12 + question.len();
+    let (mut addresses, mut ttls) = (Vec::new(), Vec::new());
+    for _ in 0..answers {
+        assert_eq!(bytes[at..at + 6], [0xc0, 12, 0, 1, 0, 1], "not an A record of the name that was asked for");
+        ttls.push(u32::from_be_bytes(bytes[at + 6..at + 10].try_into().unwrap()));
+        assert_eq!(n(at + 10), 4);
+        addresses.push(Ipv4Addr::new(bytes[at + 12], bytes[at + 13], bytes[at + 14], bytes[at + 15]));
+        at += 16;
+    }
+    assert_eq!(at, bytes.len(), "something follows the answers");
+    // An answer, with recursion available.
+    assert_eq!(flags & 0x8080, 0x8080, "{flags:#06x}");
+    DnsAnswer { id, flags, rcode: (flags & 0xf) as u8, truncated: flags & 0x0200 != 0, question: question.to_vec(), addresses, ttls }
+}
+
+impl Tunnel {
+    /// Puts `resolver` in the system resolver's place and counts how often it is asked.
+    fn resolver(&self, resolver: impl Fn(&str) -> Lookup + Send + Sync + 'static) -> Arc<AtomicUsize> {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        self.stack().set_resolver(Arc::new(move |name: &str| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            resolver(name)
+        }));
+        asked
+    }
+}
+
+/// Asks the server over UDP, from the phone's `port`, and reads the answer.
+async fn ask_raw(phone: &Phone, port: u16, query: &[u8]) -> DnsAnswer {
+    phone.udp_send(port, DNS, query);
+    let packet = phone.recv_other(LONG).await.expect("no answer from the server's DNS");
+    let (from, from_port, to, to_port, payload) = udp_of(&packet);
+    assert_eq!((from, from_port, to, to_port), (SERVER, 53, phone.address, port), "the answer did not come from where the question went");
+    dns_answer(&payload, query)
+}
+
+async fn ask(phone: &Phone, port: u16, name: &str, qtype: u16) -> DnsAnswer {
+    let answer = ask_raw(phone, port, &dns_query(port, name, qtype)).await;
+    assert_eq!(answer.id, port);
+    answer
+}
+
+/// The `conn` lines of the index, once there are `n`.
+async fn conn_lines(tunnel: &Tunnel, n: usize) -> Vec<serde_json::Value> {
+    for _ in 0..250 {
+        let lines = tunnel.lines("conn");
+        if lines.len() >= n {
+            return lines;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the index never had {n} conn lines: {:?}", tunnel.lines("conn"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_by_address_is_labelled_with_the_name_the_device_asked_for() {
+    let origin = common::origin_tls(&["http/1.1"]);
+    let plain = common::origin_raw_h1();
+    let tunnel = Tunnel::start(|cfg| cfg.upstream.extra_roots_pem = Some(origin.root_pem.clone())).await;
+    // The resolver of this test knows one name, and it is at the test's sites.
+    let asked = tunnel.resolver(|name| if name == "localhost" { Lookup::Found(vec![Ipv4Addr::LOCALHOST]) } else { Lookup::NoSuchName });
+    let phone = tunnel.phone().await;
+
+    // The device asks for the name, as it does before every connection…
+    let answer = ask(&phone, 5300, "localhost", A).await;
+    assert_eq!((answer.rcode, &answer.addresses[..], &answer.ttls[..]), (0, &[Ipv4Addr::LOCALHOST][..], &[30][..]), "{answer:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // …and connects to the address it was told, saying no name in its ClientHello. The
+    // certificate it is shown is for the name it asked for: it checks it against that.
+    let stream = phone.connect(origin.addr).await;
+    let tls = common::tls_connect_without_sni(stream, &tunnel.proxy.ca_pem(), "localhost", &["http/1.1"]).await.expect("no certificate for the name the device asked for");
+    let res = http_get(tls, "localhost", "/named").await;
+    assert_eq!(res.status, 200);
+
+    // The exchange is the name's, sent to the address the device chose.
+    let entries = tunnel.proxy.entries(1).await;
+    let line = &entries[0].json;
+    assert_eq!(line["url"], format!("https://localhost:{}/named", origin.addr.port()).as_str(), "{line}");
+    assert_eq!(line["host"], "localhost");
+    assert_eq!(origin.seen()[0].target, "/named");
+    // And so is the connection: the hello named nobody, the record does.
+    let conns = conn_lines(&tunnel, 1).await;
+    assert_eq!(conns[0]["host"], "localhost", "{}", conns[0]);
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(tunnel.proxy.session_dir().join("raw/conn/000001.json")).unwrap()).unwrap();
+    assert_eq!((record["client_hello"]["sni"].is_null(), record["target"].as_str()), (true, Some(origin.addr.to_string().as_str())), "{record}");
+    assert_eq!(record["via"], serde_json::json!({"kind": "wireguard", "peer": "iPhone"}));
+
+    // Plain HTTP to the address: the exchange names what was asked for, too.
+    let res = http_get(phone.connect(plain.addr).await, "localhost", "/plain").await;
+    assert_eq!(res.status, 200);
+    let entries = tunnel.proxy.entries(2).await;
+    assert_eq!(entries[1].json["url"], format!("http://localhost:{}/plain", plain.addr.port()).as_str(), "{}", entries[1].line);
+    assert_eq!(plain.seen()[0].target, "/plain");
+
+    // Another device, that asked for nothing, is another matter: for it the address is
+    // all there is. (A client that connects to an address checks the certificate
+    // against the address.)
+    tunnel.peers.add("iPad").unwrap();
+    let tablet = tunnel.phone_via("iPad", tunnel.addr, DEFAULT_MTU).await;
+    let tls = common::tls_connect(tablet.connect(origin.addr).await, &tunnel.proxy.ca_pem(), "127.0.0.1", &["http/1.1"]).await.expect("no certificate for the address");
+    assert_eq!(http_get(tls, "localhost", "/unnamed").await.status, 200);
+    let entries = tunnel.proxy.entries(3).await;
+    assert_eq!(entries[2].json["url"], format!("https://{}/unnamed", origin.addr).as_str(), "{}", entries[2].line);
+    // The device that did ask can also be one that checks against the address.
+    let tls = common::tls_connect(phone.connect(origin.addr).await, &tunnel.proxy.ca_pem(), "127.0.0.1", &["http/1.1"]).await.expect("the certificate for a remembered name does not hold the address as well");
+    assert_eq!(http_get(tls, "localhost", "/both").await.status, 200);
+    assert_eq!(tunnel.proxy.entries(4).await[3].json["url"], format!("https://localhost:{}/both", origin.addr.port()).as_str());
+    // The names are a peer's own, and go with it.
+    let stack = tunnel.stack();
+    let (phone_id, tablet_id) = (tunnel.peers.list()[0].id(), tunnel.peers.list()[1].id());
+    assert_eq!(stack.names().get(phone_id, Ipv4Addr::LOCALHOST).as_deref(), Some("localhost"));
+    assert_eq!(stack.names().get(tablet_id, Ipv4Addr::LOCALHOST), None);
+    assert!(tunnel.peers.remove("iPhone").unwrap());
+    for _ in 0..100 {
+        if stack.names().len(phone_id) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(stack.names().len(phone_id), 0, "a removed peer's names were kept");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sni_wins_over_the_remembered_name() {
+    let origin = common::origin_tls(&["http/1.1"]);
+    // What the device asked DNS for is never read; what its hello names is another site.
+    let tunnel = Tunnel::start(|cfg| {
+        cfg.upstream.extra_roots_pem = Some(origin.root_pem.clone());
+        cfg.passthrough = vec!["asked.test".to_string()];
+    })
+    .await;
+    tunnel.resolver(|name| if name == "asked.test" { Lookup::Found(vec![Ipv4Addr::LOCALHOST]) } else { Lookup::NoSuchName });
+    let phone = tunnel.phone().await;
+    assert_eq!(ask(&phone, 5300, "asked.test", A).await.addresses, [Ipv4Addr::LOCALHOST]);
+
+    // A hello that names a site: that name is the site, whatever was asked for before.
+    // It is read (the passthrough list names the other), and the certificate is its.
+    let stream = phone.connect(origin.addr).await;
+    let tls = common::tls_connect(stream, &tunnel.proxy.ca_pem(), "localhost", &["http/1.1"]).await.expect("the hello's name did not decide");
+    assert_eq!(http_get(tls, "localhost", "/sni").await.status, 200);
+    let entries = tunnel.proxy.entries(1).await;
+    assert_eq!(entries[0].json["url"], format!("https://localhost:{}/sni", origin.addr.port()).as_str(), "{}", entries[0].line);
+    assert_eq!(conn_lines(&tunnel, 1).await[0]["host"], "localhost");
+
+    // A hello that names nobody: the remembered name is the site, and that one is on the
+    // passthrough list — the tunnel is not read, and the device sees the site's own
+    // certificate, not the proxy's.
+    let stream = phone.connect(origin.addr).await;
+    let tls = common::tls_connect_without_sni(stream, &origin.root_pem, "localhost", &["http/1.1"]).await.expect("the remembered name did not decide for a hello without one");
+    assert_eq!(http_get(tls, "localhost", "/passed").await.status, 200);
+    let entries = tunnel.proxy.entries(2).await;
+    let line = &entries[1].json;
+    assert_eq!((line["kind"].as_str(), line["reason"].as_str()), (Some("tunnel"), Some("passthrough")), "{line}");
+    assert_eq!(conn_lines(&tunnel, 2).await[1]["host"], "asked.test");
+    assert_eq!(origin.seen().iter().map(|seen| seen.target.clone()).collect::<Vec<_>>(), ["/sni", "/passed"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aaaa_is_answered_empty_and_other_types_notimp() {
+    // An upstream proxy is set: UDP is not forwarded then (it would go around the proxy).
+    // DNS is not forwarded UDP — the server answers it — and works all the same.
+    let tunnel = Tunnel::start(|cfg| cfg.upstream.proxy = Some("http://127.0.0.1:9".to_string())).await;
+    let asked = tunnel.resolver(|name| match name {
+        "site.test" => Lookup::Found(vec![Ipv4Addr::new(203, 0, 113, 7), Ipv4Addr::new(203, 0, 113, 8)]),
+        "v6only.test" => Lookup::Found(Vec::new()),
+        "broken.test" => Lookup::Failed,
+        _ => Lookup::NoSuchName,
+    });
+    let phone = tunnel.phone().await;
+
+    // AAAA: no error and no record — and nobody is asked. The device stays on IPv4.
+    let answer = ask(&phone, 5301, "site.test", AAAA).await;
+    assert_eq!((answer.rcode, answer.addresses.len(), answer.truncated), (0, 0, false), "{answer:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    // Other types, and other classes: not implemented. (65 is HTTPS, which phones ask for.)
+    for (n, qtype) in [65u16, 16, 15, 12, 255, 2, 6].into_iter().enumerate() {
+        let answer = ask(&phone, 5310 + n as u16, "site.test", qtype).await;
+        assert_eq!((answer.rcode, answer.addresses.len()), (4, 0), "type {qtype}: {answer:?}");
+    }
+    assert_eq!(ask_raw(&phone, 5320, &dns_query_of(1, "site.test", A, 3)).await.rcode, 4);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+    // A: the system's resolver is asked, and every address is in the answer, for 30 s.
+    // The name comes back in the device's own spelling.
+    let query = dns_query(77, "SiTe.TeSt", A);
+    let answer = ask_raw(&phone, 5330, &query).await;
+    assert_eq!((answer.id, answer.rcode), (77, 0));
+    assert_eq!((answer.addresses, answer.ttls), (vec![Ipv4Addr::new(203, 0, 113, 7), Ipv4Addr::new(203, 0, 113, 8)], vec![30, 30]));
+    assert_eq!(answer.question, query[12..]);
+    // Recursion desired is said back as it was asked.
+    assert_eq!(answer.flags & 0x0100, 0x0100);
+    // A name with no IPv4 address; a name there is not; a resolver that cannot say.
+    assert_eq!((ask(&phone, 5331, "v6only.test", A).await.rcode, ask(&phone, 5332, "nowhere.test", A).await.rcode, ask(&phone, 5333, "broken.test", A).await.rcode), (0, 3, 2));
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
+    // A name no resolver is asked for (it is not a host name) is answered here.
+    assert_eq!(ask(&phone, 5334, "a b.test", A).await.rcode, 3);
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
+
+    let stats = tunnel.stats(|s| s.dns_answered == 14).await;
+    assert_eq!((stats.dns_dropped, stats.udp_flows, stats.udp_dropped), (0, 0, 0), "{stats:?}");
+    // Other UDP is dropped, as before, while the upstream proxy is set.
+    phone.udp_send(5400, SocketAddrV4::new(SITE, 443), b"quic?");
+    tunnel.stats(|s| s.udp_dropped == 1 && s.udp_flows == 0).await;
+    // The names that were answered are remembered; nothing else is.
+    let (stack, id) = (tunnel.stack(), tunnel.peers.list()[0].id());
+    assert_eq!(stack.names().get(id, Ipv4Addr::new(203, 0, 113, 8)).as_deref(), Some("site.test"));
+    assert_eq!(stack.names().len(id), 2);
+    assert!(tunnel.lines("udp").is_empty() && tunnel.proxy.entries(0).await.is_empty(), "a DNS question left a record");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_answer_is_cut_short_over_udp_and_whole_over_tcp() {
+    let tunnel = Tunnel::start(|_| {}).await;
+    let many: Vec<Ipv4Addr> = (0..40).map(|n| Ipv4Addr::new(198, 51, 100, n)).collect();
+    let given = many.clone();
+    tunnel.resolver(move |name| if name == "many.example.test" { Lookup::Found(given.clone()) } else { Lookup::NoSuchName });
+    let phone = tunnel.phone().await;
+
+    // Forty addresses do not fit the 512 bytes of a datagram: the answer says so (TC)
+    // and has none of them.
+    let query = dns_query(9, "many.example.test", A);
+    let cut = ask_raw(&phone, 5300, &query).await;
+    assert_eq!((cut.rcode, cut.truncated, cut.addresses.len()), (0, true, 0), "{cut:?}");
+
+    // The device asks again over TCP, port 53: each message with its length in front.
+    let mut stream = phone.connect(DNS.into()).await;
+    let over_tcp = |query: &[u8]| [&(query.len() as u16).to_be_bytes()[..], query].concat();
+    stream.write_all(&over_tcp(&query)).await.unwrap();
+    let len = tokio::time::timeout(LONG, stream.read_u16()).await.expect("no answer over TCP").unwrap();
+    let mut bytes = vec![0u8; usize::from(len)];
+    stream.read_exact(&mut bytes).await.unwrap();
+    let whole = dns_answer(&bytes, &query);
+    // As whole as an answer is made: 32 addresses.
+    assert_eq!((whole.rcode, whole.truncated, &whole.addresses[..]), (0, false, &many[..32]), "{whole:?}");
+    // The connection takes another question, and one that is no question ends it.
+    let other = dns_query(10, "nowhere.test", A);
+    stream.write_all(&over_tcp(&other)).await.unwrap();
+    let len = tokio::time::timeout(LONG, stream.read_u16()).await.expect("no second answer over TCP").unwrap();
+    let mut bytes = vec![0u8; usize::from(len)];
+    stream.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(dns_answer(&bytes, &other).rcode, 3);
+    stream.write_all(&over_tcp(&[0xff; 40])).await.unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(LONG, stream.read_to_end(&mut rest)).await.expect("the connection stayed open after rubbish").unwrap();
+    assert!(rest.is_empty(), "rubbish over TCP was answered: {rest:?}");
+
+    let stats = tunnel.stats(|s| s.dns_answered == 3 && s.dns_dropped == 1).await;
+    // It was the server's own connection: nothing was handed to the proxy or recorded.
+    assert_eq!(stats.tcp_refused, 0, "{stats:?}");
+    assert!(tunnel.proxy.entries(0).await.is_empty() && tunnel.lines("conn").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn geist_resolves_to_the_server_and_serves_the_page() {
+    let tunnel = Tunnel::start(|cfg| cfg.local_targets = LocalTargets::default()).await;
+    let asked = tunnel.resolver(|_| Lookup::Failed);
+    let phone = tunnel.phone().await;
+
+    // The name is the server's own address in the tunnel; nobody else is asked for it.
+    let answer = ask(&phone, 5300, "Geist.Proxy", A).await;
+    assert_eq!((answer.rcode, &answer.addresses[..]), (0, &[SERVER][..]), "{answer:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+    // Port 80 there is the page with the certificate steps, which says how this device
+    // is connected.
+    let get = |path: &'static str| async {
+        let stream = phone.connect(SocketAddr::new(SERVER.into(), 80)).await;
+        http_get(stream, "geist.proxy", path).await
+    };
+    let page = get("/").await;
+    assert_eq!((page.status, page.header("content-type").as_deref()), (200, Some("text/html; charset=utf-8")), "{}", page.head);
+    let html = String::from_utf8(page.body.clone()).unwrap();
+    assert!(html.contains("connected through WireGuard as peer <strong>iPhone</strong>"), "{html}");
+    assert!(html.contains("/geist-ca.mobileconfig") && html.contains("Certificate Trust Settings"), "the certificate steps are missing");
+    // The certificate itself, and never anything else.
+    let pem = get("/geist-ca.pem").await;
+    assert_eq!((pem.status, String::from_utf8(pem.body.clone()).unwrap()), (200, tunnel.proxy.ca_pem()));
+    assert_eq!((get("/geist-ca.cer").await.status, get("/geist-ca.mobileconfig").await.status, get("/ca.key").await.status), (200, 200, 404));
+    // By the address alone it is the same page: whatever host a request names, nothing
+    // that arrives here is sent anywhere.
+    let stream = phone.connect(SocketAddr::new(SERVER.into(), 80)).await;
+    let by_address = http_get(stream, "example.com", "http://example.com/").await;
+    assert_eq!(by_address.status, 200);
+    assert!(String::from_utf8(by_address.body.clone()).unwrap().contains("as peer <strong>iPhone</strong>"));
+
+    // Each is recorded as the proxy's own answer, of this device's.
+    let entries = tunnel.proxy.entries(6).await;
+    for entry in &entries {
+        assert!(entry.json["url"].as_str().unwrap().starts_with("http://geist.proxy/"), "{}", entry.line);
+        assert!(entry.json["client"].as_str().unwrap().starts_with("10.77.0.2:"), "{}", entry.line);
+    }
+    assert_eq!(entries.iter().map(|e| e.json["status"].as_u64().unwrap()).collect::<Vec<_>>(), [200, 200, 200, 200, 404, 200]);
+    let raw = tunnel.proxy.reader().raw(entries[0].seq).unwrap();
+    assert!(raw.notes.iter().any(|note| note.contains("answered by the proxy")) && raw.remote_addr.is_none(), "{:?}", raw.notes);
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "a resolver was asked for the proxy's own name");
+    let stats = tunnel.stack().stats();
+    assert_eq!((stats.tcp_refused, stats.tcp_accepted), (0, 6), "{stats:?}");
+    // What does not speak HTTP there is let go of, not passed on.
+    let mut stream = phone.connect(SocketAddr::new(SERVER.into(), 80)).await;
+    stream.write_all(b"\x16\x03\x01\x00\x05hello").await.unwrap();
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(LONG * 3, stream.read_to_end(&mut rest)).await.expect("a connection that is not HTTP stayed open");
+    assert_eq!(tunnel.proxy.entries(6).await.len(), 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_dns_packets_are_dropped() {
+    let tunnel = Tunnel::start(|_| {}).await;
+    let asked = tunnel.resolver(|_| Lookup::Found(vec![Ipv4Addr::new(192, 0, 2, 1)]));
+    let phone = tunnel.phone().await;
+    let good = dns_query(1, "site.test", A);
+    assert_eq!(ask_raw(&phone, 5300, &good).await.addresses, [Ipv4Addr::new(192, 0, 2, 1)]);
+
+    let mut rubbish: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0xff; 5],
+        common::noise(300),
+        // Cut short: in the header, in the name, before the class.
+        good[..7].to_vec(),
+        good[..20].to_vec(),
+        good[..good.len() - 1].to_vec(),
+    ];
+    // An answer, sent as if it were a question.
+    let mut answer = good.clone();
+    answer[2] |= 0x80;
+    rubbish.push(answer);
+    // No question; two.
+    for count in [0u8, 2] {
+        let mut bad = good.clone();
+        bad[5] = count;
+        rubbish.push(bad);
+    }
+    // A name that is a pointer to itself, and one that points back into itself.
+    rubbish.push([&good[..12], &[0xc0, 12, 0, 1, 0, 1][..]].concat());
+    rubbish.push([&good[..12], &[3, b'a', b'b', b'c', 0xc0, 12, 0, 1, 0, 1][..]].concat());
+    // A label longer than a label is, and a name longer than a name is.
+    rubbish.push([&good[..12], &[64u8][..], &[b'a'; 64][..], &[0, 0, 1, 0, 1][..]].concat());
+    rubbish.push(dns_query(1, &[&"a".repeat(63)[..]; 5].join("."), A));
+    for (n, packet) in rubbish.iter().enumerate() {
+        phone.udp_send(5400 + n as u16, DNS, packet);
+    }
+    // None is answered, each is counted, and none became a question to the resolver or a
+    // flow to anywhere.
+    assert_eq!(phone.recv_other(SHORT).await.map(|packet| udp_of(&packet)), None, "rubbish was answered");
+    let stats = tunnel.stats(|s| s.dns_dropped == rubbish.len() as u64).await;
+    assert_eq!((stats.dns_answered, stats.udp_flows, stats.udp_dropped), (1, 0, 0), "{stats:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // The server's other UDP ports are nobody's.
+    phone.udp_send(5500, SocketAddrV4::new(SERVER, 5353), &good);
+    tunnel.stats(|s| s.udp_dropped == 1).await;
+    // And the next real question is answered as if nothing had been.
+    assert_eq!(ask(&phone, 5301, "site.test", A).await.rcode, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_is_at_this_machine_is_a_local_target_all_the_same() {
+    let plain = common::origin_raw_h1();
+    let origin = common::origin_tls(&["http/1.1"]);
+    // The default: a peer is not taken to this machine's own services. A name of
+    // somebody's choosing that resolves to them does not change what they are.
+    let tunnel = Tunnel::start(|cfg| {
+        cfg.local_targets = LocalTargets::default();
+        cfg.upstream.extra_roots_pem = Some(origin.root_pem.clone());
+    })
+    .await;
+    tunnel.resolver(|name| if name == "rebound.test" { Lookup::Found(vec![Ipv4Addr::LOCALHOST]) } else { Lookup::NoSuchName });
+    let phone = tunnel.phone().await;
+    // The answer is given as the resolver gave it: the device may ask what it likes.
+    assert_eq!(ask(&phone, 5300, "rebound.test", A).await.addresses, [Ipv4Addr::LOCALHOST]);
+
+    let res = http_get(phone.connect(plain.addr).await, "rebound.test", "/admin").await;
+    assert_eq!(res.status, 403, "{}", res.head);
+    let stream = phone.connect(origin.addr).await;
+    let tls = common::tls_connect_without_sni(stream, &tunnel.proxy.ca_pem(), "rebound.test", &["http/1.1"]).await.expect("the proxy did not terminate TLS");
+    let res = http_get(tls, "rebound.test", "/admin").await;
+    assert_eq!(res.status, 403, "{}", res.head);
+
+    let entries = tunnel.proxy.entries(2).await;
+    assert!(entries.iter().all(|e| e.line.contains("local target refused") && e.json["host"] == "rebound.test"), "{entries:#?}");
+    assert_eq!((plain.connections(), origin.connections()), (0, 0), "the proxy connected to a local service for a peer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_control_socket_changes_the_devices_of_a_running_proxy() {
+    let origin = common::origin_raw_h1();
+    let mut control = std::path::PathBuf::new();
+    let tunnel = Tunnel::start(|cfg| {
+        control = cfg.ca_dir.parent().unwrap().join("c.sock");
+        cfg.control = geist_core::Control::At(control.clone());
+        cfg.wireguard.as_mut().unwrap().host = Some("192.0.2.10".to_string());
+    })
+    .await;
+    let ask = |command: serde_json::Value| {
+        let control = control.clone();
+        async move { tokio::task::spawn_blocking(move || geist_core::control::request_json(&control, &command)).await.unwrap().unwrap() }
+    };
+    let wireguard = |op: &str, name: &str| ask(serde_json::json!({"cmd": "wireguard", "op": op, "name": name}));
+    let port = tunnel.addr.port();
+
+    // The devices, where they are kept, and what their profiles name: the host the proxy
+    // was given and the port it is bound to.
+    let listed = ask(serde_json::json!({"cmd": "wireguard", "op": "peers"})).await;
+    assert_eq!(listed.as_object().unwrap().keys().collect::<Vec<_>>(), ["ok", "state", "addr", "endpoint", "endpoint_chosen", "peers"]);
+    assert_eq!((listed["ok"].as_bool(), listed["state"].as_str(), listed["addr"].as_str()), (Some(true), tunnel.peers.path().to_str(), Some(tunnel.addr.to_string().as_str())));
+    assert_eq!((listed["endpoint"].as_str(), listed["endpoint_chosen"].as_str()), (Some(format!("192.0.2.10:{port}").as_str()), Some("as given")));
+    let created = tunnel.peers.list()[0].created.clone();
+    assert_eq!(listed["peers"], serde_json::json!([{"name": "iPhone", "address": "10.77.0.2", "created": created, "last_handshake": null, "rx": 0, "tx": 0}]));
+
+    // A device is added: the answer says which, and holds no key.
+    let added = wireguard("add", "Pixel").await;
+    assert_eq!(added["ok"], true, "{added}");
+    assert_eq!(added["peer"].as_object().unwrap().keys().collect::<Vec<_>>(), ["name", "address", "created"]);
+    assert_eq!((added["peer"]["name"].as_str(), added["peer"]["address"].as_str()), (Some("Pixel"), Some("10.77.0.3")));
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(tunnel.peers.path()).unwrap()).unwrap();
+    let keys: Vec<String> = [&state["server"]["private_key"], &state["server"]["public_key"], &state["peers"][1]["private_key"], &state["peers"][1]["public_key"]].iter().map(|key| key.as_str().unwrap().to_string()).collect();
+    assert_eq!(state["peers"][1]["name"], "Pixel", "the device is not in the state file");
+    let keyless = |reply: &serde_json::Value| keys.iter().all(|key| !reply.to_string().contains(key.as_str()));
+    assert!(keyless(&added), "a key in {added}");
+
+    // Its profile, asked for by name, is the one answer with its key in it. It names the
+    // proxy's endpoint, or the one that is asked for.
+    let profile = wireguard("profile", "Pixel").await;
+    let text = profile["profile"].as_str().unwrap();
+    assert_eq!(profile["endpoint"], format!("192.0.2.10:{port}").as_str());
+    assert!(text.contains(&format!("Endpoint = 192.0.2.10:{port}\n")) && text.contains(&format!("PrivateKey = {}\n", keys[2])), "{text}");
+    let here = ask(serde_json::json!({"cmd": "wireguard", "op": "profile", "name": "Pixel", "endpoint": tunnel.addr.to_string()})).await;
+    assert_eq!(here["profile"].as_str().unwrap(), text.replace(&format!("192.0.2.10:{port}"), &tunnel.addr.to_string()));
+
+    // The running proxy answers the device from the moment it was added: with nothing
+    // but that text, it joins and its traffic is the proxy's.
+    let phone = Phone::join(&Profile::parse(here["profile"].as_str().unwrap()), DEFAULT_MTU).await;
+    let res = http_get(phone.connect(origin.addr).await, "site.test", "/joined").await;
+    assert_eq!(res.status, 200);
+    assert!(tunnel.proxy.entries(1).await[0].json["client"].as_str().unwrap().starts_with("10.77.0.3:"));
+    let listed = ask(serde_json::json!({"cmd": "wireguard", "op": "peers"})).await;
+    let pixel = &listed["peers"][1];
+    assert!(pixel["last_handshake"].is_string() && pixel["rx"].as_u64().unwrap() > 0 && pixel["tx"].as_u64().unwrap() > 0, "{pixel}");
+    // Neither the list nor `status` has a key, whoever joined.
+    let status = ask(serde_json::json!({"cmd": "status"})).await;
+    assert!(keyless(&listed) && keyless(&status), "a key in {listed} or {status}");
+    assert_eq!(status["wireguard"]["peers"][1]["name"], "Pixel");
+
+    // What cannot be done is said, and changes nothing.
+    for (command, why) in [
+        (serde_json::json!({"cmd": "wireguard", "op": "add", "name": "Pixel"}), "already"),
+        (serde_json::json!({"cmd": "wireguard", "op": "add", "name": "a/b"}), "letters, digits"),
+        (serde_json::json!({"cmd": "wireguard", "op": "add"}), "\"name\""),
+        (serde_json::json!({"cmd": "wireguard", "op": "profile", "name": "nobody"}), "no device named"),
+        (serde_json::json!({"cmd": "wireguard", "op": "profile", "name": "Pixel", "endpoint": "host\nAllowedIPs = 10.0.0.0/8"}), "not a host name"),
+        (serde_json::json!({"cmd": "wireguard", "op": "profile", "name": "Pixel", "endpoint": 7}), "HOST:PORT"),
+        (serde_json::json!({"cmd": "wireguard", "op": "remove", "name": "nobody"}), "no device named"),
+        (serde_json::json!({"cmd": "wireguard", "op": "keys"}), "\"op\" must be"),
+        (serde_json::json!({"cmd": "wireguard"}), "\"op\" must be"),
+    ] {
+        let reply = ask(command.clone()).await;
+        assert_eq!(reply["ok"], false, "{command}: {reply}");
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.starts_with("wireguard: ") && error.contains(why) && keyless(&reply), "{command}: {error}");
+    }
+    assert_eq!(tunnel.peers.list().iter().map(|peer| peer.name.clone()).collect::<Vec<_>>(), ["iPhone", "Pixel"]);
+
+    // Removed: cut off at once, as when the state is changed in the process itself.
+    let held = phone.connect(origin.addr).await;
+    tunnel.stats(|s| s.tcp_accepted == 2).await;
+    assert_eq!(wireguard("remove", "Pixel").await, serde_json::json!({"ok": true, "state": tunnel.peers.path().to_str().unwrap()}));
+    for _ in 0..200 {
+        if tunnel.stack().connections() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(tunnel.stack().connections(), 0, "a removed device's connection is still there");
+    assert_eq!(phone.connect_within(origin.addr, Duration::from_millis(800)).await.err().map(|e| e.kind()), Some(std::io::ErrorKind::TimedOut));
+    assert_eq!(ask(serde_json::json!({"cmd": "wireguard", "op": "peers"})).await["peers"].as_array().unwrap().len(), 1);
+    drop(held);
+
+    // A proxy without WireGuard says that it has none.
+    let mut plain_control = std::path::PathBuf::new();
+    let _plain = common::start_proxy(|cfg| {
+        plain_control = cfg.ca_dir.parent().unwrap().join("c.sock");
+        cfg.control = geist_core::Control::At(plain_control.clone());
+    })
+    .await;
+    let reply = tokio::task::spawn_blocking(move || geist_core::control::request_json(&plain_control, &serde_json::json!({"cmd": "wireguard", "op": "peers"}))).await.unwrap().unwrap();
+    assert_eq!((reply["ok"].as_bool(), reply["error"].as_str().unwrap().contains("without WireGuard")), (Some(false), true), "{reply}");
 }

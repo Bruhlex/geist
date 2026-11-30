@@ -9,6 +9,11 @@
 //!   machine's own services (the same rule), to the tunnel's own network, and when the
 //!   proxy sends through an upstream proxy: UDP would go around it, from this machine's
 //!   own address, and is dropped instead.
+//! - **The server's own address** has two services, and they are looked for before any
+//!   of the rules above: DNS on port 53, UDP and TCP ([`super::dns`]), answered by the
+//!   proxy itself — also when UDP is otherwise not forwarded — and on TCP port 80 the
+//!   page with the certificate steps ([`crate::listener::serve_own_page`]). Nothing that
+//!   arrives for either is sent anywhere.
 //! - **ICMP**: an echo request to the server's address is answered. Nothing else is.
 //! - IPv6, and everything else, is dropped.
 //!
@@ -19,14 +24,16 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use smoltcp::wire::{Icmpv4Message, Icmpv4Packet, IpProtocol, Ipv4Packet, TcpPacket};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
+use super::dns::{Dns, Names, Step};
 use super::endpoint::{Endpoint, Monitor, PeerId};
 use super::keys::Peers;
 use super::tcp::{Net, StackStats, Syn, TUNNEL_MTU};
@@ -51,6 +58,9 @@ pub(crate) fn per_peer(max_connections: usize) -> usize {
 /// The running stack of a proxy.
 pub struct Stack {
     net: Arc<Net>,
+    dns: Arc<Dns>,
+    /// The host devices are told to reach the endpoint at, when one was given.
+    host: Option<String>,
     monitor: Monitor,
     stop: watch::Sender<bool>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -58,7 +68,8 @@ pub struct Stack {
 
 impl Stack {
     /// Begins to serve what arrives at `endpoint` as traffic of `shared`'s proxy.
-    pub(crate) fn start(endpoint: Endpoint, shared: Arc<Shared>) -> Stack {
+    /// `host` is what profiles name as the endpoint's host ([`super::WgConfig::host`]).
+    pub(crate) fn start(endpoint: Endpoint, shared: Arc<Shared>, host: Option<String>) -> Stack {
         // The stack's sequence numbers must not be guessable; without the system's
         // randomness they are at least not the same on every run.
         let mut seed = [0u8; 8];
@@ -68,8 +79,31 @@ impl Stack {
         let net = Net::new(u64::from_le_bytes(seed));
         let monitor = endpoint.monitor();
         let (stop, stopping) = watch::channel(false);
-        let task = tokio::spawn(run(endpoint, net.clone(), shared, stopping));
-        Stack { net, monitor, stop, task: Mutex::new(Some(task)) }
+        let dns = Dns::new();
+        let task = tokio::spawn(run(endpoint, net.clone(), dns.clone(), shared, stopping));
+        Stack { net, dns, host, monitor, stop, task: Mutex::new(Some(task)) }
+    }
+
+    /// Where a device is told to reach this endpoint — `HOST:PORT`, the `Endpoint` of its
+    /// profile — and how the host was chosen ([`super::endpoint_host`]). The port is the
+    /// one the endpoint is bound to. An error when no host was given and the machine has
+    /// no address to offer.
+    pub fn endpoint(&self) -> Result<(String, &'static str), String> {
+        let addr = self.monitor.addr();
+        let (host, how) = super::endpoint_host(self.host.as_deref(), addr)?;
+        Ok((super::endpoint_text(&host, addr.port()), how))
+    }
+
+    /// The names the devices asked for, by the addresses they were answered.
+    pub fn names(&self) -> &Names {
+        &self.dns.names
+    }
+
+    /// Puts another resolver in the place of the system's, for the questions from here
+    /// on. For tests: nothing of this proxy uses it.
+    #[doc(hidden)]
+    pub fn set_resolver(&self, resolver: Arc<dyn super::dns::Resolver>) {
+        self.dns.set_resolver(resolver);
     }
 
     /// The endpoint's numbers: peers, handshakes, what was dropped.
@@ -79,7 +113,10 @@ impl Stack {
 
     /// What became of the peers' packets so far.
     pub fn stats(&self) -> StackStats {
-        self.net.lock().stats
+        let mut stats = self.net.lock().stats;
+        stats.dns_answered = self.dns.answered.load(Ordering::Relaxed);
+        stats.dns_dropped = self.dns.dropped.load(Ordering::Relaxed);
+        stats
     }
 
     /// How many TCP connections of peers there are now, half open ones and ones that are
@@ -133,12 +170,89 @@ pub(crate) fn status(shared: &Shared) -> Value {
     json!({"addr": stack.monitor.addr().to_string(), "peers": peers})
 }
 
+/// The control socket's `wireguard` command ([`crate::control`]): the devices of the
+/// running proxy, which knows of a change the moment it is made here — a state file
+/// changed behind its back it would not see.
+///
+/// `peers` lists them, `add` and `remove` change them, and `profile` hands out one
+/// device's profile: **its private key**, which no other answer of the control socket
+/// ever holds.
+pub(crate) fn control(shared: &Shared, asked: &Value) -> Value {
+    let refused = |error: String| json!({"ok": false, "error": format!("wireguard: {error}")});
+    let stack = shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(stack) = stack else {
+        return refused("this proxy runs without WireGuard (it was not started with --wireguard)".to_string());
+    };
+    let peers = stack.monitor.peers();
+    let state = peers.path().to_string_lossy().into_owned();
+    let name = || asked.get("name").and_then(|name| name.as_str()).ok_or_else(|| "\"name\" must be the device's name".to_string());
+    let nobody = |name: &str| format!("no device named {name:?}");
+    match asked.get("op").and_then(|op| op.as_str()) {
+        Some("peers") => {
+            let now = shared.session.now();
+            let stats = stack.monitor.stats();
+            let listed: Vec<Value> = peers
+                .list()
+                .iter()
+                .map(|peer| {
+                    let seen = stats.iter().find(|stats| stats.id == peer.id());
+                    json!({
+                        "name": peer.name,
+                        "address": peer.address.to_string(),
+                        "created": peer.created,
+                        "last_handshake": seen.and_then(|seen| seen.last_handshake).map(|ago| crate::render::index_time(now - ago)),
+                        "rx": seen.map_or(0, |seen| seen.rx),
+                        "tx": seen.map_or(0, |seen| seen.tx),
+                    })
+                })
+                .collect();
+            let endpoint = stack.endpoint().ok();
+            json!({
+                "ok": true,
+                "state": state,
+                "addr": stack.monitor.addr().to_string(),
+                "endpoint": endpoint.as_ref().map(|(endpoint, _)| endpoint),
+                "endpoint_chosen": endpoint.as_ref().map(|(_, how)| how),
+                "peers": listed,
+            })
+        }
+        Some("add") => match name().and_then(|name| peers.add(name).map_err(|e| e.to_string())) {
+            Ok(peer) => json!({"ok": true, "state": state, "peer": {"name": peer.name, "address": peer.address.to_string(), "created": peer.created}}),
+            Err(why) => refused(why),
+        },
+        Some("remove") => match name().and_then(|name| peers.remove(name).map_err(|e| e.to_string()).map(|removed| (name, removed))) {
+            Ok((_, true)) => json!({"ok": true, "state": state}),
+            Ok((name, false)) => refused(nobody(name)),
+            Err(why) => refused(why),
+        },
+        Some("profile") => {
+            // The endpoint the profile names: the one asked for, else this proxy's own.
+            let endpoint = match asked.get("endpoint") {
+                None | Some(Value::Null) => stack.endpoint().map(|(endpoint, _)| endpoint),
+                Some(given) => given.as_str().ok_or_else(|| "\"endpoint\" must be HOST:PORT".to_string()).and_then(|given| super::check_endpoint_host(given).map(|()| given.to_string())),
+            };
+            match name().and_then(|name| Ok((name, endpoint?))) {
+                Ok((name, endpoint)) => match peers.profile(name, &endpoint) {
+                    Some(profile) => json!({"ok": true, "state": state, "endpoint": endpoint, "profile": profile}),
+                    None => refused(nobody(name)),
+                },
+                Err(why) => refused(why),
+            }
+        }
+        _ => refused("\"op\" must be \"peers\", \"add\", \"remove\" or \"profile\"".to_string()),
+    }
+}
+
 /// What the task keeps beside the stack.
 struct Driver {
     endpoint: Endpoint,
     net: Arc<Net>,
     shared: Arc<Shared>,
     flows: Flows,
+    dns: Arc<Dns>,
+    /// Where an answer of the server's DNS is put to go back into the tunnel: the queue
+    /// the flows' answers are in.
+    answers: mpsc::Sender<udp::Answer>,
     peers: Peers,
     /// Which peer a tunnel address is, and its name: the peers as they were at
     /// `generation`. Not learnt from packets: a device that is only listening — in the
@@ -170,6 +284,7 @@ impl Driver {
         let gone = |peer: &PeerId| !routes.values().any(|(alive, _)| alive == peer);
         self.net.lock().abort_peers(gone);
         self.flows.close_peers(gone);
+        self.dns.forget(gone);
     }
 
     /// The name of the peer that has `src`, for the records; `None` when `src` is not
@@ -236,8 +351,16 @@ impl Driver {
     fn udp(&mut self, peer: PeerId, name: &Arc<str>, ip: &Ipv4Packet<&[u8]>) {
         let (src, dst) = (ip.src_addr(), ip.dst_addr());
         let shared = &self.shared;
+        let datagram = udp::parse(ip);
+        // The server's DNS, before any rule about where UDP may go: it goes nowhere.
+        if let Some((src_port, super::DNS_PORT, payload)) = &datagram
+            && dst == SERVER_ADDR
+        {
+            let key = udp::Key { peer, src: SocketAddrV4::new(src, *src_port), dst: SocketAddrV4::new(dst, super::DNS_PORT) };
+            return self.dns_query(key, payload);
+        }
         let forwarded = (|| {
-            let (src_port, dst_port, payload) = udp::parse(ip)?;
+            let (src_port, dst_port, payload) = datagram?;
             if dst_port == 0 || dst.is_unspecified() || dst.is_broadcast() || dst.is_multicast() || in_subnet(dst) {
                 return None;
             }
@@ -261,6 +384,26 @@ impl Driver {
         });
     }
 
+    /// One datagram for the server's DNS. An answer that needs nobody goes back at once;
+    /// for one the resolver must be asked for, a task waits — there are never more of
+    /// those than [`super::dns::MAX_LOOKUPS`]. An answer that finds the queue into the
+    /// tunnel full is lost, as a datagram is.
+    fn dns_query(&mut self, key: udp::Key, query: &[u8]) {
+        match self.dns.take(key.peer, query, false) {
+            Step::Drop => {}
+            Step::Reply(payload) => {
+                let _ = self.answers.try_send(udp::Answer { key, payload });
+            }
+            Step::Lookup(pending) => {
+                let answers = self.answers.clone();
+                tokio::spawn(async move {
+                    let payload = pending.answer().await;
+                    let _ = answers.try_send(udp::Answer { key, payload });
+                });
+            }
+        }
+    }
+
     /// Sends what the stack put out to the peers it is for.
     async fn flush(&mut self, packets: Vec<Vec<u8>>) {
         if !packets.is_empty() {
@@ -277,13 +420,28 @@ impl Driver {
     }
 
     /// The connections that came up, to the proxy: each is served like a SOCKS client's,
-    /// among the proxy's tasks.
+    /// among the proxy's tasks. The ones to the server's own address are the server's:
+    /// DNS over TCP, and its page.
     fn hand_over(&self, streams: Vec<super::tcp::WgStream>) {
         for stream in streams {
             let shared = self.shared.clone();
-            let origin = Redirected { peer: stream.name.clone(), src: stream.src };
-            let dst = stream.dst;
-            self.shared.tasks.spawn(async move { crate::listener::serve_redirected(stream, dst, origin, shared).await });
+            let (peer, dst) = (stream.peer, stream.dst);
+            let SocketAddr::V4(to) = dst else { continue };
+            // The name this device asked for and was told this address for, if it did.
+            let asked = self.dns.names.get(peer, *to.ip());
+            let origin = Redirected { peer: stream.name.clone(), src: stream.src, asked };
+            match (super::serves(to), to.port()) {
+                (true, super::DNS_PORT) => {
+                    let dns = self.dns.clone();
+                    self.shared.tasks.spawn(async move { super::dns::serve_tcp(stream, peer, dns).await });
+                }
+                (true, _) => {
+                    self.shared.tasks.spawn(async move { crate::listener::serve_own_page(stream, origin, shared).await });
+                }
+                (false, _) => {
+                    self.shared.tasks.spawn(async move { crate::listener::serve_redirected(stream, dst, origin, shared).await });
+                }
+            }
         }
     }
 
@@ -315,13 +473,14 @@ fn echo_reply(request: &[u8]) -> Option<Vec<u8>> {
     Some(reply)
 }
 
-async fn run(endpoint: Endpoint, net: Arc<Net>, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
+async fn run(endpoint: Endpoint, net: Arc<Net>, dns: Arc<Dns>, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     let (flows, mut answers) = Flows::new(shared.session.clone());
+    let to_tunnel = flows.answers();
     let handshake = shared.limits.handshake;
     let per_peer = per_peer(shared.limits.max_connections);
     let peers = endpoint.monitor().peers().clone();
     // (No generation of the peers is 0: the first look at them fills the routes.)
-    let mut driver = Driver { endpoint, net: net.clone(), shared, flows, peers, routes: HashMap::new(), generation: 0, per_peer, ident: 0 };
+    let mut driver = Driver { endpoint, net: net.clone(), shared, flows, dns, answers: to_tunnel, peers, routes: HashMap::new(), generation: 0, per_peer, ident: 0 };
     let mut sweep = tokio::time::interval(SWEEP);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut spins = 0u32;

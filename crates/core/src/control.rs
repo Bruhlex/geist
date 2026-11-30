@@ -47,6 +47,20 @@
 //!   Chrome extension that is connected to the bridge ([`crate::bridge::control`]);
 //!   `{"ok":false,"error":"no Chrome extension is connected"}` when there is none. A `fetch`
 //!   can be asked for here and nowhere else
+//! - `{"cmd":"wireguard","op":"peers"}` → `{"ok":true,"state":"…/wireguard.json","addr":"0.0.0.0:51820","endpoint":"192.168.1.5:51820"|null,"endpoint_chosen":"…"|null,"peers":[{"name","address","created","last_handshake":"…"|null,"rx":N,"tx":N}]}`:
+//!   the devices of this run's WireGuard endpoint ([`crate::wg`]), the state file they are
+//!   kept in, and what their profiles name as the endpoint (and how that was chosen)
+//! - `{"cmd":"wireguard","op":"add","name":"iPhone"}` → a device is made (a key pair and an
+//!   address in the tunnel) and answered from then on, then `{"ok":true,"state":"…","peer":{"name","address","created"}}`;
+//!   `{"cmd":"wireguard","op":"remove","name":"iPhone"}` → it is a peer no more, its
+//!   connections are reset, then `{"ok":true,"state":"…"}`. A running proxy is told this
+//!   way: a state file changed behind its back it would not read again
+//! - `{"cmd":"wireguard","op":"profile","name":"iPhone","endpoint":null|"HOST:PORT"}` →
+//!   `{"ok":true,"state":"…","endpoint":"…","profile":"[Interface]\n…"}`: the text the device
+//!   joins with. **It holds the device's private key**; this is the one request that is
+//!   answered with a key, and `status` and `peers` never are
+//! - each of the four answers `{"ok":false,"error":"wireguard: …"}` when it cannot: a proxy
+//!   without WireGuard, a name that is not one or is taken, a device that is not there
 //! - `{"cmd":"stop"}` → the proxy shuts down and the socket is removed, then `{"ok":true}`
 //! - `{"cmd":"attach"}` → `{"ok":true}`, then every index line as it is written (exchanges
 //!   beginning and ending, tunnels, connections, recording switched off or on), until the
@@ -164,6 +178,7 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
             Some("repeat") => crate::replay::control_repeat(&shared, &asked).await,
             Some("compose") => crate::replay::control_compose(&shared, &asked).await,
             Some("bridge") => crate::bridge::control(&shared, &asked).await,
+            Some("wireguard") => crate::wg::stack::control(&shared, &asked),
             Some("stop") => {
                 crate::shutdown_then(&shared, async {
                     let _ = write.write_all(b"{\"ok\":true}\n").await;

@@ -58,7 +58,8 @@ const TX_QUEUE: usize = 1024;
 /// What the stack did with what peers sent, in numbers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StackStats {
-    /// TCP connections handed to the proxy.
+    /// TCP connections that came up: handed to the proxy, or — to the server's own
+    /// address — served by the stack itself (DNS over TCP, the page on port 80).
     pub tcp_accepted: u64,
     /// SYNs left unanswered because the peer's share of the connection limit, or the
     /// limit itself, was reached.
@@ -72,6 +73,11 @@ pub struct StackStats {
     /// UDP datagrams that were not forwarded: a local target, the tunnel's own network,
     /// too many flows, a fragment, an upstream proxy that UDP would go around.
     pub udp_dropped: u64,
+    /// DNS queries to the server's address that were answered, whatever the answer.
+    pub dns_answered: u64,
+    /// What arrived for the server's DNS and was dropped: not a query, or more than the
+    /// peer may ask in a second.
+    pub dns_dropped: u64,
     /// Echo requests to the server's address that were answered.
     pub icmp_answered: u64,
     /// Everything else that was dropped: not IPv4 as it should be, other protocols, ICMP
@@ -239,9 +245,9 @@ impl Inner {
         if to.is_unspecified() || to.is_broadcast() || to.is_multicast() || dst.port() == 0 || src.port() == 0 {
             return Syn::Wait;
         }
-        // The tunnel's network is nobody's way to this machine's real one: what the
-        // proxy itself serves there is taken before this is asked.
-        if super::in_subnet(to) {
+        // The tunnel's network is nobody's way to this machine's real one. What the
+        // server itself serves at its address is the exception: DNS, and its page.
+        if super::in_subnet(to) && !super::serves(dst) {
             self.stats.tcp_refused += 1;
             return Syn::Refuse;
         }

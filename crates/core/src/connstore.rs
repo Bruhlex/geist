@@ -132,6 +132,9 @@ pub(crate) struct ConnRecord {
     via: String,
     /// The WireGuard peer the client is, by name; `via` is then `wireguard`.
     peer: Option<String>,
+    /// The name that peer asked the proxy's DNS for and was told the target's address
+    /// for: what the connection is called in the index when its hello names no site.
+    asked: Option<String>,
     state: Mutex<State>,
     /// Taken after `state` where both are, never before it.
     log: Mutex<Log>,
@@ -155,14 +158,16 @@ impl Session {
     /// ([`ConnRecord::number`] is `None`): it has no number and writes nothing.
     #[cfg(test)]
     pub(crate) fn connection(self: &Arc<Self>, client: &str, target: &str, via: &str) -> Arc<ConnRecord> {
-        self.connection_from(client, target, via, None)
+        self.connection_from(client, target, via, None, None)
     }
 
     /// [`Session::connection`] for a client that is a WireGuard peer: `peer` is its name.
     /// Its record and its `conn` line then say who it is,
     /// `"via": {"kind":"wireguard","peer":"iPhone"}`, where other connections' records say
-    /// how the client came as a word (and their `conn` lines say nothing of it).
-    pub(crate) fn connection_from(self: &Arc<Self>, client: &str, target: &str, via: &str, peer: Option<&str>) -> Arc<ConnRecord> {
+    /// how the client came as a word (and their `conn` lines say nothing of it). `asked`
+    /// is the name the peer asked the proxy's DNS for and was told the target's address
+    /// for: the `host` of its `conn` line when the ClientHello names none.
+    pub(crate) fn connection_from(self: &Arc<Self>, client: &str, target: &str, via: &str, peer: Option<&str>, asked: Option<&str>) -> Arc<ConnRecord> {
         let recorded = self.recording();
         let record = Arc::new(ConnRecord {
             session: self.clone(),
@@ -174,6 +179,7 @@ impl Session {
             target: target.to_string(),
             via: via.to_string(),
             peer: peer.map(str::to_string),
+            asked: asked.map(str::to_string),
             state: Mutex::new(State {
                 end: None,
                 // Requests on the proxy port are read by definition; a tunnel is read once
@@ -458,7 +464,13 @@ impl ConnRecord {
         }
         st.indexed = true;
         // The site is the name the client asked for, where it gave one.
-        let host = facts.hello.sni().unwrap_or_else(|| crate::listener::split_host_port(&self.target).map_or_else(|| self.target.clone(), |(host, _)| host));
+        // The site the hello names; without one, the name the device asked DNS for; without
+        // that, the target as it was asked for.
+        let host = facts
+            .hello
+            .sni()
+            .or_else(|| self.asked.clone())
+            .unwrap_or_else(|| crate::listener::split_host_port(&self.target).map_or_else(|| self.target.clone(), |(host, _)| host));
         let identity = st.identity.as_ref().map(|i| match &i.profile {
             Some(profile) if i.kind != "mirrored" && i.kind != "plain" => format!("{}:{profile}", i.kind),
             _ => i.kind.clone(),

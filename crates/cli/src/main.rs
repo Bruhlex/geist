@@ -16,7 +16,7 @@ use geist_core::rules::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Mat
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
-use geist_core::{Ca, Config, Control, Limits, LocalTargets, Probe, Proxy, caserve, control, default_config_dir, session, sysproxy};
+use geist_core::{Ca, Config, Control, Limits, LocalTargets, Probe, Proxy, caserve, control, default_config_dir, qr, session, sysproxy, wg};
 
 #[derive(Parser)]
 #[command(name = "geist", version, about = "Intercepts other programs' HTTP and HTTPS and records it")]
@@ -153,11 +153,93 @@ enum Command {
         #[command(subcommand)]
         command: BridgeCommand,
     },
+    /// Devices that join the proxy as WireGuard peers (a phone, with no proxy setting of
+    /// its own): see `run --wireguard`
+    Wireguard {
+        #[command(subcommand)]
+        command: WireguardCommand,
+    },
     /// Open the window: on a session directory, on the proxy that is running, or with a proxy of its own
     Window {
         /// Handed to the window as they are: [SESSION_DIR] [--control PATH] [--listen ADDR]
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
         args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum WireguardCommand {
+    /// The devices: each has a name, a key pair the proxy made for it and an address in
+    /// the tunnel. A proxy that is running with these devices is told of every change at
+    /// once; without one the state file (`wireguard.json` in the CA's directory) is changed
+    Peer {
+        #[command(subcommand)]
+        command: PeerCommand,
+    },
+}
+
+/// Whose devices a `wireguard peer` command works on.
+#[derive(Args)]
+struct PeersAt {
+    #[command(flatten)]
+    ca: CaDir,
+    #[command(flatten)]
+    control: ControlArgs,
+}
+
+/// What a profile names as the proxy's address.
+#[derive(Args)]
+struct EndpointArg {
+    /// Where the device reaches the proxy, as its profile will name it [default: what the
+    /// running proxy was started with, else this machine's address on the network with the
+    /// default route; port: the running proxy's, else 51820]
+    #[arg(long, value_name = "HOST[:PORT]")]
+    wireguard_host: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum PeerCommand {
+    /// Make a device and print its profile as a QR code for the WireGuard app to scan.
+    /// The code holds the device's private key
+    Add {
+        /// What to call it: 1 to 32 letters, digits, spaces and . _ -
+        name: String,
+        /// The QR code for a terminal that writes dark on light
+        #[arg(long)]
+        invert: bool,
+        #[command(flatten)]
+        endpoint: EndpointArg,
+        #[command(flatten)]
+        at: PeersAt,
+    },
+    /// List the devices
+    List {
+        #[command(flatten)]
+        at: PeersAt,
+    },
+    /// Remove a device: it is cut off at once
+    Remove {
+        name: String,
+        #[command(flatten)]
+        at: PeersAt,
+    },
+    /// Print a device's profile: as text, as a QR code (--qr) or into a PNG file (--png).
+    /// Each of them holds the device's private key
+    Show {
+        name: String,
+        /// A QR code on the terminal, for the WireGuard app to scan
+        #[arg(long, conflicts_with = "png")]
+        qr: bool,
+        /// A QR code as a PNG file, which only you can read (mode 0600)
+        #[arg(long, value_name = "FILE")]
+        png: Option<PathBuf>,
+        /// With --qr: for a terminal that writes dark on light
+        #[arg(long, requires = "qr")]
+        invert: bool,
+        #[command(flatten)]
+        endpoint: EndpointArg,
+        #[command(flatten)]
+        at: PeersAt,
     },
 }
 
@@ -682,6 +764,17 @@ struct RunArgs {
     /// pairs with the token `geist bridge token` prints
     #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "7778")]
     bridge: Option<u16>,
+    /// Be a WireGuard endpoint (UDP) that devices join with a profile from `wireguard peer
+    /// add`: all their traffic then comes through this proxy, with no proxy setting on the
+    /// device. Open to the network by its nature [default: 0.0.0.0:51820]. Needs no
+    /// privileges: no network interface, route or firewall rule of this machine is touched
+    #[arg(long, value_name = "ADDR:PORT", num_args = 0..=1, default_missing_value = "0.0.0.0:51820")]
+    wireguard: Option<SocketAddr>,
+    /// Where devices reach the WireGuard endpoint, as their profiles name it [default: the
+    /// address given to --wireguard, else this machine's address on the network with the
+    /// default route]
+    #[arg(long, value_name = "HOST", requires = "wireguard")]
+    wireguard_host: Option<String>,
 }
 
 fn at_least_one(text: &str) -> Result<usize, String> {
@@ -845,6 +938,7 @@ fn main() -> ExitCode {
         Some(Command::Ca { command }) => done(ca(command)),
         Some(Command::SystemProxy { command }) => done(system_proxy(command)),
         Some(Command::Bridge { command }) => done(bridge_command(command)),
+        Some(Command::Wireguard { command: WireguardCommand::Peer { command } }) => done(wireguard_peer(command)),
         Some(Command::Window { args }) => window(&args),
     };
     match result {
@@ -1915,6 +2009,222 @@ fn bridge_command(command: BridgeCommand) -> io::Result<()> {
     }
 }
 
+/// Where the devices of a `wireguard peer` command are: with a running proxy that has
+/// them, which is then asked — it would not see its state file changed behind its back —
+/// or in the state file alone.
+enum Devices {
+    /// The proxy on this control socket runs WireGuard with this very state file.
+    Running {
+        control: PathBuf,
+        /// The port its endpoint is bound to.
+        port: u16,
+        /// What its profiles name, and how that was chosen; `None` when it has no address
+        /// to offer.
+        endpoint: Option<(String, String)>,
+        listed: Vec<serde_json::Value>,
+    },
+    /// Nobody runs with it. `None` when there is no state file yet.
+    File(Option<wg::Peers>),
+}
+
+/// Finds the devices: asks the proxy on the control socket, and takes its word when it
+/// runs WireGuard with the state file of this configuration directory. No proxy there, a
+/// proxy without WireGuard, or one with other devices: the file. `create`: make the state
+/// (the server's key) when there is none.
+fn devices(at: &PeersAt, create: bool) -> io::Result<Devices> {
+    let state = at.ca.path().join(wg::STATE_FILE);
+    let control_path = at.control.path();
+    match control::request_json(&control_path, &serde_json::json!({"cmd": "wireguard", "op": "peers"})) {
+        Ok(reply) => {
+            let same = reply["state"].as_str().is_some_and(|theirs| match (std::fs::canonicalize(theirs), std::fs::canonicalize(&state)) {
+                (Ok(theirs), Ok(ours)) => theirs == ours,
+                _ => false,
+            });
+            if reply["ok"] == true && same {
+                let port = reply["addr"].as_str().and_then(|addr| addr.parse::<SocketAddr>().ok()).map_or(wg::DEFAULT_PORT, |addr| addr.port());
+                let endpoint = reply["endpoint"].as_str().map(|endpoint| (endpoint.to_string(), reply["endpoint_chosen"].as_str().unwrap_or("the running proxy's").to_string()));
+                let listed = reply["peers"].as_array().cloned().unwrap_or_default();
+                return Ok(Devices::Running { control: control_path, port, endpoint, listed });
+            }
+        }
+        // Nobody listens there: a socket that is not there, or one a proxy left behind.
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {}
+        Err(e) => return Err(e),
+    }
+    if !create && !state.exists() {
+        return Ok(Devices::File(None));
+    }
+    wg::Peers::load(&state).map(|peers| Devices::File(Some(peers)))
+}
+
+fn no_device(name: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("no device named {name:?} (`geist wireguard peer list` shows them)"))
+}
+
+impl Devices {
+    /// `HOST:PORT` for a profile, and how it was chosen: what was given (with the port
+    /// that is in use when none was), else the running proxy's own, else this machine's
+    /// address and the default port.
+    fn endpoint(&self, given: Option<&str>) -> io::Result<(String, String)> {
+        let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
+        let port = match self {
+            Devices::Running { port, .. } => *port,
+            Devices::File(_) => wg::DEFAULT_PORT,
+        };
+        if let Some(given) = given {
+            wg::check_endpoint_host(given).map_err(|why| invalid(format!("--wireguard-host: {why}")))?;
+            // `host:port` and `[v6]:port` have their port; a bare IPv6 address has colons and none.
+            let has_port = given.rsplit_once(':').is_some_and(|(host, port)| port.parse::<u16>().is_ok() && (host.ends_with(']') || !host.contains(':')));
+            let endpoint = if has_port { given.to_string() } else { wg::endpoint_text(given, port) };
+            return Ok((endpoint, "as given".to_string()));
+        }
+        match self {
+            Devices::Running { endpoint: Some(endpoint), .. } => Ok(endpoint.clone()),
+            Devices::Running { endpoint: None, .. } => Err(invalid(
+                "the running proxy has no address to put in a profile (this machine has none on a network with a default route): say where the device reaches it with --wireguard-host HOST".to_string(),
+            )),
+            Devices::File(_) => {
+                let (host, how) = wg::endpoint_host(None, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)).map_err(invalid)?;
+                Ok((wg::endpoint_text(&host, port), how.to_string()))
+            }
+        }
+    }
+
+    /// The profile of the device called `name`, for a proxy reached at `endpoint`: the
+    /// text that holds its private key.
+    fn profile(&self, name: &str, endpoint: &str) -> io::Result<String> {
+        match self {
+            Devices::Running { control, .. } => {
+                let reply = asked_soon(control, &serde_json::json!({"cmd": "wireguard", "op": "profile", "name": name, "endpoint": endpoint}))?;
+                reply["profile"].as_str().map(str::to_string).ok_or_else(|| io::Error::other(format!("the proxy did not hand out the profile of {name:?}")))
+            }
+            Devices::File(peers) => peers.as_ref().and_then(|peers| peers.profile(name, endpoint)).ok_or_else(|| no_device(name)),
+        }
+    }
+}
+
+/// What a running proxy said that is `wireguard: no device named …`, as the same error a
+/// state file gives.
+fn of_the_proxy(e: io::Error, name: &str) -> io::Error {
+    let said = e.to_string();
+    if said.contains("no device named") {
+        return no_device(name);
+    }
+    io::Error::new(e.kind(), said.strip_prefix("wireguard: ").unwrap_or(&said).to_string())
+}
+
+/// Writes `bytes` to `file` so that only its owner can read it, also when a file others
+/// can read is there already: it is closed to them before a byte is written.
+fn write_private(file: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", file.display()));
+    let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file).map_err(named)?;
+    out.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(named)?;
+    out.write_all(bytes).map_err(named)
+}
+
+/// What `add` and `remove` say when they changed the state file and told no proxy: one
+/// that runs with these devices and was not found does not know of the change.
+fn unanswered_note(at: &PeersAt) -> String {
+    format!(
+        "No proxy with these devices answers on {}: the state file was changed. Start one with `geist run --wireguard`;\n\
+         one that is running already and is reached another way (--port, --control) has to be told there, or started again.\n",
+        at.control.path().display()
+    )
+}
+
+/// `wireguard peer add|list|remove|show`.
+fn wireguard_peer(command: PeerCommand) -> io::Result<()> {
+    match command {
+        PeerCommand::Add { name, invert, endpoint, at } => {
+            // Refused here as the proxy and the state file would refuse it: before either is asked.
+            wg::check_peer_name(&name).map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
+            let devices = devices(&at, true)?;
+            let address = match &devices {
+                Devices::Running { control, .. } => {
+                    let reply = asked_soon(control, &serde_json::json!({"cmd": "wireguard", "op": "add", "name": name})).map_err(|e| of_the_proxy(e, &name))?;
+                    reply["peer"]["address"].as_str().unwrap_or("?").to_string()
+                }
+                Devices::File(peers) => peers.as_ref().map(|peers| peers.add(&name)).transpose()?.map(|peer| peer.address.to_string()).unwrap_or_default(),
+            };
+            let running = matches!(devices, Devices::Running { .. });
+            let mut said = format!("added        {name} ({address} in the tunnel){}\n", if running { ", and the running proxy answers it from now on" } else { "" });
+            // The device is made; what follows is how it is shown. An endpoint that cannot
+            // be found is said with what was done and how to go on.
+            let (endpoint, how) = devices.endpoint(endpoint.wireguard_host.as_deref()).map_err(|e| {
+                let _ = print(&said);
+                io::Error::new(e.kind(), format!("{e}\nthe device was added; show its code with `geist wireguard peer show {name:?} --qr --wireguard-host HOST`"))
+            })?;
+            said.push_str(&format!("endpoint     {endpoint} ({how}): where the device must be able to reach this machine, UDP\n\n"));
+            said.push_str(&qr::terminal_with(&devices.profile(&name, &endpoint)?, invert)?);
+            said.push_str(&format!(
+                "\nScan it with the WireGuard app on the device (add a tunnel, \"Create from QR code\"). The code is the device's key:\n\
+                 whoever photographs it can join as this device. To show it again: geist wireguard peer show {} --qr\n\
+                 (--invert when the terminal writes dark on light; --png FILE for a picture; neither for the profile as text).\n",
+                if name.contains(' ') { format!("{name:?}") } else { name.clone() }
+            ));
+            if !running {
+                said.push_str(&unanswered_note(&at));
+            }
+            print(&said)
+        }
+        PeerCommand::List { at } => {
+            let row = |name: &str, address: &str, created: &str, handshake: Option<Option<&str>>| {
+                let seen = match handshake {
+                    Some(Some(at)) => format!("  last handshake {at}"),
+                    Some(None) => "  last handshake never".to_string(),
+                    None => String::new(),
+                };
+                format!("{name:<32}  {address:<11}  added {created}{seen}\n")
+            };
+            let rows: Vec<String> = match devices(&at, false)? {
+                Devices::Running { listed, .. } => {
+                    let text = |peer: &serde_json::Value, key: &str| peer[key].as_str().unwrap_or("-").to_string();
+                    listed.iter().map(|peer| row(&text(peer, "name"), &text(peer, "address"), &text(peer, "created"), Some(peer["last_handshake"].as_str()))).collect()
+                }
+                Devices::File(peers) => peers.map(|peers| peers.list()).unwrap_or_default().iter().map(|peer| row(&peer.name, &peer.address.to_string(), &peer.created, None)).collect(),
+            };
+            if rows.is_empty() {
+                return print("no devices (`geist wireguard peer add NAME` makes one)\n");
+            }
+            print(&rows.concat())
+        }
+        PeerCommand::Remove { name, at } => {
+            match devices(&at, false)? {
+                Devices::Running { control, .. } => {
+                    asked_soon(&control, &serde_json::json!({"cmd": "wireguard", "op": "remove", "name": name})).map_err(|e| of_the_proxy(e, &name))?;
+                    print(&format!("removed      {name}: the running proxy has cut it off\n"))
+                }
+                Devices::File(Some(peers)) if peers.remove(&name)? => print(&format!("removed      {name}\n{}", unanswered_note(&at))),
+                Devices::File(_) => Err(no_device(&name)),
+            }
+        }
+        PeerCommand::Show { name, qr: as_code, png, invert, endpoint, at } => {
+            let devices = devices(&at, false)?;
+            // Asked for before the endpoint is: somebody who names nobody is told that.
+            let known = match &devices {
+                Devices::Running { listed, .. } => listed.iter().any(|peer| peer["name"] == name.as_str()),
+                Devices::File(peers) => peers.as_ref().is_some_and(|peers| peers.list().iter().any(|peer| peer.name == name)),
+            };
+            if !known {
+                return Err(no_device(&name));
+            }
+            let (endpoint, how) = devices.endpoint(endpoint.wireguard_host.as_deref())?;
+            let profile = devices.profile(&name, &endpoint).map_err(|e| of_the_proxy(e, &name))?;
+            // On stderr: stdout is the profile or the code and nothing else.
+            eprintln!("endpoint     {endpoint} ({how})");
+            match png {
+                Some(file) => {
+                    write_private(&file, &qr::png(&profile, 8)?)?;
+                    print(&format!("wrote        {} (it is the device's key: only you can read the file)\n", file.display()))
+                }
+                None if as_code => print(&qr::terminal_with(&profile, invert)?),
+                None => print(&profile),
+            }
+        }
+    }
+}
+
 /// Asks the proxy to stop and returns when it says it has.
 fn stop(args: &ControlArgs) -> io::Result<()> {
     // Answered when the proxy has stopped: connections ended, what was in flight written.
@@ -2104,9 +2414,13 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         bridge: args.bridge.map(|port| bridge::Options::at(api_addr(port))),
         rules: args.rules.clone(),
         breakpoint_timeout: Some(Duration::from_secs(args.breakpoint_timeout)),
-        wireguard: None,
+        // Its keys are kept where the CA's are: in the configuration directory.
+        wireguard: args.wireguard.map(|listen| wg::WgConfig { listen, state: args.ca.path().join(wg::STATE_FILE), host: args.wireguard_host.clone() }),
     };
     if let Some(warning) = network_warning(&network, args.allow_local_targets) {
+        eprintln!("{warning}");
+    }
+    if let Some(warning) = args.wireguard.and_then(|listen| wg::network_warning(listen, args.allow_local_targets)) {
         eprintln!("{warning}");
     }
     // What a run that was killed left changed is put back before anything else is done:
@@ -2135,6 +2449,19 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         }
         if let Some(bridge) = running.bridge_addr() {
             say!("bridge       ws://{bridge} for the Chrome extension (its token: `geist bridge token`)");
+        }
+        if let Some(wireguard) = running.wireguard() {
+            let devices = match wireguard.monitor().peers().list().len() {
+                1 => "1 device".to_string(),
+                n => format!("{n} devices"),
+            };
+            // What a profile names is said with where it came from: it is what a device
+            // must be able to reach.
+            match wireguard.endpoint() {
+                Ok((endpoint, how)) => say!("wireguard    {} (UDP), {devices}; profiles name {endpoint} ({how})", wireguard.monitor().addr()),
+                Err(why) => say!("wireguard    {} (UDP), {devices}; no address for a profile: {why}", wireguard.monitor().addr()),
+            }
+            say!("             a device joins with `geist wireguard peer add NAME` and the WireGuard app");
         }
         // `mirror`, `profile:NAME` or `plain`, and the upstream proxy after it.
         let upstream = running.upstream_label();
@@ -2232,6 +2559,47 @@ fn serve_api(port: u16, sessions: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wireguard_is_off_unless_asked_for_and_then_on_every_interface_unless_told() {
+        let run = |args: &[&str]| match Cli::try_parse_from([&["geist", "run"], args].concat()).map(|cli| cli.command) {
+            Ok(Some(Command::Run(args))) => Ok((args.wireguard, args.wireguard_host)),
+            Ok(_) => panic!("{args:?} is not a `run`"),
+            Err(e) => Err(e.kind()),
+        };
+        assert_eq!(run(&[]), Ok((None, None)));
+        assert_eq!(run(&["--wireguard"]), Ok((Some("0.0.0.0:51820".parse().unwrap()), None)));
+        assert_eq!(run(&["--wireguard", "127.0.0.1:4500", "--wireguard-host", "vpn.example.test"]), Ok((Some("127.0.0.1:4500".parse().unwrap()), Some("vpn.example.test".to_string()))));
+        // A flag after it is not taken for its address; a host for nothing is refused.
+        assert_eq!(run(&["--wireguard", "--lan"]).map(|(listen, _)| listen), Ok(Some("0.0.0.0:51820".parse().unwrap())));
+        assert_eq!(run(&["--wireguard-host", "vpn.example.test"]), Err(clap::error::ErrorKind::MissingRequiredArgument));
+        assert_eq!(run(&["--wireguard", "nowhere"]), Err(clap::error::ErrorKind::ValueValidation));
+    }
+
+    #[test]
+    fn a_profiles_endpoint_is_what_was_given_with_the_port_that_is_in_use() {
+        let running = Devices::Running { control: PathBuf::new(), port: 4500, endpoint: Some(("192.0.2.5:4500".to_string(), "as given".to_string())), listed: Vec::new() };
+        let file = Devices::File(None);
+        let endpoint = |devices: &Devices, given: Option<&str>| devices.endpoint(given).map(|(endpoint, _)| endpoint).map_err(|e| e.kind());
+        // Nothing given: the running proxy's own.
+        assert_eq!(endpoint(&running, None), Ok("192.0.2.5:4500".to_string()));
+        // A host alone gets the port in use: the running proxy's, else the default one.
+        assert_eq!(endpoint(&running, Some("vpn.example.test")), Ok("vpn.example.test:4500".to_string()));
+        assert_eq!(endpoint(&file, Some("vpn.example.test")), Ok("vpn.example.test:51820".to_string()));
+        assert_eq!(endpoint(&file, Some("2001:db8::1")), Ok("[2001:db8::1]:51820".to_string()));
+        // A host with a port is taken as it is.
+        assert_eq!(endpoint(&running, Some("vpn.example.test:7")), Ok("vpn.example.test:7".to_string()));
+        assert_eq!(endpoint(&file, Some("[2001:db8::1]:7")), Ok("[2001:db8::1]:7".to_string()));
+        // What is no host is refused; so is having nothing to offer.
+        assert_eq!(endpoint(&file, Some("a b")), Err(io::ErrorKind::InvalidInput));
+        assert_eq!(endpoint(&file, Some("x\nAllowedIPs = 0.0.0.0/1")), Err(io::ErrorKind::InvalidInput));
+        let lost = Devices::Running { control: PathBuf::new(), port: 4500, endpoint: None, listed: Vec::new() };
+        assert_eq!(endpoint(&lost, None), Err(io::ErrorKind::InvalidInput));
+        // Without a proxy and without a host it is this machine's own address, if it has one.
+        if let Ok(own) = endpoint(&file, None) {
+            assert!(own.ends_with(":51820") && !own.starts_with("0.0.0.0") && !own.starts_with("127."), "{own}");
+        }
+    }
 
     #[test]
     fn the_identity_is_the_mirror_unless_a_profile_or_none_is_asked_for() {
