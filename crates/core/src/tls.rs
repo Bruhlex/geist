@@ -593,10 +593,44 @@ async fn copy_both<A: Io, B: Io>(client: A, site: B, up: &AtomicU64, down: &Atom
     }
 }
 
+/// What is known of a tunnel that is not read, beside the host and port it was asked for.
+#[derive(Clone, Copy, Default)]
+struct Carried<'a> {
+    /// The site the ClientHello names, where the tunnel was asked for by address.
+    site: Option<&'a str>,
+    /// `https` for TLS, `http` for what began like an HTTP/1 request; else not known.
+    scheme: Option<&'a str>,
+}
+
+const TLS: Carried<'static> = Carried { site: None, scheme: Some("https") };
+
 /// Passes a connection through to the site unread, and records it as one tunnel line.
-async fn tunnel<IO: Io>(io: IO, host: &str, port: u16, reason: &str, ctx: &ConnCtx) {
+///
+/// The rules have one say here ([`crate::rules::Active::on_tunnel`]): a block rule that
+/// names the host and asks for nothing a tunnel hides refuses it. Then no connection is
+/// made to the site and the client's is closed; the tunnel line says which rule. Any other
+/// rule that names the host is named on the line as not applied.
+async fn tunnel<IO: Io>(io: IO, host: &str, port: u16, reason: &str, carried: Carried<'_>, ctx: &ConnCtx) {
     let mut guard = TunnelGuard::new(ctx, host, port, reason);
     let shared = &ctx.shared;
+    let rules = shared.rules();
+    let mut reason = reason.to_string();
+    if !rules.is_empty() {
+        let names: Vec<&str> = [Some(host), carried.site.filter(|site| *site != host)].into_iter().flatten().collect();
+        let verdict = rules.on_tunnel(&names, port, carried.scheme);
+        if let Some(id) = verdict.blocked {
+            guard.reason = format!("{reason}; blocked by rule {id}: the tunnel was not opened, nothing was sent to the site");
+            return;
+        }
+        if !verdict.unapplied.is_empty() {
+            reason = format!(
+                "{reason}; not applied: {} (rules that name this host; a tunnel that is not read shows no requests to apply them to)",
+                verdict.unapplied.join(", ")
+            );
+            guard.reason = reason.clone();
+        }
+    }
+    let reason = reason.as_str();
     match tokio::time::timeout(shared.connect_timeout, dial(host, port, shared.upstream_proxy.as_deref(), ctx.local_ok)).await {
         Ok(Ok(site)) => copy_both(io, site, &guard.up, &guard.down, None).await,
         Ok(Err(e)) => guard.reason = format!("{reason}; connect failed: {e}"),
@@ -604,6 +638,7 @@ async fn tunnel<IO: Io>(io: IO, host: &str, port: u16, reason: &str, ctx: &ConnC
     }
 }
 
+#[derive(Clone, Copy)]
 enum First {
     Tls,
     Http,
@@ -753,12 +788,12 @@ pub(crate) async fn after_connect<IO: Io>(mut io: IO, host: &str, port: u16, via
             if intercepts_any(&[host, site], &shared.passthrough, &shared.focus) {
                 terminate(io, host, port, ctx).await
             } else {
-                tunnel(io, host, port, "passthrough", ctx).await
+                tunnel(io, host, port, "passthrough", Carried { site: Some(site), ..TLS }, ctx).await
             }
         }
         // A hello that never became whole. Nothing was written to the client yet: a tunnel
         // that would not be read by its address is passed on with what the client did say.
-        (_, Some(HelloRead::Stalled | HelloRead::TooLong)) if !read => tunnel(io, host, port, "passthrough", ctx).await,
+        (_, Some(HelloRead::Stalled | HelloRead::TooLong)) if !read => tunnel(io, host, port, "passthrough", TLS, ctx).await,
         (_, Some(HelloRead::Stalled)) => handshake_failed(ctx, host, port, "the client did not finish its ClientHello"),
         (_, Some(HelloRead::TooLong)) => handshake_failed(
             ctx,
@@ -769,13 +804,20 @@ pub(crate) async fn after_connect<IO: Io>(mut io: IO, host: &str, port: u16, via
         // Something this proxy cannot take apart, or cut off: the TLS library says what is
         // wrong with it, when the tunnel is one to read.
         (_, Some(HelloRead::Invalid | HelloRead::Closed)) if read || named_later => terminate(io, host, port, ctx).await,
-        _ if !read => tunnel(io, host, port, "passthrough", ctx).await,
+        _ if !read => {
+            let scheme = match kind {
+                First::Tls => Some("https"),
+                First::Http => Some("http"),
+                First::Other => None,
+            };
+            tunnel(io, host, port, "passthrough", Carried { site: None, scheme }, ctx).await
+        }
         (First::Http, _) => {
             conn.intercepted(true);
             let authority = authority_for("http", host, port);
             serve_http1(io, "http", Some(&authority), ctx).await;
         }
-        _ => tunnel(io, host, port, "not tls", ctx).await,
+        _ => tunnel(io, host, port, "not tls", Carried::default(), ctx).await,
     }
 }
 
@@ -817,7 +859,7 @@ async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
             // address is still passed on, with what the client did say.
             return match acceptor.take_io() {
                 Some(Recording { io, seen, .. }) if !host_is_read => {
-                    tunnel(Rewind::new(io, seen.unwrap_or_default().freeze()), host, port, "passthrough", ctx).await
+                    tunnel(Rewind::new(io, seen.unwrap_or_default().freeze()), host, port, "passthrough", TLS, ctx).await
                 }
                 _ => failed(None, "the client did not finish its ClientHello".to_string()),
             };
@@ -840,7 +882,7 @@ async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
     // goes to the site with the ClientHello exactly as the client sent it.
     let hello_bytes = start.io.seen.take().unwrap_or_default().freeze();
     if !intercepts_any(&[host, site], &shared.passthrough, &shared.focus) {
-        return tunnel(Rewind::new(start.io.io, hello_bytes), host, port, "passthrough", ctx).await;
+        return tunnel(Rewind::new(start.io.io, hello_bytes), host, port, "passthrough", Carried { site: Some(site), ..TLS }, ctx).await;
     }
 
     let mut probe_failed = None;
@@ -1029,6 +1071,41 @@ pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, head: RequestHead, scheme
         stream: None,
     };
     let Ok(mut record) = shared.session.begin(meta) else { return };
+    // An upgrade is not sent through the upstream client, and of the rules only the block
+    // list is applied to it: a blocked site is blocked for WebSockets too. What else would
+    // have touched the request is named, and not done.
+    let rules = shared.rules();
+    if !rules.is_empty() {
+        match rules.blocked(&head.method, &url) {
+            Some((id, action)) => {
+                record.rules(&[id.to_string()]);
+                if action == crate::rules::BlockAction::Drop {
+                    let _ = record.finish(Outcome::Failed(format!("dropped by rule {id}: the exchange was ended without an answer; nothing was sent to the site")));
+                    return;
+                }
+                record.note(&format!("answered by the proxy: rule {id} answered 403; nothing was sent to the site"));
+                let mut canned = crate::rules::Canned::text(403, &format!("blocked by rule {id}; the request was not sent to the site"));
+                let mut answer = canned.body.clone();
+                let _ = crate::rules::apply::record_canned(&mut record, &mut canned, false).await;
+                canned.headers.push(Header::new("connection", b"close"));
+                let head = http1::ResponseHead { status: 403, reason: "Forbidden".to_string(), version: 1, headers: canned.headers };
+                answer.splice(0..0, http1::write_response_head(&head));
+                let delivered = io.write_all(&answer).await.is_ok() && io.flush().await.is_ok();
+                let _ = record.finish(if delivered { Outcome::Complete } else { Outcome::Incomplete });
+                return;
+            }
+            None => {
+                let mut asked = crate::rules::Outgoing::new(&head.method, &url, head.headers.clone());
+                let _ = rules.on_request(&mut asked);
+                if !asked.applied.is_empty() {
+                    record.note(&format!(
+                        "not applied: {} (an upgrade is sent by the proxy itself, as the client wrote it; of the rules only the block list is applied to it)",
+                        asked.applied.join(", ")
+                    ));
+                }
+            }
+        }
+    }
     for note in ctx.notes.iter().cloned().chain(http1::spelling_notes(&head)) {
         record.note(&note);
     }

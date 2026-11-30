@@ -84,6 +84,9 @@ fn config(dir: &Path) -> Config {
         limits: Limits::default(),
         local_targets: LocalTargets::default(),
         api: None,
+        bridge: None,
+        rules: None,
+        breakpoint_timeout: None,
     }
 }
 
@@ -515,4 +518,234 @@ fn a_repeat_without_a_proxy_is_paced_as_the_dialog_says() {
     // Six, two at a time, no delay.
     let (gaps, at_once) = gaps_and_most(6, 2, 0);
     assert_eq!(at_once, 2, "{gaps:?}");
+}
+
+// ── Through the Chrome extension ────────────────────────────────────────────────────────────
+
+/// What stands in for the extension: a WebSocket client that pairs with the proxy's
+/// bridge and answers every command with what `answer` makes of it. No browser anywhere.
+struct FakeExtension {
+    /// The commands it was sent, in order.
+    commands: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+fn ws_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x81];
+    match payload.len() {
+        n if n < 126 => out.push(0x80 | n as u8),
+        n if n < 65536 => {
+            out.push(0x80 | 126);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        n => {
+            out.push(0x80 | 127);
+            out.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn ws_read(reader: &mut impl Read) -> Option<serde_json::Value> {
+    let mut head = [0u8; 2];
+    reader.read_exact(&mut head).ok()?;
+    let len = match head[1] & 0x7f {
+        126 => {
+            let mut len = [0u8; 2];
+            reader.read_exact(&mut len).ok()?;
+            u64::from(u16::from_be_bytes(len))
+        }
+        127 => {
+            let mut len = [0u8; 8];
+            reader.read_exact(&mut len).ok()?;
+            u64::from_be_bytes(len)
+        }
+        n => u64::from(n),
+    };
+    let mut payload = vec![0u8; len as usize];
+    reader.read_exact(&mut payload).ok()?;
+    (head[0] & 0x0f == 1).then(|| serde_json::from_slice(&payload).ok())?
+}
+
+impl FakeExtension {
+    fn pair(bridge: SocketAddr, config_dir: &Path, answer: impl Fn(&serde_json::Value) -> serde_json::Value + Send + 'static) -> FakeExtension {
+        use geist_core::bridge;
+        let token = std::fs::read_to_string(bridge::token_path(config_dir)).unwrap().trim().to_string();
+        let mut stream = std::net::TcpStream::connect(bridge).unwrap();
+        write!(stream, "GET /bridge HTTP/1.1\r\nHost: {bridge}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: chrome-extension://abcdefghijklmnopabcdefghijklmnop\r\n\r\n").unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0, "the bridge hung up on the upgrade");
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let nonce = format!("{:032x}", std::process::id() as u128 * 1_000_003 + bridge.port() as u128);
+        let hello = serde_json::json!({"hello": 1, "nonce": nonce, "mac": bridge::proof(&token, "client", &nonce), "profile": "window-test", "browser": "Chrome 149"});
+        stream.write_all(&ws_frame(hello.to_string().as_bytes())).unwrap();
+        assert_eq!(ws_read(&mut reader).expect("no welcome")["ok"], true);
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let log = commands.clone();
+        std::thread::spawn(move || {
+            while let Some(command) = ws_read(&mut reader) {
+                let mut reply = answer(&command);
+                reply["id"] = command["id"].clone();
+                log.lock().unwrap().push(command);
+                if stream.write_all(&ws_frame(reply.to_string().as_bytes())).is_err() {
+                    return;
+                }
+            }
+        });
+        FakeExtension { commands }
+    }
+
+    fn commands(&self) -> Vec<serde_json::Value> {
+        self.commands.lock().unwrap().clone()
+    }
+}
+
+/// A bench whose proxy has a bridge.
+fn bridged() -> Bench {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let mut cfg = config(tmp.path());
+    cfg.bridge = Some(geist_core::bridge::Options::at("127.0.0.1:0".parse().unwrap()));
+    let running = runtime.block_on(Proxy::start(cfg)).unwrap();
+    let mut s = WinState::attached(&tmp.path().join("c.sock"), || {}).unwrap();
+    s.compose.dir = Some(tmp.path().join("config"));
+    s.config_dir = Some(tmp.path().join("ca"));
+    Bench { tmp, runtime, running, site: Site::start(), s }
+}
+
+#[test]
+fn chrome_cannot_be_chosen_or_asked_while_no_extension_is_connected() {
+    let Bench { tmp, runtime, running, site, mut s } = bridged();
+    s.refresh_status();
+    let bridge = s.status.bridge.clone().expect("the proxy has a bridge");
+    assert_eq!((bridge.addr.as_str(), bridge.connected, bridge.browser), (running.bridge_addr().unwrap().to_string().as_str(), false, None));
+    assert!(s.chrome_unavailable().unwrap().contains("No Chrome extension is connected"), "{:?}", s.chrome_unavailable());
+
+    let open = s.compose.new_draft();
+    open.draft.set_url(&site.url("/a"));
+    open.draft.identity = Identity::Chrome;
+    open.refresh();
+    s.send_draft();
+    pump_until(&mut s, "the refusal", |s| matches!(answer(s).map(|a| &a.state), Some(AnswerState::Refused(_))));
+    assert_eq!(line(&s), ("no Chrome extension is connected".to_string(), true));
+    assert!(site.heads().is_empty());
+
+    s.use_chrome_cookies();
+    pump_until(&mut s, "the cookies' refusal", |s| !s.compose.notice.is_empty());
+    assert!(s.compose.notice.contains("no Chrome extension is connected"), "{}", s.compose.notice);
+
+    // With one connected, the status says which browser, and Chrome can be chosen.
+    let _ext = FakeExtension::pair(running.bridge_addr().unwrap(), &tmp.path().join("ca"), |_| serde_json::json!({"ok": false, "error": "not asked"}));
+    s.refresh_status();
+    let bridge = s.status.bridge.clone().unwrap();
+    assert_eq!((bridge.connected, bridge.browser.as_deref()), (true, Some("Chrome 149")));
+    assert_eq!(s.chrome_unavailable(), None);
+
+    // A proxy without a bridge says how to get one.
+    let Bench { runtime: other_runtime, running: other, mut s, .. } = bench();
+    s.refresh_status();
+    assert_eq!(s.status.bridge, None);
+    assert!(s.chrome_unavailable().unwrap().contains("--bridge"), "{:?}", s.chrome_unavailable());
+    other_runtime.block_on(other.stop());
+    runtime.block_on(running.stop());
+}
+
+#[test]
+fn use_chromes_cookies_fills_the_cookie_row_and_says_what_was_left_out() {
+    let Bench { tmp, runtime, running, site: _site, mut s } = bridged();
+    let ext = FakeExtension::pair(running.bridge_addr().unwrap(), &tmp.path().join("ca"), |command| {
+        assert_eq!(command["cmd"], "cookies");
+        serde_json::json!({
+            "ok": true,
+            "cookies": [{"name": "sid", "value": "abc"}, {"name": "theme", "value": "dark"}],
+            "header": "sid=abc; theme=dark",
+            "left_out": [{"name": "admin", "domain": "shop.example.com", "path": "/admin", "why": "its path /admin does not match /cart"}],
+        })
+    });
+    let open = s.compose.new_draft();
+    open.draft.set_url("https://shop.example.com/cart");
+    open.draft.headers = vec![Field::new("Accept", "*/*"), Field::new("Cookie", "stale=1")];
+    open.refresh();
+    s.use_chrome_cookies();
+    pump_until(&mut s, "Chrome's cookies", |s| !s.compose.notice.is_empty());
+    let open = s.compose.current().unwrap();
+    assert_eq!(open.draft.headers, vec![Field::new("Accept", "*/*"), Field::new("Cookie", "sid=abc; theme=dark")]);
+    assert_eq!(open.edits.headers[1].value.text, "sid=abc; theme=dark", "the field shows what the draft holds");
+    assert_eq!(s.compose.notice, "Cookie holds the 2 cookies Chrome would send to this URL. Left out: admin (its path /admin does not match /cart).");
+    assert_eq!(ext.commands()[0]["url"], "https://shop.example.com/cart");
+    // The cookies went into the draft and nowhere else: the session holds none of them.
+    let index = std::fs::read_to_string(running.session().dir().join("index.jsonl")).unwrap();
+    assert!(!index.contains("sid=abc"));
+    runtime.block_on(running.stop());
+}
+
+#[test]
+fn a_draft_sent_through_chrome_follows_the_exchange_the_proxy_recorded() {
+    let Bench { tmp, runtime, running, site, mut s } = bridged();
+    // As Chrome with the proxy switch on: the request goes through the proxy, with the marker.
+    let proxy = running.http_addr();
+    let ext = FakeExtension::pair(running.bridge_addr().unwrap(), &tmp.path().join("ca"), move |command| {
+        let (url, marker) = (command["request"]["url"].as_str().unwrap(), command["marker"].as_str().unwrap());
+        let host = url.split('/').nth(2).unwrap();
+        let mut stream = std::net::TcpStream::connect(proxy).unwrap();
+        write!(stream, "GET {url} HTTP/1.1\r\nHost: {host}\r\nX-Demo: 1\r\n{}: {marker}\r\nConnection: close\r\n\r\n", geist_core::bridge::MARKER_HEADER).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        serde_json::json!({"ok": true, "response": {"status": 200, "headers": [], "body_b64": "", "truncated": false}, "not_set": [{"name": "Cookie", "why": "Chrome sends the cookies it holds for the URL"}], "by_rule": [], "marker_sent": true})
+    });
+    let open = s.compose.new_draft();
+    open.draft.set_url(&site.url("/through-chrome"));
+    open.draft.headers = vec![Field::new("X-Demo", "1"), Field::new("Cookie", "mine=1")];
+    open.draft.identity = Identity::Chrome;
+    open.draft.proto = Some("h2".into());
+    open.refresh();
+    s.send_draft();
+    pump_until(&mut s, "the recorded answer", |s| begun(s).is_some_and(|seq| ended(s, seq)));
+    let seq = begun(&s).unwrap();
+    assert_eq!(line(&s).0.split(' ').next(), Some("200"));
+    let said = answer(&s).unwrap().said.clone().unwrap();
+    assert!(said.contains("Sent by Chrome") && said.contains("Cookie (Chrome sends the cookies it holds for the URL)"), "{said}");
+    // The extension was given the request as the draft has it; the site got it without the marker.
+    assert_eq!(ext.commands()[0]["request"]["headers"], serde_json::json!([["X-Demo", "1"], ["Cookie", "mine=1"]]));
+    assert!(site.heads()[0].contains("X-Demo: 1") && !site.heads()[0].to_ascii_lowercase().contains("x-geist"), "{}", site.heads()[0]);
+    assert_eq!(s.compose.history.sent[0].seq, seq);
+    runtime.block_on(running.stop());
+}
+
+#[test]
+fn an_answer_chrome_got_past_the_proxy_is_shown_and_marked_as_not_recorded() {
+    let Bench { tmp, runtime, running, site: _site, mut s } = bridged();
+    let _ext = FakeExtension::pair(running.bridge_addr().unwrap(), &tmp.path().join("ca"), |_| {
+        serde_json::json!({
+            "ok": true,
+            "response": {"status": 201, "status_text": "Created", "url": "https://shop.example.com/api/cart", "redirected": false, "headers": [["content-type", "application/json"]], "body_b64": "eyJvayI6dHJ1ZX0=", "truncated": false},
+            "not_set": [], "by_rule": ["Origin"], "marker_sent": false,
+        })
+    });
+    let open = s.compose.new_draft();
+    open.draft.method = "POST".into();
+    open.draft.set_url("https://shop.example.com/api/cart");
+    open.draft.headers = vec![Field::new("Origin", "https://shop.example.com")];
+    open.draft.body = Body::Text("{}".into());
+    open.draft.identity = Identity::Chrome;
+    open.refresh();
+    s.send_draft();
+    pump_until(&mut s, "Chrome's own account of the answer", |s| matches!(answer(s).map(|a| &a.state), Some(AnswerState::Direct(_))));
+    let Some(AnswerState::Direct(direct)) = answer(&s).map(|a| a.state.clone()) else { unreachable!() };
+    assert_eq!((direct.status, direct.body.as_slice()), (201, &b"{\"ok\":true}"[..]));
+    assert_eq!(direct.headers, vec![("content-type".to_string(), "application/json".to_string())]);
+    let (said, wrong) = line(&s);
+    assert_eq!(said, "201 Created · 11 B · not recorded: Chrome is not going through the proxy");
+    assert!(!wrong);
+    assert!(!s.answer_in_flight());
+    // Nothing was recorded, so nothing is in the history's list of exchanges.
+    assert!(s.compose.history.sent.is_empty());
+    assert_eq!(s.model.len(), 0);
+    runtime.block_on(running.stop());
 }

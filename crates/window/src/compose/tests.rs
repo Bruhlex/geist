@@ -980,3 +980,56 @@ fn a_file_that_cannot_be_read_is_not_written_over() {
     assert_eq!(Saved::load(&dir).0, precious());
     assert_eq!(files(&dir), ["compose-open.json", "compose.json"]);
 }
+
+// ── Chrome as an identity ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn chrome_is_an_identity_a_saved_request_keeps() {
+    let mut draft = Draft::new(1);
+    draft.identity = Identity::Chrome;
+    let text = serde_json::to_string(&draft).unwrap();
+    assert_eq!(serde_json::from_str::<Draft>(&text).unwrap().identity, Identity::Chrome);
+    // Neither a profile nor a recorded client: the proxy's own `compose` is told nothing.
+    assert_eq!(draft.wire_identity(Path::new("/s")), (None, None, None));
+}
+
+#[test]
+fn what_chrome_will_not_send_as_written_is_listed_before_sending() {
+    let mut draft = Draft::new(1);
+    draft.set_url("https://shop.example.com/api/cart");
+    draft.headers = on(&[("Accept", "application/json"), ("Cookie", "session=1"), ("Origin", "https://shop.example.com"), ("Sec-Fetch-Site", "same-origin"), ("User-Agent", "curl/8")]);
+    draft.headers.push(Field { on: false, name: "Host".into(), value: "other.example".into() });
+    draft.proto = Some("http/1.1".into());
+    let lines = draft.chrome_limits().join("\n");
+    assert!(lines.contains("Cookie is not sent as written: Chrome sends the cookies it holds for the URL."), "{lines}");
+    assert!(lines.contains("Sec-Fetch-Site is not sent as written"), "{lines}");
+    assert!(lines.contains("Origin, User-Agent cannot be set by fetch; the extension sets them with a rule"), "{lines}");
+    assert!(lines.contains("The HTTP version (http/1.1) is not yours to choose"), "{lines}");
+    assert!(lines.contains("order and spelling"), "{lines}");
+    assert!(!lines.contains("Host"), "a line that is switched off is not sent anyway: {lines}");
+    assert!(!lines.contains("Accept is"), "{lines}");
+    // How many of them are the draft's own doing, for the one line above the editor.
+    assert_eq!(draft.chrome_losses(), 4);
+    assert_eq!(Draft::new(2).chrome_losses(), 0);
+}
+
+#[test]
+fn chromes_cookies_fill_or_replace_the_cookie_row() {
+    let mut draft = Draft::new(1);
+    draft.headers = on(&[("Accept", "*/*"), ("cookie", "old=1"), ("X-A", "1"), ("Cookie", "older=2")]);
+    draft.set_cookie_header("sid=abc; theme=dark");
+    // In the place and spelling of the row that was there; a second one is gone.
+    assert_eq!(draft.headers, on(&[("Accept", "*/*"), ("cookie", "sid=abc; theme=dark"), ("X-A", "1")]));
+    // A row that was switched off is switched on: it was asked for.
+    draft.headers[1].on = false;
+    draft.set_cookie_header("sid=def");
+    assert_eq!(draft.headers[1], Field::new("cookie", "sid=def"));
+    // Without a row, one is added at the end.
+    let mut fresh = Draft::new(2);
+    fresh.headers = on(&[("Accept", "*/*")]);
+    fresh.set_cookie_header("a=b");
+    assert_eq!(fresh.headers, on(&[("Accept", "*/*"), ("Cookie", "a=b")]));
+    // No cookies: the row that was there is taken out, not sent empty.
+    fresh.set_cookie_header("");
+    assert_eq!(fresh.headers, on(&[("Accept", "*/*")]));
+}

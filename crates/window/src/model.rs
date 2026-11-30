@@ -537,6 +537,10 @@ impl Model {
                     self.version += 1;
                 }
             }
+            // A hold at a breakpoint beginning or ending (`hit`, `resumed`, …): the window
+            // has nothing that shows it. The exchange it names stays as it is, in flight
+            // until its own line says how it ended.
+            "breakpoint" => {}
             _ => {}
         }
     }

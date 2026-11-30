@@ -156,6 +156,24 @@ pub enum AnswerState {
     Begun(u64),
     /// Nothing was sent, and why: the proxy's own words where it was the proxy that refused.
     Refused(String),
+    /// Chrome made the request and the proxy never saw it (Chrome is not being sent
+    /// through the proxy): there is no exchange to follow, only what the extension
+    /// reported of the answer.
+    Direct(Box<DirectAnswer>),
+}
+
+/// An answer as the Chrome extension reported it: what `fetch` lets an extension see.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DirectAnswer {
+    pub status: u16,
+    pub status_text: String,
+    /// Where the answer came from in the end, after redirects.
+    pub url: String,
+    /// As `fetch` hands them over: names in lower case, one line a name, no `Set-Cookie`.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// The body was longer than the extension reports back.
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,7 +271,7 @@ impl OpenDraft {
         match &mut d.identity {
             Identity::MirrorOf(conn) => *conn = e.mirror.text.trim().parse().unwrap_or(*conn),
             Identity::Profile(name) => *name = e.profile.text.trim().to_string(),
-            Identity::AsRecorded | Identity::Plain => {}
+            Identity::AsRecorded | Identity::Plain | Identity::Chrome => {}
         }
         self.refresh();
     }

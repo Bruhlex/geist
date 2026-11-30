@@ -13,6 +13,11 @@
 //! | `GET /http2/{conn}` | the stream ids of an HTTP/2 connection (`0` is the connection) |
 //! | `GET /http2/{conn}/streams/{stream}` | that stream's frames and state changes, in order |
 //!
+//! An entry of an exchange a rule touched ([`crate::rules`]) also has `rules` (the rules'
+//! ids), `sent` (the request head as it left, where it differs from `request`) and
+//! `delivered` (the response head the client got, where it differs from `response`), as
+//! `raw/NNNNNN.json` has them. Other entries have none of the three.
+//!
 //! `{s}` is a session directory's name or `active` (the session being recorded; for stored
 //! sessions the last one given). `{e}` is an exchange's number or `active` (the newest).
 //! The connection endpoints take `?session=`, `active` when absent.
@@ -971,7 +976,7 @@ async fn write_entry(
         .and_then(|text| time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok())
         .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64);
     let timings = &raw["timings"];
-    let fields = json!({
+    let mut fields = json!({
         "id": entry_id(seq),
         "url": raw["url"],
         "clientAddr": socket_address(raw["client"].as_str()),
@@ -1015,6 +1020,13 @@ async fn write_entry(
         "highlight": mark.and_then(|mark| mark.highlight.as_deref()),
         "struck": mark.is_some_and(|mark| mark.strike),
     });
+    // What the rules did, when they did something: the ids of the rules, the request head
+    // as it left and the response head as it was delivered, as `raw/NNNNNN.json` has them.
+    for key in ["rules", "sent", "delivered"] {
+        if let (Some(value), Some(fields)) = (raw.get(key).filter(|value| !value.is_null()), fields.as_object_mut()) {
+            fields.insert(key.to_string(), value.clone());
+        }
+    }
 
     out.put(b"{").await?;
     for (i, (key, value)) in fields.as_object().into_iter().flatten().enumerate() {

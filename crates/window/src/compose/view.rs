@@ -9,7 +9,7 @@ use std::rc::Rc;
 use rune::{Align, Color, Cursor, El, FileDialogOptions, FileDialogResult, Icon, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use super::draft::{Body, Draft, Field, Identity};
-use super::{AnswerState, BodyKind, Compose, List, OpenDraft, Popup, RowEdit, Section, Slot, Target, now};
+use super::{AnswerState, BodyKind, Compose, DirectAnswer, List, OpenDraft, Popup, RowEdit, Section, Slot, Target, now};
 use crate::detail;
 use crate::theme::{self, Ui, font, mono, scroll, tool_button};
 use crate::window::{Tab, WinState, outcome_ink, size_label};
@@ -463,9 +463,27 @@ fn params(ui: &Ui, open: &OpenDraft) -> El {
     all
 }
 
-fn headers(ui: &Ui, open: &OpenDraft) -> El {
+/// "Use Chrome's cookies", and beside it what it does or why it cannot just now.
+fn chrome_cookies(s: &WinState, ui: &Ui) -> El {
+    let unavailable = s.chrome_unavailable();
+    let mut button = tool_button(ui, "Use Chrome's cookies", false).key("compose-chrome-cookies")
+        .help("Ask the Chrome extension which cookies Chrome would send to this URL, and put them into the Cookie line");
+    button = match unavailable {
+        Some(_) => button.disabled(true).opacity(0.5),
+        None => button.on_press(|s: &mut WinState| s.use_chrome_cookies()),
+    };
+    let said = unavailable.unwrap_or_else(|| "Fills the Cookie line with what Chrome holds for this URL, HttpOnly ones included. They stay in this draft; a saved request keeps them only if you save it with them.".into());
+    row().w_full().gap(10.0).center_y().child(button).child(small(ui, said).wrap().grow(1.0).min_w(0.0))
+}
+
+fn headers(s: &WinState, ui: &Ui, open: &OpenDraft) -> El {
     let mut all = col().w_full().gap(10.0)
-        .child(rows(ui, List::Headers, &open.draft.headers, &open.edits.headers, ("Header-Name", "value"), "Add header"));
+        .child(rows(ui, List::Headers, &open.draft.headers, &open.edits.headers, ("Header-Name", "value"), "Add header"))
+        .child(chrome_cookies(s, ui));
+    if open.draft.identity == Identity::Chrome {
+        all = all.child(small(ui, "Sent through Chrome: the order and spelling of these lines are Chrome's, and some are not sent as written. Identity lists them.").color(ui.accent_amber).wrap());
+        return all;
+    }
     let note = match (open.draft.header("content-length"), open.draft.content_length_typed) {
         (Some(_), false) => Some("Content-Length follows the body when the request is sent."),
         (Some(_), true) => Some("Content-Length is sent as you typed it. The proxy refuses the request when it is not the body's length."),
@@ -570,6 +588,34 @@ fn way(ui: &Ui, on: bool, name: &str, means: String, extra: Option<El>) -> El {
         .child(mark).child(said)
 }
 
+/// The fourth way: Chrome itself, through the extension. It cannot be chosen while no
+/// extension is connected, and says why; chosen, it lists what Chrome will not send as the
+/// draft has it, before anything is sent.
+fn chrome_way(s: &WinState, ui: &Ui, open: &OpenDraft) -> El {
+    let on = open.draft.identity == Identity::Chrome;
+    let unavailable = s.chrome_unavailable();
+    let browser = s.status.bridge.as_ref().and_then(|bridge| bridge.browser.clone()).unwrap_or_else(|| "Chrome".into());
+    let means = match &unavailable {
+        Some(why) if !on => why.clone(),
+        _ => format!("{browser} makes the request itself, through the extension: with the cookies it holds, its own TLS and HTTP stack. With the extension's switch on it passes through the proxy and is recorded like any other exchange; otherwise the answer is shown as the extension saw it."),
+    };
+    let mut limits = col().w_full().gap(4.0).child(small(ui, "Chrome will not send this request exactly as written:").color(ui.text_primary));
+    for line in open.draft.chrome_limits() {
+        limits = limits.child(row().w_full().gap(7.0).items_start()
+            .child(text("•").font(font(400.0, 11.5, 16.0)).color(ui.accent_amber))
+            .child(small(ui, line).wrap().selectable(true).grow(1.0).min_w(0.0)));
+    }
+    if let Some(why) = unavailable.as_ref().filter(|_| on) {
+        limits = limits.child(small(ui, why.clone()).color(ui.accent_red).wrap().pt(4.0));
+    }
+    let way = way(ui, on, "Chrome (extension)", means, Some(limits)).key("compose-identity-chrome");
+    match unavailable {
+        // Not to be chosen now; one that is chosen already stays, with the reason.
+        Some(_) if !on => way.disabled(true).opacity(0.55),
+        _ => way.on_press(|s: &mut WinState| with(s, |open| open.set_identity(Identity::Chrome))),
+    }
+}
+
 fn identity(s: &WinState, ui: &Ui, open: &OpenDraft) -> El {
     let d = &open.draft;
     let here = d.from_session.as_deref() == Some(s.model.dir()) && !s.model.dir().as_os_str().is_empty();
@@ -619,6 +665,7 @@ fn identity(s: &WinState, ui: &Ui, open: &OpenDraft) -> El {
             })))
         .child(way(ui, d.identity == Identity::Plain, "Plain", "No emulation: the upstream library's own handshake.".into(), None)
             .on_press(|s: &mut WinState| with(s, |open| open.set_identity(Identity::Plain))))
+        .child(chrome_way(s, ui, open))
         .child(title(ui, "HTTP version").pt(10.0))
         .child(row().gap(4.0).center_y()
             .child(version("The site chooses", None))
@@ -668,6 +715,18 @@ fn editor(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
     if let Some(command) = &c.paste_offer {
         top = top.child(paste_offer(ui, command));
     }
+    if d.identity == Identity::Chrome {
+        let said = match d.chrome_losses() {
+            0 => "Sent through Chrome: its cookies, its TLS and HTTP stack. The head's order and Chrome's own headers are Chrome's.".to_string(),
+            1 => "Sent through Chrome: 1 thing of this request is not sent as written. Identity says which.".to_string(),
+            n => format!("Sent through Chrome: {n} things of this request are not sent as written. Identity lists them."),
+        };
+        top = top.child(row().key("compose-chrome-strip").w_full().px(10.0).py(6.0).gap(8.0).center_y().radius(5.0)
+            .fill(ui.accent_amber.alpha(0.10)).border(1.0, ui.accent_amber.alpha(0.5))
+            .cursor(Cursor::Pointer).role("button").label("What Chrome will not send as written")
+            .on_press(|s: &mut WinState| with(s, |open| open.section = Section::Identity))
+            .child(small(ui, said).color(theme::ink()).wrap().grow(1.0).min_w(0.0)));
+    }
     top = top.child(sections);
 
     let key = format!("compose-section-{}-{:?}", d.id, open.section);
@@ -677,7 +736,7 @@ fn editor(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
         section => {
             let inner = match section {
                 Section::Params => params(ui, open),
-                Section::Headers => headers(ui, open),
+                Section::Headers => headers(s, ui, open),
                 _ => identity(s, ui, open),
             };
             el().w_full().grow(1.0).min_h(0.0).child(scroll(ui, col().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(14.0).child(inner)))
@@ -697,6 +756,39 @@ fn editor(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
 
 // ── The answer ──────────────────────────────────────────────────────────────────────────────
 
+/// How much of a body that was not recorded is shown: it is in no file to be opened elsewhere.
+const DIRECT_SHOWN: usize = 256 * 1024;
+
+/// An answer the proxy did not record, as the extension reported it: the head `fetch`
+/// let it see, then the body as text.
+fn direct_answer(ui: &Ui, direct: &DirectAnswer, draft: u64) -> El {
+    let mut lines = col().w_full().gap(2.0);
+    if !direct.url.is_empty() {
+        lines = lines.child(text(direct.url.clone()).font(mono(11.5)).color(ui.text_muted).wrap_anywhere().selectable(true));
+    }
+    for (name, value) in &direct.headers {
+        lines = lines.child(row().w_full().gap(8.0).items_start()
+            .child(text(format!("{name}:")).font(mono(11.5)).color(ui.accent_blue))
+            .child(text(value.clone()).font(mono(11.5)).color(ui.text_primary).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0)));
+    }
+    lines = lines.child(small(ui, "As fetch shows a response to an extension: names in lower case, and never Set-Cookie.").wrap().pt(4.0));
+    let shown = &direct.body[..direct.body.len().min(DIRECT_SHOWN)];
+    let body = match shown {
+        [] => small(ui, "The answer has no body."),
+        bytes if super::draft::is_text(bytes) => text(String::from_utf8_lossy(bytes).into_owned()).font(mono(12.0)).color(theme::ink()).wrap_anywhere().selectable(true).w_full(),
+        bytes => small(ui, format!("The body is not text ({}).", crate::window::size_label(bytes.len() as u64))),
+    };
+    let mut all = col().key(format!("compose-direct-{draft}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(14.0).gap(12.0)
+        .child(title(ui, "Response headers"))
+        .child(lines)
+        .child(title(ui, "Body"))
+        .child(body);
+    if direct.body.len() > DIRECT_SHOWN {
+        all = all.child(small(ui, format!("The first {} of {} are shown.", crate::window::size_label(DIRECT_SHOWN as u64), crate::window::size_label(direct.body.len() as u64))));
+    }
+    el().w_full().grow(1.0).min_h(0.0).child(scroll(ui, all))
+}
+
 fn answer(s: &WinState, ui: &Rc<Ui>) -> El {
     // Keyed by the draft and by what there is of its answer: each is a pane of its own.
     let what = s.compose.current().map_or("none".to_string(), |open| {
@@ -705,6 +797,7 @@ fn answer(s: &WinState, ui: &Rc<Ui>) -> El {
             Some(AnswerState::Sending) => "sending".to_string(),
             Some(AnswerState::Refused(_)) => "refused".to_string(),
             Some(AnswerState::Begun(seq)) => format!("exchange-{seq}"),
+            Some(AnswerState::Direct(_)) => "direct".to_string(),
         })
     });
     let pane = theme::swapped(format!("compose-answer-{what}"), col().grow(1.0).min_w(0.0).h_full().fill(ui.bg_primary));
@@ -730,6 +823,14 @@ fn answer(s: &WinState, ui: &Rc<Ui>) -> El {
             .child(tool_button(ui, "Show in Traffic", false).key("compose-show").help("Select this exchange in the list").on_press(move |s: &mut WinState| s.show_in_traffic(seq)));
     }
     head = head.child(first);
+    if let AnswerState::Direct(direct) = &answer.state {
+        head = head.child(text(line).font(font(600.0, 13.0, 18.0)).color(theme::ink()).wrap().selectable(true))
+            .child(small(ui, "Switch the extension's proxy switch on (its popup) and send again to have it recorded, with the request as it really went out.").color(ui.accent_amber).wrap());
+        if let Some(said) = &answer.said {
+            head = head.child(small(ui, said.clone()).wrap().selectable(true));
+        }
+        return pane.child(head).child(direct_answer(ui, direct, open.draft.id));
+    }
     let AnswerState::Begun(seq) = answer.state else {
         // Nothing was sent, or nothing is known yet: the one thing to say fills the pane.
         return pane.child(head).child(el().w_full().grow(1.0).min_h(0.0).center().px(36.0)

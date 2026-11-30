@@ -327,8 +327,39 @@ pub(crate) fn write_body(out: &mut String, body: &Body<'_>, content_encoding: Op
     }
 }
 
+/// A body a rule changed, after the head it belongs to. One that was made empty is said
+/// to be: nothing after a head would read as "the same as above".
+fn write_changed_body(out: &mut String, body: &Body<'_>, content_encoding: Option<&[u8]>) {
+    if body.size == 0 {
+        out.push_str("\n[the body was made empty]\n");
+        return;
+    }
+    write_body(out, body, content_encoding);
+}
+
+/// What the rules made of an exchange: which of them touched it, and the two heads where
+/// they differ from what the client sent and the site answered.
+#[derive(Default)]
+pub(crate) struct Changed<'a> {
+    pub rules: &'a [String],
+    pub sent: Option<&'a crate::session::SentHead>,
+    pub delivered: Option<&'a crate::session::DeliveredHead>,
+    /// The bodies a rule changed, as they left and as they were delivered.
+    pub sent_body: Option<Body<'a>>,
+    pub delivered_body: Option<Body<'a>>,
+}
+
 /// One exchange, written the way one would read it.
+// Only the tests still write an exchange no rule could have touched.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn exchange_text(x: &ExchangeView<'_>) -> String {
+    exchange_text_changed(&Changed::default(), x)
+}
+
+/// [`exchange_text`] with what the rules changed: a line naming them, the request as it was
+/// sent after the request as the client sent it, the response head as it was delivered
+/// after the response as the site sent it.
+pub(crate) fn exchange_text_changed(changed: &Changed<'_>, x: &ExchangeView<'_>) -> String {
     let mut b = String::new();
     let _ = write!(
         b,
@@ -375,6 +406,9 @@ pub(crate) fn exchange_text(x: &ExchangeView<'_>) -> String {
             .collect();
         let _ = writeln!(b, "timings: {}", known.join(", "));
     }
+    if !changed.rules.is_empty() {
+        let _ = writeln!(b, "rules: {}", one_line(&changed.rules.join(", ")));
+    }
     for note in x.notes {
         let _ = writeln!(b, "note: {}", one_line(note));
     }
@@ -405,6 +439,17 @@ pub(crate) fn exchange_text(x: &ExchangeView<'_>) -> String {
         b.push_str("\n>>> REQUEST TRAILERS (not sent on to the site)\n");
         write_headers(&mut b, x.req_trailers);
     }
+    if let Some(sent) = changed.sent {
+        match &changed.sent_body {
+            Some(_) => b.push_str("\n>>> REQUEST AS SENT (changed by the rules: what the upstream client was given, head and body)\n"),
+            None => b.push_str("\n>>> REQUEST AS SENT (changed by the rules: what the upstream client was given; the body is the client's)\n"),
+        }
+        let _ = writeln!(b, "{} {}", one_line(&sent.method), one_line(&sent.url));
+        write_headers(&mut b, &sent.headers);
+        if let Some(body) = &changed.sent_body {
+            write_changed_body(&mut b, body, header(&sent.headers, "content-encoding"));
+        }
+    }
 
     if let Some(res) = &x.response {
         let _ = write!(b, "\n<<< RESPONSE (header names and order as the upstream client returned them)\n{}\n", res.status);
@@ -413,6 +458,20 @@ pub(crate) fn exchange_text(x: &ExchangeView<'_>) -> String {
         if !res.trailers.is_empty() {
             b.push_str("\n<<< RESPONSE TRAILERS\n");
             write_headers(&mut b, res.trailers);
+        }
+        if let Some(delivered) = changed.delivered {
+            match &changed.delivered_body {
+                Some(_) => {
+                    let _ = write!(b, "\n<<< RESPONSE AS DELIVERED (changed by the rules: what the client got, head and body)\n{}\n", delivered.status);
+                }
+                None => {
+                    let _ = write!(b, "\n<<< RESPONSE AS DELIVERED (changed by the rules: the head the client got; the body is the site's)\n{}\n", delivered.status);
+                }
+            }
+            write_headers(&mut b, &delivered.headers);
+            if let Some(body) = &changed.delivered_body {
+                write_changed_body(&mut b, body, header(&delivered.headers, "content-encoding"));
+            }
         }
     }
     if let Some(err) = x.error {

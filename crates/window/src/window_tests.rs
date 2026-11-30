@@ -108,6 +108,9 @@ fn config(dir: &Path, control: &Path) -> Config {
         limits: Limits::default(),
         local_targets: LocalTargets::default(),
         api: None,
+        bridge: None,
+        rules: None,
+        breakpoint_timeout: None,
     }
 }
 

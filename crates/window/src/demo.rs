@@ -23,12 +23,12 @@ use geist_core::{Config, Control, Limits, LocalTargets, Probe, Proxy};
 
 use crate::compose::draft::{Body, Draft, Identity};
 use crate::compose::store::{Folder, Sent};
-use crate::compose::{Answer, AnswerState, List, Popup, Section, Target, curl, now};
+use crate::compose::{Answer, AnswerState, DirectAnswer, List, Popup, Section, Target, curl, now};
 use crate::find::Place;
-use crate::menu::Certificate;
+use crate::menu::{Certificate, Extension};
 use crate::model::View;
 use crate::viewers::Viewer;
-use crate::window::{Origin, RepeatDialog, Screen, Status, Tab, WinState};
+use crate::window::{BridgeStatus, Origin, RepeatDialog, Screen, Status, Tab, WinState};
 
 pub const SCENES: &[(&str, fn(&mut WinState))] = &[
     // The window's own proxy has just started and nothing has gone through it yet.
@@ -212,7 +212,73 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         (panel.path, panel.exists) = (Some("/Users/you/Library/Application Support/geist/ca.pem".into()), true);
         s.certificate = Some(panel);
     }),
+    // "Chrome extension…" with an extension connected. The paths are said, not looked into.
+    ("proxy-extension-panel", |s| {
+        fill(s);
+        s.select(Some(CART));
+        chrome(s);
+        s.extension = Some(Extension {
+            folder: Some("/Users/you/geist/extension".into()),
+            config_dir: Some("/Users/you/Library/Application Support/geist".into()),
+        });
+    }),
+    // The same before anything is connected: what the person does first.
+    ("proxy-extension-panel-waiting", |s| {
+        fill(s);
+        s.status.bridge = Some(BridgeStatus { addr: "127.0.0.1:7778".into(), connected: false, browser: None });
+        s.extension = Some(Extension { folder: Some("/Users/you/geist/extension".into()), config_dir: Some("/Users/you/Library/Application Support/geist".into()) });
+    }),
+    // Identity with Chrome chosen: what Chrome will not send as written, before sending.
+    ("proxy-compose-chrome-identity", |s| {
+        compose(s, CART, Section::Identity);
+        chrome(s);
+        if let Some(open) = s.compose.current_mut() {
+            open.set_identity(Identity::Chrome);
+        }
+    }),
+    // The same with no extension connected: the way is there and cannot be chosen.
+    ("proxy-compose-chrome-unavailable", |s| {
+        compose(s, CART, Section::Identity);
+        s.status.bridge = Some(BridgeStatus { addr: "127.0.0.1:7778".into(), connected: false, browser: None });
+    }),
+    // Headers after "Use Chrome's cookies".
+    ("proxy-compose-chrome-cookies", |s| {
+        compose(s, CART, Section::Headers);
+        chrome(s);
+        if let Some(open) = s.compose.current_mut() {
+            open.draft.set_cookie_header("session=demo-0000; cart=c-18f2; theme=dark; _chips=p-77");
+            open.refresh();
+        }
+        s.compose.notice = "Cookie holds the 4 cookies Chrome would send to this URL. Left out: admin (its path /admin does not match /api/cart), embedded (it is partitioned for https://news.example).".into();
+    }),
+    // An answer Chrome got while it was not going through the proxy.
+    ("proxy-compose-chrome-direct", |s| {
+        compose(s, CART, Section::Headers);
+        chrome(s);
+        let session = s.model.dir().to_path_buf();
+        if let Some(open) = s.compose.current_mut() {
+            open.set_identity(Identity::Chrome);
+            let direct = DirectAnswer {
+                status: 200,
+                status_text: "OK".into(),
+                url: "https://shop.example.com/api/cart".into(),
+                headers: vec![("cache-control".into(), "no-store".into()), ("content-type".into(), "application/json".into()), ("x-request-id".into(), "demo-7f3a".into())],
+                body: br#"{"cart_id":"c-18f2","items":[{"listing_id":"l1","quantity":2}],"total":"184.00"}"#.to_vec(),
+                truncated: false,
+            };
+            open.answer = Some(Answer {
+                state: AnswerState::Direct(Box::new(direct)),
+                session,
+                said: Some("Sent by Chrome, through the extension: the head is Chrome's own but for what the draft could set. Not sent as written: cookie (Chrome sends the cookies it holds for the URL).".into()),
+            });
+        }
+    }),
 ];
+
+/// A proxy's bridge with an extension connected, as its status would say.
+fn chrome(s: &mut WinState) {
+    s.status.bridge = Some(BridgeStatus { addr: "127.0.0.1:7778".into(), connected: true, browser: Some("Chrome 149".into()) });
+}
 
 /// Opens Find on what is shown and waits until the session has been searched for `needle`.
 fn find(s: &mut WinState, needle: &str) {
@@ -248,6 +314,9 @@ fn own(s: &mut WinState) {
             limits: Limits::default(),
             local_targets: LocalTargets::default(),
             api: None,
+            bridge: None,
+            rules: None,
+            breakpoint_timeout: None,
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;

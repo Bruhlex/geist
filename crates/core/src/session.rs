@@ -25,6 +25,24 @@
 //! address, and a repeat has `repeat_of`, the number of the exchange it repeats, in
 //! `raw/NNNNNN.json` and in both of its index lines.
 //!
+//! **What the rules changed** ([`crate::rules`]) is recorded beside what was there before,
+//! never in its place: `method`, `url`, `req_headers`, `status` and `res_headers` of
+//! `raw/NNNNNN.json` are always the client's request and the site's response. An exchange
+//! a rule touched has `rules` (the rules' ids), and, where they differ, `sent` (the request
+//! head as it left) and `delivered` (the response head the client got); its index line has
+//! `rules` too, and `http/NNNNNN.txt` shows the changed version under its own heading.
+//! A body a rule changed is kept whole beside the one that came: `raw/NNNNNN.req.sent.bin`
+//! is the request body as it left, `raw/NNNNNN.res.delivered.bin` the response body as the
+//! client got it (without any content coding: a body is changed decoded and sent on so);
+//! `raw/NNNNNN.req` and `.res` are always the client's and the site's bytes. `sent` and
+//! `delivered` are then there even when the two heads are the same.
+//!
+//! **A hold at a breakpoint** ([`crate::rules::hold`]) has two lines in the index, with the
+//! number of the exchange that is held:
+//! `{"kind":"breakpoint","seq":12,"id":7,"phase":"request","event":"hit"}` when it begins
+//! and one with `resumed`, `edited`, `aborted` or `timeout` when it ends. They are not
+//! entries ([`SessionReader::entries`] leaves them out, as it does `ws` lines).
+//!
 //! **Recording can be switched off and on** ([`Session::set_recording`]). Whether a thing
 //! is recorded is decided once, when it begins: an exchange ([`Session::begin`]), a client
 //! connection (`Session::connection`), a tunnel, an exchange's WebSocket frames. What
@@ -186,8 +204,40 @@ pub struct RawExchange {
     /// `repeat`): the number of the exchange that was repeated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_of: Option<u64>,
+    /// The rules that touched the exchange, by id (`block#0`, `no_caching`), in the order
+    /// they did. Absent when none did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    /// The request as it left for the site, when a rule made it differ from the client's
+    /// (`method`, `url`, `req_headers` above are always the client's). When it was the
+    /// body that was changed, that is in `raw/NNNNNN.req.sent.bin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<SentHead>,
+    /// The response head as the client got it, when a rule made it differ from the site's
+    /// (`status`, `res_headers` above are always the site's). When it was the body that was
+    /// changed, that is in `raw/NNNNNN.res.delivered.bin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<DeliveredHead>,
     #[serde(default)]
     pub timings: Timings,
+}
+
+/// `sent` of [`RawExchange`]: the request head that left, where the rules changed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentHead {
+    pub method: String,
+    pub url: String,
+    #[serde(with = "header_list")]
+    pub headers: Vec<Header>,
+}
+
+/// `delivered` of [`RawExchange`]: the response head the client got, where the rules
+/// changed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveredHead {
+    pub status: u16,
+    #[serde(with = "header_list")]
+    pub headers: Vec<Header>,
 }
 
 /// How long each phase of an exchange took, in milliseconds. `None` (`null`) is "not
@@ -287,6 +337,9 @@ struct HttpLine<'a> {
     err: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     incomplete: bool,
+    /// The rules that touched the exchange. Absent when none did.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    rules: &'a [String],
 }
 
 /// The index line written when an exchange begins. The line written when it ends
@@ -536,6 +589,12 @@ impl Session {
             recording_failed: None,
             identity: None,
             remote_addr: None,
+            rules: Vec::new(),
+            sent_head: None,
+            delivered_head: None,
+            sent_body: None,
+            delivered_body: None,
+            holding: None,
             began: Instant::now(),
             called: None,
             sent: None,
@@ -716,6 +775,15 @@ pub struct ExchangeWriter {
     recording_failed: Option<String>,
     identity: Option<String>,
     remote_addr: Option<std::net::SocketAddr>,
+    /// What the rules did: see [`RawExchange::rules`], `sent`, `delivered`.
+    rules: Vec<String>,
+    sent_head: Option<SentHead>,
+    delivered_head: Option<DeliveredHead>,
+    /// The sizes of the changed bodies on disk (`.req.sent.bin`, `.res.delivered.bin`).
+    sent_body: Option<u64>,
+    delivered_body: Option<u64>,
+    /// What the record says when the exchange ends while a breakpoint holds it.
+    holding: Option<String>,
     // For the timings: when the request head had been read, the upstream client was
     // called, the request was handed over in full, the response head came, the response
     // body ended. Each as far as the exchange got.
@@ -809,6 +877,55 @@ impl ExchangeWriter {
         self.remote_addr = Some(addr);
     }
 
+    /// Rules that touched this exchange, by id: each is named once, in the order given.
+    pub fn rules(&mut self, applied: &[String]) {
+        for id in applied {
+            if !self.rules.contains(id) {
+                self.rules.push(id.clone());
+            }
+        }
+    }
+
+    /// The request head as it leaves for the site, where a rule made it differ from the
+    /// client's. Said before the upstream client is called.
+    pub fn sent(&mut self, method: &str, url: &str, headers: Vec<Header>) {
+        self.sent_head = Some(SentHead { method: method.to_string(), url: url.to_string(), headers });
+    }
+
+    /// The response head as the client gets it, where a rule made it differ from the
+    /// site's. Said before [`Self::response_head`], it is in what that writes to disk.
+    pub fn delivered(&mut self, status: u16, headers: Vec<Header>) {
+        self.delivered_head = Some(DeliveredHead { status, headers });
+    }
+
+    /// The request body as it leaves for the site, where a rule changed it: written whole
+    /// to `raw/NNNNNN.req.sent.bin` (the client's is in `raw/NNNNNN.req`, as always).
+    pub fn sent_body(&mut self, body: &[u8]) {
+        self.sent_body = self.changed_body("req.sent.bin", body);
+    }
+
+    /// The response body as the client gets it, where a rule changed it: written whole to
+    /// `raw/NNNNNN.res.delivered.bin` (the site's is in `raw/NNNNNN.res`, as always).
+    pub fn delivered_body(&mut self, body: &[u8]) {
+        self.delivered_body = self.changed_body("res.delivered.bin", body);
+    }
+
+    fn changed_body(&mut self, ext: &str, body: &[u8]) -> Option<u64> {
+        if !self.recorded {
+            return None;
+        }
+        let name = self.name("raw", ext);
+        let written = private_file(&self.session.dir.join(&name)).and_then(|mut f| f.write_all(body));
+        self.keep_failure(&name, written).ok().map(|()| body.len() as u64)
+    }
+
+    /// Says that a breakpoint holds the exchange from now on (`Some`), or no longer
+    /// (`None`). An exchange that is written out while it is held — the proxy was stopped
+    /// — has the text among its notes.
+    pub fn holding(&mut self, note: Option<String>) {
+        self.holding = note;
+    }
+
     /// The phases as far as they were reached. See [`Timings`].
     fn timings(&self) -> Timings {
         let ms = |from: Instant, to: Instant| Some(to.saturating_duration_since(from).as_secs_f64() * 1000.0);
@@ -851,12 +968,15 @@ impl ExchangeWriter {
             res_bytes: self.res.bytes,
             outcome: outcome.to_string(),
             error,
-            notes: self.notes.clone(),
+            notes: self.notes.iter().chain(&self.holding).cloned().collect(),
             conn: self.meta.conn,
             stream: self.meta.stream,
             identity: self.identity.clone(),
             remote_addr: self.remote_addr.map(|addr| addr.to_string()),
             repeat_of: self.repeat_of,
+            rules: self.rules.clone(),
+            sent: self.sent_head.clone(),
+            delivered: self.delivered_head.clone(),
             timings: self.timings(),
         }
     }
@@ -977,7 +1097,16 @@ impl ExchangeWriter {
         let written = self.write_json(&raw);
         late_failure(&raw_name, written, &mut raw);
 
-        let text = render::exchange_text(&ExchangeView {
+        let (sent_name, delivered_name) = (self.name("raw", "req.sent.bin"), self.name("raw", "res.delivered.bin"));
+        let (sent_prefix, delivered_prefix) = (body_prefix(&dir.join(&sent_name)), body_prefix(&dir.join(&delivered_name)));
+        let changed = render::Changed {
+            rules: &raw.rules,
+            sent: raw.sent.as_ref(),
+            delivered: raw.delivered.as_ref(),
+            sent_body: self.sent_body.map(|size| Body { prefix: &sent_prefix, size, file: &sent_name }),
+            delivered_body: self.delivered_body.map(|size| Body { prefix: &delivered_prefix, size, file: &delivered_name }),
+        };
+        let text = render::exchange_text_changed(&changed, &ExchangeView {
             seq: raw.seq,
             client: &raw.client,
             host: &raw.host,
@@ -1035,6 +1164,7 @@ impl ExchangeWriter {
             raw: raw_name,
             err: raw.error.as_deref(),
             incomplete,
+            rules: &raw.rules,
             },
             true,
         );
@@ -1053,6 +1183,13 @@ impl Drop for ExchangeWriter {
             let _ = self.write_out(Outcome::Incomplete);
         }
     }
+}
+
+/// As much of a body's file as the readable layer may show; nothing when it is not there.
+fn body_prefix(path: &Path) -> Vec<u8> {
+    let mut prefix = Vec::new();
+    let _ = File::open(path).and_then(|f| f.take(BODY_PREFIX as u64).read_to_end(&mut prefix));
+    prefix
 }
 
 /// How much of a WebSocket's frames is read to list its messages in `http/NNNNNN.txt`:
@@ -1133,8 +1270,9 @@ impl SessionReader {
     /// and has no line for its end (it is still in flight, or the proxy died first) is
     /// there as an `http` entry marked `unfinished`, made from what is on disk.
     pub fn entries(&self) -> io::Result<Vec<IndexEntry>> {
-        // A `ws` line carries the number of the exchange it belongs to and is no entry.
-        let lines: Vec<IndexEntry> = self.lines()?.into_iter().filter(|e| e.kind != "ws").collect();
+        // A `ws` line carries the number of the exchange it belongs to and is no entry;
+        // neither is the line of a breakpoint that held it.
+        let lines: Vec<IndexEntry> = self.lines()?.into_iter().filter(|e| e.kind != "ws" && e.kind != "breakpoint").collect();
         let finished: std::collections::HashSet<u64> = lines.iter().filter(|e| e.kind != "begin").map(|e| e.seq).collect();
         let mut entries: Vec<IndexEntry> = lines
             .into_iter()
@@ -1228,7 +1366,18 @@ impl SessionReader {
         // The note the in-flight file carries about itself is for whoever reads that file.
         let notes: Vec<String> = raw.notes.iter().filter(|note| !note.starts_with("in flight: ")).cloned().collect();
         let req_head = raw.req_head.as_deref().and_then(|name| Some((fs::read(self.dir.join(name)).ok()?, name)));
-        let text = render::exchange_text(&ExchangeView {
+        let (sent_name, delivered_name) = (format!("raw/{seq:06}.req.sent.bin"), format!("raw/{seq:06}.res.delivered.bin"));
+        let (sent_path, delivered_path) = (self.sent_body_path(seq), self.delivered_body_path(seq));
+        let (sent_prefix, delivered_prefix) = (body_prefix(&sent_path), body_prefix(&delivered_path));
+        let size = |path: &Path| fs::metadata(path).ok().map(|m| m.len());
+        let changed = render::Changed {
+            rules: &raw.rules,
+            sent: raw.sent.as_ref(),
+            delivered: raw.delivered.as_ref(),
+            sent_body: size(&sent_path).map(|size| Body { prefix: &sent_prefix, size, file: &sent_name }),
+            delivered_body: size(&delivered_path).map(|size| Body { prefix: &delivered_prefix, size, file: &delivered_name }),
+        };
+        let text = render::exchange_text_changed(&changed, &ExchangeView {
             seq,
             client: &raw.client,
             host: &raw.host,
@@ -1281,6 +1430,18 @@ impl SessionReader {
     /// Where the response body's bytes are. The file is absent when the body was empty.
     pub fn response_body_path(&self, seq: u64) -> PathBuf {
         self.path("raw", seq, "res")
+    }
+
+    /// Where the request body is as it left for the site, when a rule changed it. The file
+    /// is absent when none did.
+    pub fn sent_body_path(&self, seq: u64) -> PathBuf {
+        self.path("raw", seq, "req.sent.bin")
+    }
+
+    /// Where the response body is as the client got it, when a rule changed it. The file
+    /// is absent when none did.
+    pub fn delivered_body_path(&self, seq: u64) -> PathBuf {
+        self.path("raw", seq, "res.delivered.bin")
     }
 
     /// Where the WebSocket frames of an exchange are (`raw/ws/NNNNNN.jsonl`). The file is

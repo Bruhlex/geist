@@ -15,6 +15,9 @@ use tokio::sync::mpsc;
 use crate::h2srv::{Connection, FrameLog, RecvBody, Request, Respond, code, field_ok};
 use crate::http1::Header;
 use crate::listener::{ConnCtx, Io, channel_body, claim_identity, host_of, identify, is_hop_header, note_request_trailers, take_trailers};
+use crate::rules::Where;
+use crate::rules::apply::HeldBody;
+use crate::rules::body::Buffered;
 use crate::session::{ExchangeMeta, ExchangeWriter, Outcome};
 use crate::upstream::{ClientIdentity, HttpVersion, UpstreamError, UpstreamRequest};
 
@@ -127,10 +130,59 @@ fn text_response(out: &mut Respond, status: u16, text: &str) {
     }
 }
 
+/// Answers a stream with what a rule made the answer ([`crate::rules::apply::request`]):
+/// nothing goes to a site. A request body that is still coming is not read.
+///
+/// The body is queued as it is read and as the client's windows let it out: of a mapped
+/// file one piece is in memory at a time.
+async fn answer_canned(mut out: Respond, mut canned: crate::rules::Canned, head_only: bool, mut record: ExchangeWriter) {
+    record.response_head(canned.status, canned.headers.clone());
+    let bodiless = head_only || canned.is_empty();
+    let mut outcome = Outcome::Complete;
+    if out.send_head(canned.status, for_client(&canned.headers), bodiless).is_err() {
+        outcome = Outcome::Incomplete;
+    }
+    while !bodiless && outcome == Outcome::Complete {
+        match canned.chunk().await {
+            Ok(Some(piece)) => {
+                let _ = record.response_body(&piece);
+                // A body that is all there ends the stream with its one piece.
+                let last = canned.file.is_none();
+                if out.send_data(piece, last).is_err() || out.sent().await.is_err() {
+                    outcome = Outcome::Incomplete;
+                }
+                if last {
+                    break;
+                }
+            }
+            Ok(None) => {
+                if out.send_data(Bytes::new(), true).is_err() {
+                    outcome = Outcome::Incomplete;
+                }
+                break;
+            }
+            // The file ended before the length the head promised.
+            Err(e) => {
+                out.reset(code::INTERNAL_ERROR);
+                outcome = Outcome::Failed(format!("the answer could not be completed: {e}"));
+            }
+        }
+    }
+    record.response_done();
+    // Written as the client's windows allow; an error is the client taking the stream back.
+    if outcome == Outcome::Complete && out.sent().await.is_err() {
+        outcome = Outcome::Incomplete;
+    }
+    let _ = record.finish(outcome);
+}
+
 /// One stream: one request and its response.
 async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Option<Arc<ClientIdentity>>) {
     let shared = &ctx.shared;
-    let Request { stream, headers: req_headers, body: recv, respond: mut out, .. } = request;
+    let Request { stream, headers: mut req_headers, body: mut recv, respond: mut out, .. } = request;
+    // The marker of a request Chrome made for the bridge comes off before anything else
+    // is made of the fields (see [`crate::bridge`]).
+    let bridged = crate::bridge::claim(shared, &mut req_headers, None);
     let pseudo = |name: &str| req_headers.iter().find(|h| h.name == name).map(|h| String::from_utf8_lossy(&h.value).into_owned());
     let method = pseudo(":method").unwrap_or_default();
     let scheme = pseudo(":scheme").unwrap_or_else(|| "https".to_string());
@@ -156,21 +208,121 @@ async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Opti
         return;
     };
 
+    crate::bridge::link(shared, bridged, &mut record);
+    // The rules, before anything is said to the client or to a site.
+    let mut ruled = match crate::rules::apply::request(shared, &mut record, &method, &url, &req_headers) {
+        crate::rules::apply::Request::Untouched => None,
+        crate::rules::apply::Request::Forward(ruled) => Some(ruled),
+        crate::rules::apply::Request::Answer(canned) => return answer_canned(out, canned, method.eq_ignore_ascii_case("HEAD"), record).await,
+        // The stream is reset; the connection and its other streams go on.
+        crate::rules::apply::Request::Drop(why) => {
+            out.reset(code::CANCEL);
+            let _ = record.finish(Outcome::Failed(why));
+            return;
+        }
+    };
+    // A request body a rule wants to change is read whole first ([`crate::rules::body`]):
+    // nothing has left for the site. Taking it off the stream gives the client its window
+    // back, so the connection's other streams are not held up by it.
+    let (mut whole_request, mut read_ahead) = (None, None);
+    if !recv.is_end_stream()
+        && let Some(ruled) = ruled.as_deref_mut().filter(|ruled| ruled.wants_request_body())
+    {
+        let pieces = Box::pin(futures_util::stream::unfold(&mut recv, |recv| async move { recv.data().await.map(|piece| (piece, recv)) }));
+        let read = tokio::select! {
+            read = crate::rules::body::buffer_for_edit(pieces, crate::rules::body::EDIT_CAP) => Some(match read {
+                Buffered::Whole(body) => Buffered::Whole(body),
+                Buffered::TooLarge { head, .. } => Buffered::TooLarge { head, rest: () },
+                Buffered::Broken { head, error } => Buffered::Broken { head, error },
+            }),
+            _ = out.cancelled() => None,
+        };
+        match read {
+            Some(Buffered::Whole(body)) => {
+                let _ = record.request_body(&body);
+                note_request_trailers(&mut record, recv.trailers());
+                let changed = crate::rules::apply::request_body(ruled, &mut record, &body);
+                whole_request = Some(changed.unwrap_or(body));
+            }
+            // It goes on as it came: what was read first, the rest as it comes.
+            Some(Buffered::TooLarge { head, rest: () }) => {
+                let _ = record.request_body(&head);
+                crate::rules::apply::body_too_large(ruled, &mut record, Where::Request);
+                read_ahead = Some(Ok(Bytes::from(head)));
+            }
+            // The client took the stream back, or its body broke off.
+            Some(Buffered::Broken { head, .. }) => {
+                let _ = record.request_body(&head);
+                let _ = record.finish(Outcome::Incomplete);
+                return;
+            }
+            None => {
+                let _ = record.finish(Outcome::Incomplete);
+                return;
+            }
+        }
+    }
+    // A breakpoint holds the request here: nothing of it has left. The connection's other
+    // streams go on: what the client still sends of a body too large to be taken whole
+    // waits on this stream without being counted against the connection.
+    if let Some(ruled) = ruled.as_deref_mut() {
+        let too_large = read_ahead.is_some();
+        let body = match &whole_request {
+            Some(whole) => HeldBody::Whole(whole),
+            None if too_large => HeldBody::TooLarge,
+            None => HeldBody::None,
+        };
+        if let Some(holding) = crate::rules::apply::hold_request(ruled, &mut record, body) {
+            recv.park(true);
+            let decision = tokio::select! {
+                decision = shared.holds.hold_as(holding) => Some(decision),
+                _ = out.cancelled() => None,
+            };
+            recv.park(false);
+            // Ended here, the client gets no answer: its stream is reset.
+            if let Err(ended) = crate::rules::apply::request_released(shared, ruled, &mut record, decision, &mut whole_request, too_large) {
+                out.reset(code::CANCEL);
+                let _ = record.finish(ended.outcome());
+                return;
+            }
+        }
+    }
+    // What leaves: the client's request, or what the rules made of it.
+    let method_was_head = method.eq_ignore_ascii_case("HEAD");
+    let (method, url, req_headers) = match &ruled {
+        Some(ruled) => (ruled.out.method.clone(), ruled.out.url.clone(), ruled.out.headers.clone()),
+        None => (method, url, req_headers),
+    };
     claim_identity(&mut record, identity.as_ref(), &url);
     for note in ctx.notes.iter() {
         record.note(note);
     }
-    if let Some(note) = crate::upstream::not_forwarded_note(&req_headers, HttpVersion::H2) {
+    // The client speaks HTTP/2 and so does the site it asked. A site the rules sent the
+    // request to without TLS (Map Remote to an http:// URL) cannot: there is no ALPN to
+    // agree on HTTP/2 by.
+    let version = if ruled.is_some() && !url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:")) {
+        record.note(
+            "the rules sent this request to an http:// URL: without TLS the site was asked in HTTP/1.1, which is all the upstream client \
+             speaks there; the client was answered in HTTP/2, as it asked",
+        );
+        HttpVersion::H1
+    } else {
+        HttpVersion::H2
+    };
+    if let Some(note) = crate::upstream::not_forwarded_note(&req_headers, version) {
         record.note(&note);
     }
 
-    let (tx, body) = if recv.is_end_stream() {
-        (None, None)
-    } else {
-        let (tx, rx) = mpsc::channel(4);
-        (Some(tx), Some(channel_body(rx)))
+    let (tx, body) = match whole_request {
+        // All of it is here: there is nothing more to take from the client.
+        Some(whole) => (None, (!whole.is_empty()).then(|| crate::upstream::body_from(whole))),
+        None if read_ahead.is_none() && recv.is_end_stream() => (None, None),
+        None => {
+            let (tx, rx) = mpsc::channel(4);
+            (Some(tx), Some(channel_body(rx)))
+        }
     };
-    let mut upload = Upload { recv, tx, pending: None, broken: false };
+    let mut upload = Upload { recv, tx, pending: read_ahead, broken: false };
     let connect_to = ctx.chosen_for(&url);
     let url_for_note = connect_to.map(|_| url.clone());
     record.upstream_called();
@@ -180,7 +332,7 @@ async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Opti
     let send = shared.upstream.send(UpstreamRequest {
         method,
         url,
-        version: HttpVersion::H2,
+        version,
         // The pseudo-headers are left out by the upstream client's side, not here.
         headers: req_headers,
         body,
@@ -227,17 +379,91 @@ async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Opti
         record.note(&note);
     }
     ctx.site_addr(&mut record, res.remote_addr);
-    record.response_head(res.status, res.headers.clone());
+    // The site's head goes on the record; what the rules make of it is what is delivered.
+    let without_body = method_was_head || (100..200).contains(&res.status) || res.status == 204 || res.status == 304;
+    let mut answer = crate::rules::apply::response(ruled.as_deref(), &mut record, res.status, &res.headers, without_body);
     if let Some(why) = &res.reordered {
         record.note(why);
     }
-    if out.send_head(res.status, for_client(&res.headers), false).is_err() {
+    let res_trailers = res.trailers;
+    let mut body = res.body;
+    // A response body a rule wants to change (or a breakpoint, to show) is read whole
+    // before anything of the response is delivered. The request body goes on meanwhile,
+    // and the client is watched.
+    let (mut whole, mut too_large) = (None, false);
+    if answer.wants_body()
+        && let Some(ruled) = ruled.as_deref()
+    {
+        let buffering = crate::rules::body::buffer_for_edit(body, crate::rules::body::EDIT_CAP);
+        tokio::pin!(buffering);
+        let read = loop {
+            tokio::select! {
+                read = &mut buffering => break Some(read),
+                _ = upload.step(&mut record), if upload.active() => {}
+                _ = out.cancelled() => break None,
+            }
+        };
+        body = match read {
+            None => {
+                let _ = record.finish(Outcome::Incomplete);
+                return;
+            }
+            Some(Buffered::Whole(all)) => {
+                let _ = record.response_body(&all);
+                record.response_done();
+                let changed = crate::rules::apply::response_body(ruled, &mut record, &mut answer, &all, true);
+                whole = Some(changed.unwrap_or(all));
+                crate::upstream::body_from(Bytes::new())
+            }
+            // It goes on as it came, and is recorded as it passes: what was read first,
+            // then the rest.
+            Some(Buffered::TooLarge { head, rest }) => {
+                too_large = true;
+                crate::rules::apply::body_too_large(ruled, &mut record, Where::Response);
+                Box::pin(futures_util::stream::iter([Ok(Bytes::from(head))]).chain(rest))
+            }
+            Some(Buffered::Broken { head, error }) => {
+                too_large = true;
+                crate::rules::apply::body_broke_off(ruled, &mut record, Where::Response);
+                Box::pin(futures_util::stream::iter([Ok(Bytes::from(head)), Err(error)]))
+            }
+        };
+    }
+    // A breakpoint holds the response here: the client has nothing of it, not its head.
+    // Its request body goes on to the site meanwhile, and its stream is watched.
+    if let Some(ruled) = ruled.as_deref() {
+        let held_body = match &whole {
+            Some(whole) => HeldBody::Whole(whole),
+            None if too_large => HeldBody::TooLarge,
+            None => HeldBody::None,
+        };
+        if let Some(holding) = crate::rules::apply::hold_response(ruled, &mut record, &mut answer, held_body) {
+            let waiting = shared.holds.hold_as(holding);
+            tokio::pin!(waiting);
+            let decision = loop {
+                tokio::select! {
+                    decision = &mut waiting => break Some(decision),
+                    _ = upload.step(&mut record), if upload.active() => {}
+                    _ = out.cancelled() => break None,
+                }
+            };
+            // Ended here, the client gets no answer: its stream is reset.
+            if let Err(ended) = crate::rules::apply::response_released(shared, &mut record, &mut answer, decision, &mut whole, too_large, true) {
+                out.reset(code::CANCEL);
+                let _ = record.finish(ended.outcome());
+                return;
+            }
+        }
+    }
+    let whole_response = whole.is_some();
+    if let Some(whole) = whole {
+        body = crate::upstream::body_from(whole);
+    }
+    if out.send_head(answer.status, for_client(&answer.headers), false).is_err() {
         let _ = record.finish(Outcome::Incomplete);
         return;
     }
 
-    let res_trailers = res.trailers;
-    let mut body = res.body;
     // `sending`: something is queued that the client's windows have not let out yet.
     let (mut sending, mut body_done, mut ended) = (true, false, false);
     let outcome = loop {
@@ -266,7 +492,10 @@ async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Opti
             // One piece at a time: a slow client slows the site down instead of filling memory.
             piece = body.next(), if !sending && !body_done => match piece {
                 Some(Ok(piece)) => {
-                    let _ = record.response_body(&piece);
+                    // (A body that was read whole is on the record already, as it came.)
+                    if !whole_response {
+                        let _ = record.response_body(&piece);
+                    }
                     if !piece.is_empty() {
                         if out.send_data(piece, false).is_err() {
                             break Outcome::Incomplete;

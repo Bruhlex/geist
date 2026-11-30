@@ -38,6 +38,30 @@ impl Certificate {
     }
 }
 
+/// "Chrome extension…": what the person needs to connect the extension, once. Whether one
+/// is connected is not kept here: the panel reads that from the window's status as it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Extension {
+    /// The `extension/` folder to load in Chrome, when it was found.
+    pub folder: Option<PathBuf>,
+    /// The configuration directory the token is in, when the window knows it.
+    pub config_dir: Option<PathBuf>,
+}
+
+/// The `extension/` folder: beside the sources this window was built from, else next to
+/// (or above) the program itself.
+fn extension_folder() -> Option<PathBuf> {
+    let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension");
+    let beside = std::env::current_exe().ok().into_iter().flat_map(|exe| exe.ancestors().skip(1).take(4).map(|dir| dir.join("extension")).collect::<Vec<_>>());
+    std::iter::once(built).chain(beside).find(|dir| dir.join("manifest.json").is_file()).and_then(|dir| dir.canonicalize().ok())
+}
+
+impl Extension {
+    pub fn of(config_dir: Option<&Path>) -> Extension {
+        Extension { folder: extension_folder(), config_dir: config_dir.map(Path::to_path_buf) }
+    }
+}
+
 impl RepeatDialog {
     pub fn of(seqs: Vec<u64>) -> RepeatDialog {
         RepeatDialog { seqs, count: TextEdit::new("10"), concurrency: TextEdit::new("1"), delay: TextEdit::new("0"), error: String::new() }
@@ -248,6 +272,98 @@ pub fn certificate_panel(ui: &Rc<Ui>, panel: &Certificate) -> El {
         .modal(true, |s: &mut WinState| s.certificate = None)
         .child(body);
     el().key("certificate-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
+        .fill(Color::BLACK.alpha(0.55)).no_window_drag()
+        .child(sheet)
+}
+
+/// "Chrome extension…": where the bridge is, whether an extension is connected, the token
+/// (copied, never shown) and how the extension gets into Chrome. Over the dimmed window.
+pub fn extension_panel(ui: &Rc<Ui>, panel: &Extension, s: &WinState) -> El {
+    let small = |t: &str| text(t).font(font(400.0, 11.5, 16.0)).color(ui.text_muted).wrap();
+    let heading = |t: &str| text(t).font(font(600.0, 12.5, 18.0)).color(ui.text_primary);
+    let boxed = |value: String| {
+        row().grow(1.0).min_w(0.0).min_h(30.0).px(10.0).py(6.0).center_y().radius(5.0).fill(ui.bg_primary).border(1.0, ui.border)
+            .child(text(value).font(mono(12.0)).color(theme::ink()).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0))
+    };
+    // How it stands, in one line with a light.
+    let (light, stands) = match (&s.status.bridge, s.proxy().is_some()) {
+        (Some(bridge), _) if bridge.connected => (ui.accent_green, format!("{} is connected.", bridge.browser.as_deref().unwrap_or("An extension"))),
+        (Some(_), _) => (ui.accent_amber, "No extension is connected yet.".to_string()),
+        (None, true) => (ui.accent_red, "The proxy that is running has no bridge: start it with `geist run --bridge` (the window's own proxy has one).".to_string()),
+        (None, false) => (ui.text_muted, "No proxy is running. Menu, Start proxy starts one with the bridge on.".to_string()),
+    };
+    let address = s.status.bridge.as_ref().map_or("127.0.0.1:7778 when the proxy runs".to_string(), |bridge| bridge.addr.clone());
+    let state = col().w_full().gap(6.0)
+        .child(heading("The bridge"))
+        .child(row().w_full().gap(8.0).center_y()
+            .child(boxed(address))
+            .child(row().gap(7.0).center_y().child(el().size(8.0, 8.0).radius(4.0).fill(light)).child(text(stands).font(font(500.0, 12.0, 16.0)).color(theme::ink()).wrap()).grow(1.2).min_w(0.0)))
+        .child(small("A WebSocket on this machine only. It lets in nothing but a Chrome extension that proves the token below; what the extension can be asked, only this window and the command line can ask."));
+
+    let token_dir = panel.config_dir.clone();
+    let mut copy_token = tool_button(ui, "Copy token", false).key("extension-copy-token").h(30.0);
+    copy_token = match token_dir {
+        Some(dir) => copy_token.on_press_tx(move |s: &mut WinState, tx: &mut Tx| match geist_core::bridge::load_or_create_token(&dir) {
+            Ok(token) => {
+                tx.copy(token);
+                (s.status.notice, s.status.error) = ("Token copied. Paste it into the extension's options.".into(), String::new());
+            }
+            Err(e) => s.status.error = format!("the token could not be read: {e}"),
+        }),
+        None => copy_token.disabled(true),
+    };
+    let token_at = panel.config_dir.as_ref().map_or("bridge-token in the proxy's config directory".to_string(), |dir| geist_core::bridge::token_path(dir).to_string_lossy().into_owned());
+    let token = col().w_full().gap(6.0)
+        .child(heading("The token"))
+        .child(row().w_full().gap(8.0).center_y().child(boxed(token_at)).child(copy_token))
+        .child(small("Pasted once into the extension's options. It is not shown here and never travels: the extension and the proxy prove to each other that they have it. `geist bridge token --new` replaces it and disconnects every extension. A proxy started with --ca-dir keeps its own in that directory."));
+
+    let folder = match &panel.folder {
+        Some(folder) => {
+            let (shown, reveal) = (folder.to_string_lossy().into_owned(), folder.clone());
+            row().w_full().gap(8.0).center_y()
+                .child(boxed(shown.clone()))
+                .child(tool_button(ui, "Copy path", false).key("extension-copy-path").h(30.0).on_press_tx(move |s: &mut WinState, tx: &mut Tx| {
+                    tx.copy(shown.clone());
+                    s.status.notice = "Copied.".into();
+                }))
+                .child(tool_button(ui, "Reveal in Finder", false).key("extension-reveal").h(30.0).on_press_tx(move |s: &mut WinState, tx: &mut Tx| {
+                    if let Err(e) = tx.reveal_path(&reveal) {
+                        s.status.error = format!("{} could not be shown in Finder: {e:?}", reveal.display());
+                    }
+                }))
+        }
+        None => row().w_full().child(boxed("the extension/ folder of the Geist repository".into())),
+    };
+    let steps = [
+        "1.  In Chrome, open chrome://extensions and switch on \"Developer mode\" (top right).",
+        "2.  \"Load unpacked\", and choose the folder above.",
+        "3.  Open the extension's options (its popup has the link), paste the token, Save.",
+        "4.  The popup then says \"Connected\", and so does this panel. Its switch sends Chrome through the proxy.",
+    ];
+    let mut load = col().w_full().gap(6.0).child(heading("Load it into Chrome")).child(folder);
+    for step in steps {
+        load = load.child(text(step).font(font(400.0, 12.0, 17.0)).color(ui.text_primary).wrap());
+    }
+    load = load.child(small("This window does not install it and does not start Chrome. Reading cookies and sending requests need access to the sites, which the extension asks you for in its popup."));
+
+    let body = col().w_full().gap(18.0)
+        .child(col().w_full().gap(6.0)
+            .child(text("Chrome extension").font(font(600.0, 15.0, 22.0)).color(theme::ink()))
+            .child(text("With the extension, Chrome is a client the proxy can drive: one click in Chrome sends it through the proxy, and Compose can use the cookies Chrome holds and send a request through Chrome itself.")
+                .font(font(400.0, 12.5, 19.0)).color(ui.text_muted).wrap()))
+        .child(state)
+        .child(token)
+        .child(load)
+        .child(row().w_full().justify_end().pt(2.0)
+            .child(tool_button(ui, "Done", false).key("extension-done").h(30.0).on_press(|s: &mut WinState| s.extension = None)));
+    let sheet = col().key("extension-dialog").w(640.0).padding(22.0).radius(8.0)
+        .fill(ui.bg_secondary).border(1.0, ui.border_subtle).hit()
+        .shadow(12.0, 40.0, Color::BLACK.alpha(0.5))
+        .role("dialog").label("Chrome extension")
+        .modal(true, |s: &mut WinState| s.extension = None)
+        .child(body);
+    el().key("extension-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
         .fill(Color::BLACK.alpha(0.55)).no_window_drag()
         .child(sheet)
 }

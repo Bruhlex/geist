@@ -8,9 +8,11 @@ use std::time::Duration;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use geist_core::api;
+use geist_core::bridge;
 use geist_core::http1::Header;
 use geist_core::marks::{self, Mark, Marks};
 use geist_core::replay::{self, ComposeRequest};
+use geist_core::rules::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Match, Op, Rewrite, Rules, Step, Toggle, What, Where};
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
@@ -63,6 +65,19 @@ enum Command {
     /// Have a running proxy send a request of your making: a recorded one with changes, one
     /// written down in a file, or one made of flags alone; prints the new exchange's number
     Compose(ComposeArgs),
+    /// The rules by which the proxy changes traffic: the block list, Map Local, Map
+    /// Remote, Rewrite, No Caching, Block Cookies (breakpoints: `breakpoint`). They are a running proxy's (set at once, and written to its rule file),
+    /// or, with --file, a rule file's
+    Rules {
+        #[command(subcommand)]
+        command: RulesCommand,
+    },
+    /// Breakpoints: hold what matches a pattern before it is sent, or before it is
+    /// delivered; look at what is held, change it, let it go on or end it
+    Breakpoint {
+        #[command(subcommand)]
+        command: BreakpointCommand,
+    },
     /// Bookmark, highlight or strike through exchanges of a session (kept in its marks.json)
     Mark {
         /// A session directory, or `latest` for the one started last
@@ -132,11 +147,310 @@ enum Command {
         #[command(subcommand)]
         command: SystemProxyCommand,
     },
+    /// The bridge to the Chrome extension: its token, whether an extension is connected, and
+    /// what the extension can be asked from here
+    Bridge {
+        #[command(subcommand)]
+        command: BridgeCommand,
+    },
     /// Open the window: on a session directory, on the proxy that is running, or with a proxy of its own
     Window {
         /// Handed to the window as they are: [SESSION_DIR] [--control PATH] [--listen ADDR]
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
         args: Vec<String>,
+    },
+}
+
+/// Whose rules a `rules` command works on.
+#[derive(Args)]
+struct RulesAt {
+    /// Work on this rule file instead of a running proxy's rules (a proxy that is running
+    /// reads its file only when it starts)
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["control", "port"])]
+    file: Option<PathBuf>,
+    #[command(flatten)]
+    control: ControlArgs,
+}
+
+#[derive(Subcommand)]
+enum RulesCommand {
+    /// Print the rule set: JSON, as the rule file has it
+    Show {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Replace the rule set with the one in a file. Every rule is checked first: when one
+    /// is wrong it is named, and nothing changes
+    Set {
+        /// A rule file, or `-` for standard input
+        #[arg(value_name = "FILE")]
+        from: PathBuf,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Open the rule set in $VISUAL or $EDITOR and set what is saved there
+    Edit {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// The block list: requests that are answered 403, or dropped, instead of being sent
+    Block {
+        #[command(subcommand)]
+        command: BlockCommand,
+    },
+    /// Map Local: requests that are answered with a file of this machine instead of
+    /// being sent
+    MapLocal {
+        #[command(subcommand)]
+        command: MapLocalCommand,
+    },
+    /// Map Remote: requests that are sent to another site than the one they name
+    MapRemote {
+        #[command(subcommand)]
+        command: MapRemoteCommand,
+    },
+    /// Rewrite: requests and responses that are changed on their way: a header, the URL,
+    /// the query, the body, the status
+    Rewrite {
+        #[command(subcommand)]
+        command: RewriteCommand,
+    },
+    /// No Caching: requests go out without their validators and ask for a fresh answer,
+    /// responses come back without what a cache keeps them by
+    NoCaching {
+        state: OnOff,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Block Cookies: `Cookie` is taken out of requests, `Set-Cookie` out of responses
+    BlockCookies {
+        state: OnOff,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlockCommand {
+    /// Block what matches a pattern: `[scheme://]host[:port][/path][?query]`, where `*`
+    /// is any run of characters (`*.ads.example`, `example.com/track/*`)
+    Add {
+        #[arg(value_name = "HOST_OR_URL_PATTERN")]
+        pattern: String,
+        /// Close the connection without an answer instead of answering 403
+        #[arg(long)]
+        drop: bool,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the block rules, each with its id (`block#N`)
+    List {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Remove the block rule `block#N`. The rules after it move up by one
+    Remove {
+        #[arg(value_name = "N")]
+        n: usize,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+}
+
+#[derive(Subcommand)]
+enum MapLocalCommand {
+    /// Answer what matches a pattern (`[scheme://]host[:port][/path][?query]`, `*` any run
+    /// of characters) from PATH: a file, or a directory under which what follows the
+    /// pattern's fixed part is looked up (`example.com/static/*` and `./build`:
+    /// `/static/css/app.css` is `./build/css/app.css`)
+    Add {
+        #[arg(value_name = "PATTERN")]
+        pattern: String,
+        /// A file or a directory; kept as an absolute path
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// The status of the answer
+        #[arg(long, value_name = "N", default_value_t = 200)]
+        status: u16,
+        /// The content type of the answer [default: by the file's extension]
+        #[arg(long, value_name = "T")]
+        content_type: Option<String>,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the Map Local rules, each with its id (`map_local#N`)
+    List {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Remove the rule `map_local#N`. The rules after it move up by one
+    Remove {
+        #[arg(value_name = "N")]
+        n: usize,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+}
+
+#[derive(Subcommand)]
+enum MapRemoteCommand {
+    /// Send what matches a pattern to TO instead (`http[s]://host[:port][/prefix]`): its
+    /// scheme, host and port; a path in it takes the place of the pattern's fixed part,
+    /// without one the request's path stays
+    Add {
+        #[arg(value_name = "PATTERN")]
+        pattern: String,
+        #[arg(value_name = "TO")]
+        to: String,
+        /// Leave the Host header (HTTP/2: :authority) as the client sent it
+        #[arg(long)]
+        keep_host: bool,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the Map Remote rules, each with its id (`map_remote#N`)
+    List {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Remove the rule `map_remote#N`. The rules after it move up by one
+    Remove {
+        #[arg(value_name = "N")]
+        n: usize,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+}
+
+#[derive(Subcommand)]
+enum BreakpointCommand {
+    /// Hold what matches a pattern (`[scheme://]host[:port][/path][?query]`, `*` any run
+    /// of characters): at the request unless said otherwise
+    Add {
+        #[arg(value_name = "PATTERN")]
+        pattern: String,
+        /// Hold the request before anything of it is sent to the site
+        #[arg(long)]
+        request: bool,
+        /// Hold the response before anything of it is delivered to the client
+        #[arg(long)]
+        response: bool,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the breakpoints, each with its id (`breakpoints#N`)
+    List {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Remove the breakpoint `breakpoints#N`. The ones after it move up by one
+    Remove {
+        #[arg(value_name = "N")]
+        n: usize,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the exchanges a running proxy holds now: `ID  phase  #SEQ  …`
+    Held {
+        /// As JSON, as the control socket answers: each with its `head` (what an edit can
+        /// change) and its body as `body_b64`
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
+    /// Let a held exchange go on: as it is, or changed
+    Resume {
+        /// As `breakpoint held` lists it
+        #[arg(value_name = "ID")]
+        id: u64,
+        /// A file with the changes (`-`: standard input), as JSON: any of "method",
+        /// "url" (at the request), "status" (at the response), "headers" ([["name",
+        /// "value"], …], all of them) and "body_b64" — the `head` of `held --json`, edited
+        #[arg(long, value_name = "FILE")]
+        edit: Option<PathBuf>,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
+    /// End a held exchange where it is: nothing more of it is sent anywhere
+    Abort {
+        #[arg(value_name = "ID")]
+        id: u64,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum RewriteCommand {
+    /// Change what matches a pattern (`[scheme://]host[:port][/path][?query]`, `*` any run
+    /// of characters) by one step: say where (--request or --response), what (--header,
+    /// --url, --query, --body, --status) and how (--set, --add, --remove, --replace).
+    /// A rule of several steps is written with `rules edit`; every rule that matches a
+    /// request is applied, in the order of the list
+    Add {
+        #[arg(value_name = "PATTERN")]
+        pattern: String,
+        /// The step works on the request, before it leaves
+        #[arg(long)]
+        request: bool,
+        /// The step works on the response, before it is delivered
+        #[arg(long)]
+        response: bool,
+        /// On the header lines (of --name; --replace without a name: of every line)
+        #[arg(long)]
+        header: bool,
+        /// On the URL of the request
+        #[arg(long)]
+        url: bool,
+        /// On the query of the request's URL, pair by pair
+        #[arg(long)]
+        query: bool,
+        /// On the body: read whole (up to 4 MiB) and, when it is compressed, decoded
+        #[arg(long)]
+        body: bool,
+        /// On the status of the response
+        #[arg(long)]
+        status: bool,
+        /// Give it --value: one line (or pair) of --name, the first where it stands
+        #[arg(long)]
+        set: bool,
+        /// Append --value: a line or pair of --name at the end, or to the body
+        #[arg(long)]
+        add: bool,
+        /// Drop the lines or pairs of --name (with --find: those whose value holds it);
+        /// of a body, what --find finds
+        #[arg(long)]
+        remove: bool,
+        /// Put --value in place of what --find finds
+        #[arg(long)]
+        replace: bool,
+        /// The header's or the query parameter's name
+        #[arg(long, value_name = "N")]
+        name: Option<String>,
+        /// The text to look for
+        #[arg(long, value_name = "F")]
+        find: Option<String>,
+        /// --find is a regular expression; --value may name its groups ($1, ${name})
+        #[arg(long)]
+        regex: bool,
+        /// The new text
+        #[arg(long, value_name = "V", allow_hyphen_values = true)]
+        value: Option<String>,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the rewrite rules, each with its id (`rewrite#N`) and its steps
+    List {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Remove the rule `rewrite#N`. The rules after it move up by one
+    Remove {
+        #[arg(value_name = "N")]
+        n: usize,
+        #[command(flatten)]
+        at: RulesAt,
     },
 }
 
@@ -178,6 +492,44 @@ struct ComposeArgs {
     wait: bool,
     #[command(flatten)]
     control: ControlArgs,
+}
+
+#[derive(Subcommand)]
+enum BridgeCommand {
+    /// Where a running proxy's bridge listens, whether an extension is connected, and what
+    /// the extension last said of itself
+    Status(ControlArgs),
+    /// Print the token to paste into the extension's options (made when there is none)
+    Token {
+        /// Replace the token: every extension paired with the old one is disconnected and
+        /// has to be given the new one
+        #[arg(long)]
+        new: bool,
+        #[command(flatten)]
+        ca: CaDir,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
+    /// Print the cookies Chrome would send for a URL, and those of the same host it would not
+    Cookies {
+        url: String,
+        /// Print them as the value of a `Cookie` header and nothing else
+        #[arg(long)]
+        header: bool,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
+    /// Send the Chrome profile the extension is in through the running proxy, or put back
+    /// what its proxy setting was
+    Proxy {
+        state: OnOff,
+        /// Only this host (`shop.example.com`, `*.example.com`); may be given more than once.
+        /// Without one: every site
+        #[arg(long = "host", value_name = "HOST")]
+        hosts: Vec<String>,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
 }
 
 #[derive(Subcommand)]
@@ -300,6 +652,13 @@ struct RunArgs {
     /// Session directory [default: <cache dir>/geist/sessions/<time>-<pid>]
     #[arg(long, value_name = "DIR")]
     session: Option<PathBuf>,
+    /// The rule file: read at the start (a rule that cannot be applied stops the start),
+    /// written when rules are set [default: rules.json in the CA's directory]
+    #[arg(long, value_name = "PATH")]
+    rules: Option<PathBuf>,
+    /// How long a breakpoint holds an exchange nobody answers before it goes on as it is
+    #[arg(long, value_name = "SECONDS", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    breakpoint_timeout: u64,
     #[command(flatten)]
     ca: CaDir,
     /// Control socket [default: /tmp/geist-<http port>.sock]
@@ -318,6 +677,11 @@ struct RunArgs {
     /// every program on this machine that asks
     #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "7777")]
     api: Option<u16>,
+    /// Listen for the Chrome extension (`extension/`) on 127.0.0.1, port 7778 unless one is
+    /// given: Compose can then use Chrome's cookies and send through Chrome. The extension
+    /// pairs with the token `geist bridge token` prints
+    #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "7778")]
+    bridge: Option<u16>,
 }
 
 fn at_least_one(text: &str) -> Result<usize, String> {
@@ -445,6 +809,8 @@ fn main() -> ExitCode {
             }
             done(compose(&args))
         }
+        Some(Command::Rules { command }) => done(rules(command)),
+        Some(Command::Breakpoint { command }) => done(breakpoint(command)),
         Some(Command::Mark { session, seqs, bookmark, no_bookmark, highlight, no_highlight, strike, no_strike }) => {
             // `Some(true)` sets, `Some(false)` clears, `None` leaves as it is.
             let flag = |set: bool, clear: bool| if set { Some(true) } else if clear { Some(false) } else { None };
@@ -478,6 +844,7 @@ fn main() -> ExitCode {
         Some(Command::Api { port, sessions }) => done(serve_api(port, &sessions)),
         Some(Command::Ca { command }) => done(ca(command)),
         Some(Command::SystemProxy { command }) => done(system_proxy(command)),
+        Some(Command::Bridge { command }) => done(bridge_command(command)),
         Some(Command::Window { args }) => window(&args),
     };
     match result {
@@ -532,11 +899,376 @@ fn list_line(entry: &IndexEntry) -> String {
     } else if entry.json.get("incomplete").is_some() {
         line.push_str("  incomplete");
     }
+    line.push_str(&rules_suffix(&entry.json));
     if let Some(error) = entry.json.get("err").and_then(|v| v.as_str()) {
         line.push_str("  error: ");
         line.push_str(error);
     }
     line
+}
+
+/// What a list puts after an exchange that rules touched: `  rules: block#0, no_caching`.
+fn rules_suffix(index_line: &serde_json::Value) -> String {
+    let ids: Vec<&str> = index_line.get("rules").and_then(|rules| rules.as_array()).into_iter().flatten().filter_map(|id| id.as_str()).collect();
+    if ids.is_empty() { String::new() } else { format!("  rules: {}", ids.join(", ")) }
+}
+
+/// The rules a `rules` command works on: a running proxy's, or a rule file's.
+fn rules_get(at: &RulesAt) -> io::Result<Rules> {
+    if let Some(file) = &at.file {
+        return match Rules::load(file) {
+            // A file that is not there yet is no rules; the first change makes it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Rules::default()),
+            loaded => loaded,
+        };
+    }
+    let reply = asked(&at.control.path(), &serde_json::json!({"cmd": "rules", "op": "get"}))
+        .map_err(|e| io::Error::new(e.kind(), format!("{e}. To work on a rule file without a running proxy, say --file PATH")))?;
+    Rules::from_json(&reply["rules"]).map_err(|e| io::Error::other(format!("the proxy's rules cannot be read ({e}): is it a newer build than this command?")))
+}
+
+/// Sets the rules a `rules` command works on. A running proxy checks them, puts them in
+/// force and writes its file; a file is checked here and written whole.
+fn rules_put(at: &RulesAt, rules: &Rules) -> io::Result<()> {
+    match &at.file {
+        Some(file) => {
+            rules.validate().map_err(io::Error::other)?;
+            rules.save(file)
+        }
+        None => asked(&at.control.path(), &serde_json::json!({"cmd": "rules", "op": "set", "rules": rules.to_json()})).map(|_| ()),
+    }
+}
+
+/// A rule set out of what a person wrote: the error names the rule, and where it stood.
+fn rules_parse(text: &str, origin: &str) -> io::Result<Rules> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| io::Error::other(format!("{origin}: not JSON: {e}")))?;
+    Rules::from_json(&value).map_err(|e| io::Error::other(format!("{origin}: {e}")))
+}
+
+/// One block rule as `rules block` lists it: `403` or `drop`, then its pattern.
+fn block_line(rule: &Block) -> String {
+    let action = match rule.action {
+        BlockAction::Forbidden => "403",
+        BlockAction::Drop => "drop",
+    };
+    format!("{action:<4}  {}", rule.r#match.describe())
+}
+
+/// One Map Local rule as `rules map-local` lists it: status, pattern, where the answer
+/// comes from, and the content type when the rule names one.
+fn map_local_line(rule: &MapLocal) -> String {
+    let kind = rule.content_type.as_deref().map(|kind| format!("  ({kind})")).unwrap_or_default();
+    format!("{}  {} -> {}{kind}", rule.status, rule.r#match.describe(), rule.path)
+}
+
+fn map_remote_line(rule: &MapRemote) -> String {
+    format!("{} -> {}{}", rule.r#match.describe(), rule.to, if rule.keep_host { "  (keep host)" } else { "" })
+}
+
+/// The one of `flags` that is set, or what must be said instead.
+fn one_of<T: Copy>(flags: &[(bool, &str, T)], what: &str) -> io::Result<T> {
+    let names = flags.iter().map(|(_, name, _)| *name).collect::<Vec<_>>().join(", ");
+    match flags.iter().filter(|(set, _, _)| *set).collect::<Vec<_>>().as_slice() {
+        [(_, _, one)] => Ok(*one),
+        [] => Err(io::Error::other(format!("say {what}: one of {names}"))),
+        _ => Err(io::Error::other(format!("say {what} once: one of {names}, not several"))),
+    }
+}
+
+/// One step of a rewrite rule as `rules rewrite` lists it:
+/// `request header set X-Env = "staging"`, `response body replace /o(k)/ -> "$1"`.
+fn step_line(step: &Step) -> String {
+    let word = |value: serde_json::Result<serde_json::Value>| value.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    let mut line = format!("{} {} {}", word(serde_json::to_value(step.r#where)), word(serde_json::to_value(step.what)), word(serde_json::to_value(step.op)));
+    if let Some(name) = &step.name {
+        line.push_str(&format!(" {name}"));
+    }
+    match (&step.find, step.regex) {
+        (Some(find), true) => line.push_str(&format!(" /{find}/")),
+        (Some(find), false) => line.push_str(&format!(" {find:?}")),
+        (None, _) => {}
+    }
+    if let Some(value) = &step.value {
+        line.push_str(&format!(" {} {value:?}", if step.find.is_some() { "->" } else { "=" }));
+    }
+    line
+}
+
+/// One rewrite rule as `rules rewrite` lists it: its pattern, then its steps.
+fn rewrite_line(rule: &Rewrite) -> String {
+    format!("{}: {}", rule.r#match.describe(), rule.steps.iter().map(step_line).collect::<Vec<_>>().join("; "))
+}
+
+/// A list of rules as the `list` commands print it: `<list>#N  on|off  <rule>`.
+fn rule_lines(list: &str, lines: impl Iterator<Item = (bool, String)>, none: &str) -> String {
+    let lines: String = lines.enumerate().map(|(n, (on, line))| format!("{list}#{n}  {:<3}  {line}\n", if on { "on" } else { "off" })).collect();
+    if lines.is_empty() { format!("{none}\n") } else { lines }
+}
+
+/// Takes rule `n` out of `list`, or says that there is none.
+fn remove_rule<T>(rules: &mut Vec<T>, n: usize, list: &str, command: &str) -> io::Result<T> {
+    if n >= rules.len() {
+        return Err(io::Error::other(format!("there is no {list}#{n}: `rules {command} list` shows the {} there are", rules.len())));
+    }
+    Ok(rules.remove(n))
+}
+
+/// One breakpoint as `breakpoint list` shows it: its pattern, and where it holds.
+fn breakpoint_line(rule: &Breakpoint) -> String {
+    let at = match (rule.request, rule.response) {
+        (true, true) => "at the request and the response",
+        (false, true) => "at the response",
+        _ => "at the request",
+    };
+    format!("{}  {at}", rule.r#match.describe())
+}
+
+/// One held exchange as `breakpoint held` lists it:
+/// `7  request   #12  POST https://…  (breakpoints#0, 5 bytes, since …)`.
+fn held_line(held: &serde_json::Value) -> String {
+    let text = |key: &str| held[key].as_str().unwrap_or("-");
+    let number = |key: &str| held[key].as_u64().unwrap_or(0);
+    let status = match held["head"]["status"].as_u64() {
+        Some(status) => format!("{status}  "),
+        None => String::new(),
+    };
+    let body = match (held["body_b64"].as_str(), held["body_too_large"].as_bool()) {
+        (_, Some(true)) => "a body too large to hold, which goes on as it came".to_string(),
+        (Some(encoded), _) => {
+            // How long what base64 stands for is: three bytes for four characters, less the padding.
+            let bytes = (encoded.len() / 4 * 3).saturating_sub(encoded.bytes().rev().take_while(|b| *b == b'=').count());
+            match held["body_decoded_from"].as_str() {
+                Some(coding) => format!("{bytes} bytes, decoded from {coding}"),
+                None => format!("{bytes} bytes"),
+            }
+        }
+        (None, _) => "no body".to_string(),
+    };
+    format!("{}  {:<8}  #{}  {status}{} {}  ({}, {body}, since {})", number("id"), text("phase"), number("seq"), text("method"), text("url"), text("rule"), text("since"))
+}
+
+fn breakpoint(command: BreakpointCommand) -> io::Result<()> {
+    match command {
+        BreakpointCommand::Add { pattern, request, response, at } => {
+            let matching = Match::from_pattern(&pattern).map_err(io::Error::other)?;
+            let mut rules = rules_get(&at)?;
+            // Neither said: at the request, as a rule in the file that says neither.
+            rules.breakpoints.push(Breakpoint { on: true, r#match: matching, request: request || !response, response });
+            rules_put(&at, &rules)?;
+            let n = rules.breakpoints.len() - 1;
+            print(&format!("breakpoints#{n}  on   {}\n", breakpoint_line(&rules.breakpoints[n])))
+        }
+        BreakpointCommand::List { at } => print(&rule_lines("breakpoints", rules_get(&at)?.breakpoints.iter().map(|rule| (rule.on, breakpoint_line(rule))), "no breakpoints")),
+        BreakpointCommand::Remove { n, at } => {
+            let mut rules = rules_get(&at)?;
+            if n >= rules.breakpoints.len() {
+                return Err(io::Error::other(format!("there is no breakpoints#{n}: `breakpoint list` shows the {} there are", rules.breakpoints.len())));
+            }
+            let removed = rules.breakpoints.remove(n);
+            rules_put(&at, &rules)?;
+            print(&format!("removed breakpoints#{n}  {}\n", breakpoint_line(&removed)))
+        }
+        BreakpointCommand::Held { json, control } => {
+            let reply = asked(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "list"}))?;
+            let held = reply["held"].as_array().cloned().unwrap_or_default();
+            if json {
+                let mut text = serde_json::to_string_pretty(&held).map_err(io::Error::other)?;
+                text.push('\n');
+                return print(&text);
+            }
+            match held.is_empty() {
+                true => print("nothing is held\n"),
+                false => print(&held.iter().map(|one| held_line(one) + "\n").collect::<String>()),
+            }
+        }
+        BreakpointCommand::Resume { id, edit, control } => {
+            let edit = match &edit {
+                None => serde_json::Value::Null,
+                Some(file) => {
+                    let (text, origin) = if file.as_os_str() == "-" {
+                        let mut text = String::new();
+                        io::Read::read_to_string(&mut io::stdin(), &mut text)?;
+                        (text, "standard input".to_string())
+                    } else {
+                        (std::fs::read_to_string(file).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.display())))?, file.display().to_string())
+                    };
+                    serde_json::from_str(&text).map_err(|e| io::Error::other(format!("{origin}: not JSON: {e}")))?
+                }
+            };
+            let edited = !edit.is_null();
+            asked(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "resume", "id": id, "edit": edit}))?;
+            print(&format!("resumed {id}{}\n", if edited { " with the edit" } else { "" }))
+        }
+        BreakpointCommand::Abort { id, control } => {
+            asked(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "abort", "id": id}))?;
+            print(&format!("aborted {id}\n"))
+        }
+    }
+}
+
+fn switch_line(name: &str, toggle: &Toggle) -> String {
+    match (toggle.on, toggle.r#match.len()) {
+        (false, _) => format!("{name} off\n"),
+        (true, 0) => format!("{name} on (every request)\n"),
+        (true, n) => format!("{name} on (requests that match one of {n} patterns; see `rules show`)\n"),
+    }
+}
+
+/// `rules edit`: the rule set in the user's editor; what is saved there is set.
+fn rules_edit(at: &RulesAt) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Named by the user, never guessed at: a command that waits in an editor nobody sees
+    // (a script, an agent) would wait for good.
+    let editor = ["VISUAL", "EDITOR"].iter().find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty())).ok_or_else(|| {
+        io::Error::other("no editor is named: set EDITOR (or VISUAL), e.g. `EDITOR=nano geist rules edit`; or write the rules to a file (`rules show`), change it and `rules set` it")
+    })?;
+    let before = rules_get(at)?;
+    let mut text = serde_json::to_string_pretty(&before.to_json()).map_err(io::Error::other)?;
+    text.push('\n');
+    // A copy of the user's own, in the temporary directory: rules may carry tokens.
+    let copy = std::env::temp_dir().join(format!("geist-rules-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&copy);
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&copy).and_then(|mut f| f.write_all(text.as_bytes()))?;
+    let kept = |why: String| io::Error::other(format!("{why}; your edit is kept in {}: fix it there and set it with `geist rules set {}`", copy.display(), copy.display()));
+    // `code -w`, `emacs -nw`: the first word is the program.
+    let mut words = editor.split_whitespace();
+    let status = std::process::Command::new(words.next().unwrap_or_default()).args(words).arg(&copy).status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            let _ = std::fs::remove_file(&copy);
+            return Err(io::Error::other(format!("the editor ({editor}) ended with {status}: nothing was set")));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&copy);
+            return Err(io::Error::other(format!("the editor ({editor}) could not be started ({e}): nothing was set")));
+        }
+    }
+    let edited = std::fs::read_to_string(&copy)?;
+    let after = rules_parse(&edited, "the edited rules").map_err(|e| kept(e.to_string()))?;
+    if after == before {
+        let _ = std::fs::remove_file(&copy);
+        return print("no change\n");
+    }
+    rules_put(at, &after).map_err(|e| kept(e.to_string()))?;
+    let _ = std::fs::remove_file(&copy);
+    print(&format!("rules set: {} switched on\n", after.switched_on()))
+}
+
+fn rules(command: RulesCommand) -> io::Result<()> {
+    match command {
+        RulesCommand::Show { at } => {
+            let mut text = serde_json::to_string_pretty(&rules_get(&at)?.to_json()).map_err(io::Error::other)?;
+            text.push('\n');
+            print(&text)
+        }
+        RulesCommand::Set { from, at } => {
+            let (text, origin) = if from.as_os_str() == "-" {
+                let mut text = String::new();
+                io::Read::read_to_string(&mut io::stdin(), &mut text)?;
+                (text, "standard input".to_string())
+            } else {
+                (std::fs::read_to_string(&from).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", from.display())))?, from.display().to_string())
+            };
+            let rules = rules_parse(&text, &origin)?;
+            rules_put(&at, &rules).map_err(|e| io::Error::new(e.kind(), format!("{origin}: {e}")))?;
+            print(&format!("rules set: {} switched on\n", rules.switched_on()))
+        }
+        RulesCommand::Edit { at } => rules_edit(&at),
+        RulesCommand::Block { command: BlockCommand::Add { pattern, drop, at } } => {
+            let matching = Match::from_pattern(&pattern).map_err(io::Error::other)?;
+            let mut rules = rules_get(&at)?;
+            rules.block.push(Block { on: true, r#match: matching, action: if drop { BlockAction::Drop } else { BlockAction::Forbidden } });
+            rules_put(&at, &rules)?;
+            let (n, rule) = (rules.block.len() - 1, &rules.block[rules.block.len() - 1]);
+            print(&format!("block#{n}  on   {}\n", block_line(rule)))
+        }
+        RulesCommand::Block { command: BlockCommand::List { at } } => {
+            print(&rule_lines("block", rules_get(&at)?.block.iter().map(|rule| (rule.on, block_line(rule))), "no block rules"))
+        }
+        RulesCommand::Block { command: BlockCommand::Remove { n, at } } => {
+            let mut rules = rules_get(&at)?;
+            let removed = remove_rule(&mut rules.block, n, "block", "block")?;
+            rules_put(&at, &rules)?;
+            print(&format!("removed block#{n}  {}\n", block_line(&removed)))
+        }
+        RulesCommand::MapLocal { command: MapLocalCommand::Add { pattern, path, status, content_type, at } } => {
+            let matching = Match::from_pattern(&pattern).map_err(io::Error::other)?;
+            // A rule outlives the directory this command was run in.
+            let path = std::path::absolute(&path)?;
+            let path = path.to_str().ok_or_else(|| io::Error::other(format!("the path {} is not text, and a rule file is", path.display())))?.to_string();
+            let mut rules = rules_get(&at)?;
+            rules.map_local.push(MapLocal { on: true, r#match: matching, path, status, content_type });
+            rules_put(&at, &rules)?;
+            let n = rules.map_local.len() - 1;
+            print(&format!("map_local#{n}  on   {}\n", map_local_line(&rules.map_local[n])))
+        }
+        RulesCommand::MapLocal { command: MapLocalCommand::List { at } } => {
+            print(&rule_lines("map_local", rules_get(&at)?.map_local.iter().map(|rule| (rule.on, map_local_line(rule))), "no map local rules"))
+        }
+        RulesCommand::MapLocal { command: MapLocalCommand::Remove { n, at } } => {
+            let mut rules = rules_get(&at)?;
+            let removed = remove_rule(&mut rules.map_local, n, "map_local", "map-local")?;
+            rules_put(&at, &rules)?;
+            print(&format!("removed map_local#{n}  {}\n", map_local_line(&removed)))
+        }
+        RulesCommand::MapRemote { command: MapRemoteCommand::Add { pattern, to, keep_host, at } } => {
+            let matching = Match::from_pattern(&pattern).map_err(io::Error::other)?;
+            let mut rules = rules_get(&at)?;
+            rules.map_remote.push(MapRemote { on: true, r#match: matching, to, keep_host });
+            rules_put(&at, &rules)?;
+            let n = rules.map_remote.len() - 1;
+            print(&format!("map_remote#{n}  on   {}\n", map_remote_line(&rules.map_remote[n])))
+        }
+        RulesCommand::MapRemote { command: MapRemoteCommand::List { at } } => {
+            print(&rule_lines("map_remote", rules_get(&at)?.map_remote.iter().map(|rule| (rule.on, map_remote_line(rule))), "no map remote rules"))
+        }
+        RulesCommand::MapRemote { command: MapRemoteCommand::Remove { n, at } } => {
+            let mut rules = rules_get(&at)?;
+            let removed = remove_rule(&mut rules.map_remote, n, "map_remote", "map-remote")?;
+            rules_put(&at, &rules)?;
+            print(&format!("removed map_remote#{n}  {}\n", map_remote_line(&removed)))
+        }
+        RulesCommand::Rewrite { command: RewriteCommand::Add { pattern, request, response, header, url, query, body, status, set, add, remove, replace, name, find, regex, value, at } } => {
+            let matching = Match::from_pattern(&pattern).map_err(io::Error::other)?;
+            let step = Step {
+                r#where: one_of(&[(request, "--request", Where::Request), (response, "--response", Where::Response)], "where the step works")?,
+                what: one_of(&[(header, "--header", What::Header), (url, "--url", What::Url), (query, "--query", What::Query), (body, "--body", What::Body), (status, "--status", What::Status)], "what the step works on")?,
+                op: one_of(&[(set, "--set", Op::Set), (add, "--add", Op::Add), (remove, "--remove", Op::Remove), (replace, "--replace", Op::Replace)], "what the step does")?,
+                name,
+                find,
+                regex,
+                value,
+            };
+            let mut rules = rules_get(&at)?;
+            rules.rewrite.push(Rewrite { on: true, r#match: matching, steps: vec![step] });
+            // The proxy (or, for a file, the check here) says what is wrong with a step.
+            rules_put(&at, &rules)?;
+            let n = rules.rewrite.len() - 1;
+            print(&format!("rewrite#{n}  on   {}\n", rewrite_line(&rules.rewrite[n])))
+        }
+        RulesCommand::Rewrite { command: RewriteCommand::List { at } } => {
+            print(&rule_lines("rewrite", rules_get(&at)?.rewrite.iter().map(|rule| (rule.on, rewrite_line(rule))), "no rewrite rules"))
+        }
+        RulesCommand::Rewrite { command: RewriteCommand::Remove { n, at } } => {
+            let mut rules = rules_get(&at)?;
+            let removed = remove_rule(&mut rules.rewrite, n, "rewrite", "rewrite")?;
+            rules_put(&at, &rules)?;
+            print(&format!("removed rewrite#{n}  {}\n", rewrite_line(&removed)))
+        }
+        RulesCommand::NoCaching { state, at } => {
+            let mut rules = rules_get(&at)?;
+            rules.no_caching.on = state == OnOff::On;
+            rules_put(&at, &rules)?;
+            print(&switch_line("no caching", &rules.no_caching))
+        }
+        RulesCommand::BlockCookies { state, at } => {
+            let mut rules = rules_get(&at)?;
+            rules.block_cookies.on = state == OnOff::On;
+            rules_put(&at, &rules)?;
+            print(&switch_line("block cookies", &rules.block_cookies))
+        }
+    }
 }
 
 /// What `show` puts after the line of an exchange that is marked: `★` for a bookmark, the
@@ -1084,6 +1816,87 @@ fn system_proxy_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// One cookie as `bridge cookies` lists it: `name=value`, then where it belongs and how.
+fn cookie_line(cookie: &serde_json::Value) -> String {
+    let text = |key: &str| cookie[key].as_str().unwrap_or_default();
+    let mut line = format!("{}={}  {}{}", text("name"), text("value"), text("domain"), text("path"));
+    for (key, label) in [("secure", "Secure"), ("httpOnly", "HttpOnly"), ("hostOnly", "host-only"), ("session", "session")] {
+        if cookie[key] == true {
+            line.push_str(&format!("  {label}"));
+        }
+    }
+    if let Some(same_site) = cookie["sameSite"].as_str().filter(|s| *s != "unspecified") {
+        line.push_str(&format!("  SameSite={same_site}"));
+    }
+    if let Some(site) = cookie["partitionKey"]["topLevelSite"].as_str() {
+        line.push_str(&format!("  partitioned for {site}"));
+    }
+    line
+}
+
+/// `bridge …`: the token is read from (and made in) the configuration directory; everything
+/// else is asked of the running proxy, which asks the extension.
+fn bridge_command(command: BridgeCommand) -> io::Result<()> {
+    match command {
+        BridgeCommand::Status(args) => print(&format!("{}\n", asked(&args.path(), &serde_json::json!({"cmd": "bridge", "op": "status"}))?)),
+        BridgeCommand::Token { new, ca, control } => {
+            let dir = ca.path();
+            let token = match new {
+                false => bridge::load_or_create_token(&dir)?,
+                // A proxy that is running replaces it itself, and lets go of the extension
+                // that had the old one. One that is not there has nothing to let go of.
+                true => match control::request_json(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "new-token"})) {
+                    Ok(reply) if reply["ok"] == true => bridge::load_or_create_token(&dir)?,
+                    _ => bridge::new_token(&dir)?,
+                },
+            };
+            if new {
+                eprintln!("a new token: paste it into the extension's options again (the old one no longer pairs)");
+            }
+            print_exact(&format!("{token}\n"))
+        }
+        BridgeCommand::Cookies { url, header, control } => {
+            let reply = asked(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "cookies", "url": url}))?;
+            if header {
+                return print(&format!("{}\n", reply["header"].as_str().unwrap_or_default()));
+            }
+            let mut out = String::new();
+            for cookie in reply["cookies"].as_array().into_iter().flatten() {
+                out.push_str(&cookie_line(cookie));
+                out.push('\n');
+            }
+            for left in reply["left_out"].as_array().into_iter().flatten() {
+                let text = |key: &str| left[key].as_str().unwrap_or_default();
+                out.push_str(&format!("not sent: {}  {}{}  ({})\n", text("name"), text("domain"), text("path"), text("why")));
+            }
+            if let Some(note) = reply["note"].as_str() {
+                out.push_str(&format!("note: {note}\n"));
+            }
+            if out.is_empty() {
+                out.push_str("Chrome holds no cookies for this URL\n");
+            }
+            print(&out)
+        }
+        BridgeCommand::Proxy { state, hosts, control } => {
+            if let Some(bad) = hosts.iter().find(|host| !bridge::is_host_pattern(host)) {
+                return Err(io::Error::other(format!("--host {bad:?} is not a host name: write shop.example.com or *.example.com")));
+            }
+            let reply = asked(&control.path(), &serde_json::json!({"cmd": "bridge", "op": "proxy", "on": state == OnOff::On, "hosts": hosts}))?;
+            let proxy = &reply["proxy"];
+            let said = match (proxy["on"] == true, proxy["server"].as_str(), proxy["restored"].as_bool()) {
+                (true, server, _) => {
+                    let only: Vec<&str> = proxy["hosts"].as_array().into_iter().flatten().filter_map(|host| host.as_str()).collect();
+                    let scope = if only.is_empty() { "every site".to_string() } else { format!("only {}", only.join(", ")) };
+                    format!("Chrome is sent through the proxy at {} ({scope})", server.unwrap_or("its HTTP port"))
+                }
+                (false, _, Some(false)) => "Chrome is not going through the proxy, but its proxy setting is not what it was before: something else changed it meanwhile".to_string(),
+                (false, ..) => "Chrome is not going through the proxy: its proxy setting is what it was before".to_string(),
+            };
+            print(&format!("{said}\n"))
+        }
+    }
+}
+
 /// Asks the proxy to stop and returns when it says it has.
 fn stop(args: &ControlArgs) -> io::Result<()> {
     // Answered when the proxy has stopped: connections ended, what was in flight written.
@@ -1193,6 +2006,18 @@ fn exchange_line(index_line: &str) -> Option<String> {
     match text("kind").as_str() {
         "tunnel" => return Some(format!("{:>6}  tunnel  {}  {}  {} ms", number("seq"), text("host"), text("reason"), number("ms"))),
         "recording" => return Some(format!("        recording {}", if entry.get("on").and_then(|on| on.as_bool()) == Some(true) { "on" } else { "off: what begins from here on is not recorded" })),
+        // A hold is said when it begins, so that somebody answers it, and when it ends.
+        "breakpoint" => {
+            let (id, seq, phase) = (number("id"), number("seq"), text("phase"));
+            return Some(match text("event").as_str() {
+                "hit" => format!("        breakpoint {id}: exchange {seq} is held at its {phase} (`geist breakpoint held`, then `resume {id}` or `abort {id}`)"),
+                "resumed" => format!("        breakpoint {id}: exchange {seq} went on as it was"),
+                "edited" => format!("        breakpoint {id}: exchange {seq} went on, edited"),
+                "aborted" => format!("        breakpoint {id}: exchange {seq} was aborted at its {phase}"),
+                "timeout" => format!("        breakpoint {id}: exchange {seq} went on as it was: nobody answered in time"),
+                other => format!("        breakpoint {id}: exchange {seq}: {other}"),
+            });
+        }
         // An exchange is printed once, when it has ended; a connection is not an exchange.
         "begin" | "conn" | "ws" => return None,
         _ => {}
@@ -1205,6 +2030,7 @@ fn exchange_line(index_line: &str) -> Option<String> {
     if entry.get("incomplete").is_some() {
         line.push_str("  incomplete");
     }
+    line.push_str(&rules_suffix(&entry));
     if let Some(error) = entry.get("err").and_then(|v| v.as_str()) {
         line.push_str("  error: ");
         line.push_str(error);
@@ -1257,6 +2083,9 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         limits: Limits { max_connections: args.max_connections, ..Limits::default() },
         local_targets: if args.allow_local_targets { LocalTargets::Always } else { LocalTargets::FromLoopbackOnly },
         api: args.api.map(api_addr),
+        bridge: args.bridge.map(|port| bridge::Options::at(api_addr(port))),
+        rules: args.rules.clone(),
+        breakpoint_timeout: Some(Duration::from_secs(args.breakpoint_timeout)),
     };
     if let Some(warning) = network_warning(&network, args.allow_local_targets) {
         eprintln!("{warning}");
@@ -1285,6 +2114,9 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         if let Some(api) = running.api_addr() {
             say!("data api     http://{api}");
         }
+        if let Some(bridge) = running.bridge_addr() {
+            say!("bridge       ws://{bridge} for the Chrome extension (its token: `geist bridge token`)");
+        }
         // `mirror`, `profile:NAME` or `plain`, and the upstream proxy after it.
         let upstream = running.upstream_label();
         match upstream.strip_prefix("mirror") {
@@ -1293,6 +2125,11 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         }
         // Whether clients trust it is theirs to arrange: `geist ca install`.
         say!("ca           {} ({})", args.ca.path().join("ca.pem").display(), running.ca().common_name());
+        // Said when there is something to say: a proxy that changes traffic says so.
+        let on = running.rules().switched_on();
+        if on > 0 || args.rules.is_some() {
+            say!("rules        {} ({on} switched on)", running.rules_file().display());
+        }
 
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         // A terminal that is closed or an SSH session that drops hangs up, and ctrl-\ quits:
@@ -1418,6 +2255,39 @@ mod tests {
             _ => panic!("`api a b` is not an `api`"),
         }
         assert!(Cli::try_parse_from(["geist", "api"]).is_err());
+    }
+
+    #[test]
+    fn the_bridge_is_off_unless_asked_for_and_on_port_7778_unless_told() {
+        let run = |args: &[&str]| match Cli::try_parse_from([&["geist", "run"], args].concat()).map(|cli| cli.command) {
+            Ok(Some(Command::Run(args))) => args.bridge,
+            _ => panic!("{args:?} is not a `run`"),
+        };
+        assert_eq!(run(&[]), None);
+        assert_eq!(run(&["--bridge"]), Some(7778));
+        assert_eq!(run(&["--bridge", "7790", "--api"]), Some(7790));
+        // A port, never an address: there is no way to name another interface.
+        assert!(Cli::try_parse_from(["geist", "run", "--bridge", "0.0.0.0:7778"]).is_err());
+        let bridge = |args: &[&str]| match Cli::try_parse_from([&["geist", "bridge"], args].concat()).map(|cli| cli.command) {
+            Ok(Some(Command::Bridge { command })) => command,
+            _ => panic!("{args:?} is not a `bridge`"),
+        };
+        assert!(matches!(bridge(&["status"]), BridgeCommand::Status(_)));
+        assert!(matches!(bridge(&["token"]), BridgeCommand::Token { new: false, .. }));
+        assert!(matches!(bridge(&["token", "--new"]), BridgeCommand::Token { new: true, .. }));
+        assert!(matches!(bridge(&["cookies", "https://shop.test/"]), BridgeCommand::Cookies { header: false, .. }));
+        match bridge(&["proxy", "on", "--host", "shop.test", "--host", "*.cdn.test"]) {
+            BridgeCommand::Proxy { state, hosts, .. } => assert!(state == OnOff::On && hosts == ["shop.test", "*.cdn.test"]),
+            _ => panic!("not a `bridge proxy`"),
+        }
+        assert!(matches!(bridge(&["proxy", "off"]), BridgeCommand::Proxy { state: OnOff::Off, .. }));
+        // No way to have Chrome fetch from the command line's side of the network: `fetch`
+        // is the window's, over the control socket.
+        assert!(Cli::try_parse_from(["geist", "bridge", "fetch", "https://shop.test/"]).is_err());
+        assert_eq!(
+            cookie_line(&serde_json::json!({"name": "sid", "value": "1", "domain": "shop.test", "path": "/", "secure": true, "httpOnly": true, "sameSite": "lax", "partitionKey": {"topLevelSite": "https://shop.test"}})),
+            "sid=1  shop.test/  Secure  HttpOnly  SameSite=lax  partitioned for https://shop.test"
+        );
     }
 
     #[test]

@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Geist",
+  "version": "0.1.0",
+  "description": "Sends this Chrome profile through Geist on this machine, and lets the proxy's Compose tab use Chrome's cookies and send requests through Chrome.",
+  "minimum_chrome_version": "120",
+  "permissions": ["proxy", "cookies", "storage", "declarativeNetRequestWithHostAccess"],
+  "optional_host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "service_worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Geist",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/off-16.png",
+      "32": "icons/off-32.png",
+      "48": "icons/off-48.png",
+      "128": "icons/off-128.png"
+    }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/on-16.png",
+    "32": "icons/on-32.png",
+    "48": "icons/on-48.png",
+    "128": "icons/on-128.png"
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self'; object-src 'self'; style-src 'self'; img-src 'self'; connect-src ws://127.0.0.1:* http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  }
+}

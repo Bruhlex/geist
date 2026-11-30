@@ -1,6 +1,7 @@
 //! The core of Geist: everything but the interface.
 
 pub mod api;
+pub mod bridge;
 pub mod ca;
 pub mod caserve;
 mod connstore;
@@ -15,6 +16,7 @@ mod mirror;
 pub mod process;
 pub mod render;
 pub mod replay;
+pub mod rules;
 pub mod session;
 mod socks5;
 pub mod sysproxy;
@@ -129,14 +131,36 @@ pub struct Config {
     /// The Data API: a read-only HTTP interface to this run's session, see [`api`]. `None`
     /// for none. The address must be a loopback one; any other is refused at start.
     pub api: Option<SocketAddr>,
+    /// The bridge to the Chrome extension: a WebSocket on a port of its own, see
+    /// [`bridge`]. `None` for none. The address must be a loopback one; any other is
+    /// refused at start.
+    pub bridge: Option<bridge::Options>,
+    /// The rule file ([`rules::file`]): read at the start, written when rules are set.
+    /// `None`: `rules.json` in the configuration directory ([`Config::ca_dir`]). A file
+    /// that is not there is no rules; one that cannot be read as rules stops the start.
+    pub rules: Option<PathBuf>,
+    /// How long a breakpoint holds an exchange nobody answers before it goes on as it is.
+    /// `None`: [`rules::BREAKPOINT_TIMEOUT`].
+    pub breakpoint_timeout: Option<Duration>,
 }
 
 pub struct Proxy;
 
 impl Proxy {
     /// Binds the listeners, opens the session and starts serving. Must be called from
-    /// inside a tokio runtime.
+    /// inside a tokio runtime. The rules are those of [`Config::rules`], or of `rules.json`
+    /// in the configuration directory, when there is one.
     pub async fn start(cfg: Config) -> io::Result<RunningProxy> {
+        // The rules first of all: with a rule that cannot be applied the proxy does not
+        // start, rather than run without a rule somebody relies on.
+        let rules_file = cfg.rules.clone().unwrap_or_else(|| cfg.ca_dir.join(rules::file::FILE_NAME));
+        let active = match rules::Rules::load(&rules_file) {
+            Ok(found) => rules::Active::compile(found).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", rules_file.display()))),
+            // No file is no rules; it is written when rules are set.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(rules::Active::default()),
+            Err(e) => Err(e),
+        }
+        .map_err(|e| io::Error::new(e.kind(), format!("the rule file cannot be used ({e}); the proxy does not start with rules it cannot apply")))?;
         // Everything that can be wrong with the configuration first: a start that fails
         // leaves no empty session behind.
         // The proxy dials through the upstream proxy itself as well (ALPN probe, tunnels,
@@ -144,6 +168,9 @@ impl Proxy {
         // found out one failed tunnel at a time.
         if let Some(addr) = cfg.api {
             api::check_loopback(addr)?;
+        }
+        if let Some(options) = &cfg.bridge {
+            bridge::check_loopback(options.addr)?;
         }
         if let Some(url) = &cfg.upstream.proxy {
             tls::check_upstream_proxy(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -161,6 +188,18 @@ impl Proxy {
         };
         let socks_addr = socks.as_ref().map(|l| l.local_addr()).transpose()?;
         let api = cfg.api.map(api::bind).transpose()?;
+        // The bridge's port, and the token an extension pairs with: made now when there is
+        // none, so that it can be read out and pasted before the first exchange.
+        let bridge = match cfg.bridge {
+            Some(options) => {
+                let listener = bridge::bind(&options).await?;
+                let token = bridge::load_or_create_token(&cfg.ca_dir)?;
+                let bridge = bridge::Bridge::new(&listener, options, &cfg.ca_dir, http_addr, token)?;
+                Some((listener, Arc::new(bridge)))
+            }
+            None => None,
+        };
+        let (bridge_listener, bridge) = bridge.unzip();
         let control = match &cfg.control {
             Control::Off => None,
             Control::PerPort => Some(control::default_control_path(http_addr.port())),
@@ -200,6 +239,7 @@ impl Proxy {
         };
 
         let alpn = upstream.alpn();
+        let holds = rules::Holds::new(session.clone(), cfg.breakpoint_timeout.unwrap_or(rules::BREAKPOINT_TIMEOUT));
         let shared = Arc::new(Shared {
             session,
             upstream,
@@ -222,6 +262,11 @@ impl Proxy {
             stopped: tokio::sync::watch::channel(false).0,
             stopping: tokio::sync::Mutex::new(()),
             api: std::sync::Mutex::new(None),
+            rules: std::sync::RwLock::new(Arc::new(active)),
+            rules_file,
+            rules_setting: std::sync::Mutex::new(()),
+            holds,
+            bridge,
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {
@@ -235,6 +280,9 @@ impl Proxy {
             None => None,
         };
         listener::spawn_listeners(http, socks, shared.clone());
+        if let Some(listener) = bridge_listener {
+            bridge::spawn(listener, shared.clone());
+        }
         if let Some(listener) = control_listener {
             control::spawn(listener, shared.clone());
         }
@@ -257,6 +305,10 @@ pub(crate) async fn shutdown_then(shared: &Arc<Shared>, last: impl Future<Output
     if *shared.stopped.borrow() {
         return last.await;
     }
+    // What breakpoints hold goes on as it is, and nothing is held from here on: said
+    // first, so that the index has the end of every hold. Nothing waits for a held
+    // exchange — the tasks are ended below, held or not.
+    shared.holds.release_all();
     shared.tasks.shutdown().await;
     let api = shared.api.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(api) = api {
@@ -287,6 +339,11 @@ impl RunningProxy {
     /// Where the Data API listens, when it was asked for.
     pub fn api_addr(&self) -> Option<SocketAddr> {
         self.api_addr
+    }
+
+    /// Where the bridge to the Chrome extension listens, when it was asked for.
+    pub fn bridge_addr(&self) -> Option<SocketAddr> {
+        self.shared.bridge.as_ref().map(|bridge| bridge.addr())
     }
 
     pub fn session(&self) -> &Arc<Session> {
@@ -321,6 +378,41 @@ impl RunningProxy {
     /// the client that sent it. Returns the new exchanges' numbers once the last has begun.
     pub async fn repeat(&self, seq: u64, count: u32, concurrency: u32, delay: Duration) -> io::Result<Vec<u64>> {
         replay::repeat(&self.shared, seq, count, concurrency, delay).await
+    }
+
+    /// The rule set in force.
+    pub fn rules(&self) -> rules::Rules {
+        self.shared.rules().rules().clone()
+    }
+
+    /// Replaces the rule set: every rule is checked first, and when one is wrong nothing
+    /// changes and the error names it. Otherwise the rule file is written and the new set
+    /// is in force for every request that begins from now on; one in flight finishes under
+    /// the rules it began with.
+    pub fn set_rules(&self, rules: rules::Rules) -> Result<(), String> {
+        self.shared.set_rules(rules)
+    }
+
+    /// The exchanges that breakpoints hold now, the one held longest first.
+    pub fn held(&self) -> Vec<rules::Held> {
+        self.shared.holds.list()
+    }
+
+    /// Lets held exchange `id` go on, with `edit` when one is given. The error says why
+    /// not: nothing is held under that id, or the edit cannot be made (the exchange then
+    /// stays held).
+    pub fn resume_held(&self, id: u64, edit: Option<rules::Edit>) -> Result<(), String> {
+        self.shared.holds.resume_checked(id, edit)
+    }
+
+    /// Ends held exchange `id`. False when nothing is held under that id.
+    pub fn abort_held(&self, id: u64) -> bool {
+        self.shared.holds.abort(id)
+    }
+
+    /// Where the rule set is kept.
+    pub fn rules_file(&self) -> &Path {
+        &self.shared.rules_file
     }
 
     /// Returns once the proxy has stopped, whoever stopped it (`stop`, or the `stop`

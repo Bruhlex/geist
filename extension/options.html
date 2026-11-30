@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Geist: options</title>
+  <link rel="stylesheet" href="pages.css">
+</head>
+<body class="options">
+  <h1>Geist</h1>
+
+  <section>
+    <h2>Pairing</h2>
+    <p>The proxy shows a token (Menu, Chrome extension…, Copy token; or <code>geist bridge token</code>). Paste it here once. It stays in this Chrome profile and is never sent anywhere, not even to the proxy: the two prove to each other that they have it.</p>
+    <label>Token <input id="token" type="password" autocomplete="off" spellcheck="false" size="70"></label>
+    <label>Bridge port on 127.0.0.1 <input id="port" type="number" min="1" max="65535" value="7778"></label>
+    <label>Proxy address, until the proxy has said its own <input id="server" type="text" value="127.0.0.1:8888" spellcheck="false"></label>
+  </section>
+
+  <section>
+    <h2>Hosts</h2>
+    <p>One per line: <code>shop.example.com</code>, or <code>*.example.com</code> for everything below a name.</p>
+    <textarea id="hosts" rows="8" cols="50" spellcheck="false"></textarea>
+    <label class="choice"><input id="only-hosts" type="checkbox"> Send only these hosts through the proxy (the popup's switch starts with this)</label>
+    <label class="choice"><input id="narrow" type="checkbox"> Give the extension access to these hosts only, not to every site</label>
+    <p class="hint">Access is what reading cookies and sending requests through Chrome need. Chrome asks you to confirm it when you save.</p>
+  </section>
+
+  <div class="row">
+    <button id="save" class="primary" type="button">Save</button>
+    <span id="said"></span>
+  </div>
+  <script type="module" src="options.js"></script>
+</body>
+</html>
