@@ -5272,6 +5272,7 @@ dependencies = [
  "httparse",
  "libc",
  "rcgen",
+ "regex",
  "rustls",
  "serde",
  "serde_json",

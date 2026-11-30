@@ -443,6 +443,72 @@ async fn a_client_that_overruns_our_windows_is_stopped() {
     }
 }
 
+/// A body nobody takes for a while (its exchange is held at a breakpoint) fills its own
+/// stream's window and none of the connection's: other streams go on. Nothing is given
+/// back twice once the parked bodies are taken after all.
+#[tokio::test]
+async fn a_parked_body_is_not_counted_against_the_connections_window() {
+    let (mut c, mut s) = connected(8, &[]).await;
+    let chunk = vec![0u8; 16_384];
+    let per_stream = (RECV_STREAM_WINDOW / 16_384) as usize * 16_384;
+    // Four streams, each filled to its window: without parking, that is the whole
+    // connection's window (see `a_client_that_overruns_our_windows_is_stopped`).
+    let mut parked = Vec::new();
+    for (nth, stream) in [1, 3, 5, 7].into_iter().enumerate() {
+        c.request(stream, &POST, false).await;
+        let mut request = s.next().await;
+        // One of them was parked with its body already there, the others before it came.
+        if nth > 0 {
+            request.body.park(true);
+        }
+        for _ in 0..per_stream / 16_384 {
+            c.send(Frame::Data { stream, data: Bytes::from(chunk.clone()), end_stream: false, padding: 0 }).await;
+        }
+        if nth == 0 {
+            // The server has it all before it is parked: a PING comes back after the DATA.
+            c.send(Frame::Ping { ack: false, opaque: [9; 8] }).await;
+            while c.expect().await != (Frame::Ping { ack: true, opaque: [9; 8] }) {}
+            request.body.park(true);
+        }
+        parked.push(request);
+    }
+    // A fifth stream sends a whole stream window more, and is read: the connection lives.
+    c.request(9, &POST, false).await;
+    let mut ninth = s.next().await;
+    for _ in 0..per_stream / 16_384 {
+        c.send(Frame::Data { stream: 9, data: Bytes::from(chunk.clone()), end_stream: false, padding: 0 }).await;
+    }
+    c.send(Frame::Data { stream: 9, data: Bytes::new(), end_stream: true, padding: 0 }).await;
+    let mut got = 0;
+    while let Some(piece) = ninth.body.data().await {
+        got += piece.expect("the connection was ended: the parked bodies were counted against it").len();
+    }
+    assert_eq!(got, per_stream);
+    // The parked bodies are whole, and taking them gives nothing back a second time.
+    for request in &mut parked {
+        request.body.park(false);
+    }
+    for (stream, request) in [1, 3, 5, 7].into_iter().zip(&mut parked) {
+        c.send(Frame::Data { stream, data: Bytes::new(), end_stream: true, padding: 0 }).await;
+        let mut got = 0;
+        while let Some(piece) = request.body.data().await {
+            got += piece.unwrap().len();
+        }
+        assert_eq!(got, per_stream, "stream {stream}");
+    }
+    c.send(Frame::Ping { ack: false, opaque: [1; 8] }).await;
+    let mut given_back: u64 = 0;
+    loop {
+        match c.expect().await {
+            Frame::WindowUpdate { stream: 0, increment } => given_back += u64::from(increment),
+            Frame::Ping { ack: true, opaque } if opaque == [1; 8] => break,
+            _ => {}
+        }
+    }
+    let sent = 5 * per_stream as u64;
+    assert!(given_back <= sent && sent - given_back < u64::from(RECV_CONN_WINDOW / 2), "{given_back} bytes of connection window given back for {sent} sent");
+}
+
 #[tokio::test]
 async fn padding_and_data_nobody_reads_are_given_back_to_the_connection_window() {
     let (mut c, mut s) = connected(8, &[]).await;

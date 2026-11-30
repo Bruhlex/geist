@@ -8,6 +8,25 @@
 //! - `{"cmd":"record","on":true|false}` → recording is switched on or off
 //!   ([`crate::session::Session::set_recording`]), then `{"ok":true,"recording":true|false}`;
 //!   without an `on` that is `true` or `false`, `{"ok":false,"error":"…"}` and nothing changes
+//! - `{"cmd":"rules","op":"get"}` → `{"ok":true,"rules":{…}}`: the rule set in force
+//!   ([`crate::rules`]), as the rule file has it, every field written out
+//! - `{"cmd":"rules","op":"set","rules":{…}}` → every rule is checked, the set replaces the
+//!   one in force for every request that begins from then on and is written to the rule
+//!   file, then `{"ok":true}`; when a rule is wrong (or the file cannot be written),
+//!   `{"ok":false,"error":"rewrite#1: …"}` naming it, and the old rules stay in force
+//! - `{"cmd":"breakpoints","op":"list"}` → `{"ok":true,"held":[{"id":7,"seq":12,"phase":"request"|"response","since":"…","head":{…},"body_b64":"…"|null,"body_too_large":false,…}]}`:
+//!   the exchanges that breakpoints hold now ([`crate::rules::hold`]), the one held longest
+//!   first. `head` is what can be changed — `{"method","url","headers"}` at the request,
+//!   `{"status","headers"}` at the response — and `body_b64` the body, when it was read
+//!   whole (without its content coding when `body_decoded_from` names one; `null` and
+//!   `body_too_large` when it is larger than is held). Beside them: `rule`, the
+//!   breakpoint, and `method` and `url`, the request the exchange is
+//! - `{"cmd":"breakpoints","op":"resume","id":7,"edit":null|{"method","url","status","headers":[["n","v"]],"body_b64"}}`
+//!   → the exchange goes on, as it is or with what the edit names (every field of it may
+//!   be left out), then `{"ok":true}`; `{"ok":false,"error":"…"}` when nothing is held
+//!   under that id, or the edit cannot be made — the exchange then stays held
+//! - `{"cmd":"breakpoints","op":"abort","id":7}` → the exchange ends where it is held
+//!   (nothing is sent to the site, or nothing to the client), then `{"ok":true}`
 //! - `{"cmd":"repeat","seq":12,"count":1,"concurrency":1,"delay_ms":0}` → the request of
 //!   exchange 12 is sent again ([`crate::replay`]), then `{"ok":true,"seqs":[…]}`: the new
 //!   exchanges' numbers, once the last of them has begun (`count`, `concurrency` and
@@ -127,6 +146,8 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
                 }
                 None => json!({"ok": false, "error": "record: \"on\" must be true or false"}),
             },
+            Some("rules") => rules(&shared, &asked),
+            Some("breakpoints") => breakpoints(&shared, &asked),
             Some("repeat") => crate::replay::control_repeat(&shared, &asked).await,
             Some("compose") => crate::replay::control_compose(&shared, &asked).await,
             Some("stop") => {
@@ -164,6 +185,49 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
         if write.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
             return;
         }
+    }
+}
+
+/// `{"cmd":"rules","op":"get"}` and `{"cmd":"rules","op":"set","rules":{…}}`.
+fn rules(shared: &Shared, asked: &Value) -> Value {
+    let refused = |error: String| json!({"ok": false, "error": error});
+    match asked.get("op").and_then(|op| op.as_str()) {
+        Some("get") => json!({"ok": true, "rules": shared.rules().rules().to_json()}),
+        Some("set") => {
+            let Some(given) = asked.get("rules") else {
+                return refused("rules: \"set\" needs \"rules\": the whole rule set, as the rule file has it".to_string());
+            };
+            match crate::rules::Rules::from_json(given).and_then(|rules| shared.set_rules(rules)) {
+                Ok(()) => json!({"ok": true}),
+                Err(error) => refused(error),
+            }
+        }
+        _ => refused("rules: \"op\" must be \"get\" or \"set\"".to_string()),
+    }
+}
+
+/// `{"cmd":"breakpoints","op":"list"|"resume"|"abort",…}`.
+fn breakpoints(shared: &Shared, asked: &Value) -> Value {
+    let refused = |error: String| json!({"ok": false, "error": error});
+    let id = || asked.get("id").and_then(|id| id.as_u64()).ok_or_else(|| "breakpoints: \"id\" must be the number of a held exchange, as `list` shows it".to_string());
+    match asked.get("op").and_then(|op| op.as_str()) {
+        Some("list") => json!({"ok": true, "held": shared.holds.list().iter().map(|held| held.to_json()).collect::<Vec<_>>()}),
+        Some("resume") => {
+            let edit = match asked.get("edit") {
+                None | Some(Value::Null) => Ok(None),
+                Some(edit) => crate::rules::Edit::from_json(edit).map(Some),
+            };
+            match id().and_then(|id| Ok((id, edit?))).and_then(|(id, edit)| shared.holds.resume_checked(id, edit)) {
+                Ok(()) => json!({"ok": true}),
+                Err(error) => refused(format!("breakpoints: {error}")),
+            }
+        }
+        Some("abort") => match id() {
+            Ok(id) if shared.holds.abort(id) => json!({"ok": true}),
+            Ok(id) => refused(format!("breakpoints: nothing is held under id {id}: it was resumed or aborted already, its time ran out, or its client went away")),
+            Err(error) => refused(error),
+        },
+        _ => refused("breakpoints: \"op\" must be \"list\", \"resume\" or \"abort\"".to_string()),
     }
 }
 
