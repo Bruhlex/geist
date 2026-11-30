@@ -12,10 +12,13 @@
 //! The flags of the toolkit come on top: `--scene NAME --snap out.png` renders a canned
 //! session without a window (`--list-scenes` names them).
 
+mod actions;
+mod compose;
 mod demo;
 mod detail;
 mod feed;
 mod list;
+mod menu;
 mod model;
 #[cfg(test)]
 mod model_tests;
@@ -93,8 +96,9 @@ impl Args {
 
 static ARGS: OnceLock<Args> = OnceLock::new();
 
-/// A proxy of the window's own, with the defaults of `geist run`.
-fn own_proxy(args: &Args, waker: Waker) -> io::Result<WinState> {
+/// A proxy of the window's own, with the defaults of `geist run`, and the runtime it
+/// runs on.
+fn start_proxy(args: &Args) -> io::Result<(geist_core::RunningProxy, tokio::runtime::Runtime)> {
     let listen = args.listen.unwrap_or_else(|| DEFAULT_HTTP.parse().expect("the default address"));
     let cfg = Config {
         listen,
@@ -114,7 +118,30 @@ fn own_proxy(args: &Args, waker: Waker) -> io::Result<WinState> {
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let running = runtime.block_on(Proxy::start(cfg))?;
+    Ok((running, runtime))
+}
+
+fn own_proxy(args: &Args, waker: Waker) -> io::Result<WinState> {
+    let (running, runtime) = start_proxy(args)?;
     WinState::own(running, runtime, move || waker())
+}
+
+/// Where the proxy's control socket is, by the arguments.
+fn control_path(args: &Args) -> PathBuf {
+    let port = args.listen.map_or(8888, |listen| listen.port());
+    args.control.clone().unwrap_or_else(|| control::default_control_path(port))
+}
+
+/// A proxy for a window that has none and is asked to send something: the one that is
+/// running, else one of the window's own. Called on a worker thread.
+fn launch(args: &Args) -> io::Result<actions::Launched> {
+    // A session directory was asked for, not a proxy: the usual port and socket.
+    let args = Args { session: None, ..args.clone() };
+    let control = control_path(&args);
+    if control::request(&control, "status").is_ok() {
+        return Ok(actions::Launched::Attached(control));
+    }
+    start_proxy(&args).map(|(running, runtime)| actions::Launched::Own(running, runtime))
 }
 
 /// What the window opens with.
@@ -122,8 +149,7 @@ fn open(args: &Args, waker: Waker) -> WinState {
     if let Some(dir) = &args.session {
         return WinState::of_session(dir).unwrap_or_else(|e| WinState::failed(e.to_string()));
     }
-    let port = args.listen.map_or(8888, |listen| listen.port());
-    let control = args.control.clone().unwrap_or_else(|| control::default_control_path(port));
+    let control = control_path(args);
     // A proxy that answers there is followed; only when none does is one started.
     if control::request(&control, "status").is_ok() {
         let wake = waker.clone();
@@ -137,9 +163,13 @@ fn setup(s: &mut WinState, waker: Waker) {
     if rune::is_headless() {
         return;
     }
-    *s = open(ARGS.get().unwrap_or(&Args::default()), waker.clone());
-    // A page that is made on a worker wakes the window when it is there.
-    s.detail.set_waker(waker);
+    let args = ARGS.get().cloned().unwrap_or_default();
+    *s = open(&args, waker.clone());
+    // What is saved, what was sent, and the drafts that were open when the window closed.
+    s.compose = compose::Compose::load(&default_config_dir(), Some(waker.clone()));
+    // Whatever works on another thread wakes the window when it is through.
+    s.set_waker(waker);
+    s.launcher = Some(std::sync::Arc::new(move || launch(&args)));
 }
 
 fn main() {

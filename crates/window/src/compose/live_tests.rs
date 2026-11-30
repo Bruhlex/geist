@@ -1,0 +1,425 @@
+//! Sending from the window, against a proxy started here and a site that listens on
+//! loopback: nothing leaves the machine, and nothing is kept outside a temporary directory.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use geist_core::upstream::UpstreamConfig;
+use geist_core::{Config, Control, Limits, LocalTargets, Probe, Proxy, RunningProxy, marks};
+
+use super::draft::{Body, Field, Identity};
+use super::store::History;
+use super::{Answer, AnswerState};
+use crate::actions::Launched;
+use crate::detail::Loaded;
+use crate::viewers::Content;
+use crate::window::{Origin, RunState, Screen, Tab, WinState};
+
+/// A site on loopback: it keeps the head and the body of every request it gets, in the
+/// order they arrive, and answers each with a small JSON body that says its path.
+struct Site {
+    addr: SocketAddr,
+    seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+}
+
+impl Site {
+    fn start() -> Site {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut head = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        head.push_str(&line);
+                    }
+                    let length = head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|n| n.trim().parse::<usize>().ok())).unwrap_or(0);
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                    log.lock().unwrap().push((head, body));
+                    let answer = format!("{{\"ok\":true,\"path\":\"{path}\"}}");
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+                });
+            }
+        });
+        Site { addr, seen }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    fn heads(&self) -> Vec<String> {
+        self.seen.lock().unwrap().iter().map(|(head, _)| head.clone()).collect()
+    }
+}
+
+fn config(dir: &Path) -> Config {
+    Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        socks: None,
+        ca_dir: dir.join("ca"),
+        session_dir: dir.join("session"),
+        upstream: UpstreamConfig::default(),
+        passthrough: Vec::new(),
+        focus: Vec::new(),
+        probe: Probe::Off,
+        control: Control::At(dir.join("c.sock")),
+        limits: Limits::default(),
+        local_targets: LocalTargets::default(),
+        api: None,
+    }
+}
+
+/// A proxy on loopback and the window attached to it; the window's files in `tmp`.
+struct Bench {
+    tmp: tempfile::TempDir,
+    runtime: tokio::runtime::Runtime,
+    running: RunningProxy,
+    site: Site,
+    s: WinState,
+}
+
+fn bench() -> Bench {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let running = runtime.block_on(Proxy::start(config(tmp.path()))).unwrap();
+    let mut s = WinState::attached(&tmp.path().join("c.sock"), || {}).unwrap();
+    s.compose.dir = Some(tmp.path().join("config"));
+    Bench { tmp, runtime, running, site: Site::start(), s }
+}
+
+/// Takes what the feed and the workers have, as the window does at the start of a frame,
+/// until `done`.
+fn pump_until(s: &mut WinState, what: &str, done: impl Fn(&WinState) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done(s) {
+        s.pump();
+        assert!(Instant::now() < deadline, "waited in vain for {what}: answer {:?}, notice {:?}, status {:?}, selected {:?}", answer(s), s.compose.notice, s.status.error, s.selection());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn answer(s: &WinState) -> Option<&Answer> {
+    s.compose.current().and_then(|open| open.answer.as_ref())
+}
+
+fn begun(s: &WinState) -> Option<u64> {
+    match answer(s)?.state {
+        AnswerState::Begun(seq) => Some(seq),
+        _ => None,
+    }
+}
+
+fn ended(s: &WinState, seq: u64) -> bool {
+    s.model.entry(seq).is_some_and(|entry| !entry.in_flight)
+}
+
+fn line(s: &WinState) -> (String, bool) {
+    s.answer_line(s.compose.current().unwrap()).unwrap()
+}
+
+/// A GET of `url` in a new draft, sent and waited for. Returns the exchange it made.
+fn get(s: &mut WinState, url: &str) -> u64 {
+    let open = s.compose.new_draft();
+    open.draft.set_url(url);
+    open.draft.headers = vec![Field::new("X-Demo", "1"), Field::new("accept", "*/*")];
+    open.refresh();
+    s.send_draft();
+    pump_until(s, "the answer", |s| begun(s).is_some_and(|seq| ended(s, seq)));
+    begun(s).unwrap()
+}
+
+#[test]
+fn send_makes_a_recorded_exchange_and_the_tab_shows_its_answer() {
+    let Bench { tmp, runtime, running, site, mut s } = bench();
+    let open = s.compose.new_draft();
+    open.draft.method = "POST".into();
+    open.draft.set_url(&site.url("/api/cart?x=1"));
+    open.draft.headers = vec![Field::new("X-Zulu", "1"), Field::new("Content-Type", "application/json"), Field { on: false, name: "Cookie".into(), value: "session=demo-0000".into() }, Field::new("accept", "*/*")];
+    open.draft.body = Body::Text("{\"listing_id\":\"l1\"}".into());
+    open.refresh();
+    let id = open.draft.id;
+
+    s.send_draft();
+    // The window did not wait: the question is with a worker, and the pane says so.
+    assert_eq!(answer(&s).map(|a| a.state.clone()), Some(AnswerState::Sending));
+    assert_eq!(line(&s), ("Sending…".to_string(), false));
+    assert!(s.answer_in_flight());
+    // A second press while the first is on its way sends nothing more.
+    s.send_draft();
+    pump_until(&mut s, "the exchange to begin and end", |s| begun(s).is_some_and(|seq| ended(s, seq)));
+    let seq = begun(&s).unwrap();
+
+    // An ordinary exchange of the session: in the list, made by `compose`.
+    let entry = s.model.entry(seq).unwrap();
+    assert_eq!((entry.client.as_str(), entry.method.as_str(), entry.status, entry.url.as_str()), ("compose", "POST", Some(200), site.url("/api/cart?x=1").as_str()));
+    assert_eq!(running.session().count(), 1, "one press, one request");
+    // The site got what the draft showed: the lines that are on, in their order, the body.
+    let seen = site.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    let (head, body) = &seen[0];
+    let names: Vec<&str> = head.lines().skip(1).map(|line| line.split(':').next().unwrap()).collect();
+    assert!(head.starts_with("POST /api/cart?x=1 HTTP/1.1\r\n"), "{head}");
+    assert_eq!(names[..3], ["X-Zulu", "Content-Type", "accept"], "{head}");
+    assert!(!head.to_ascii_lowercase().contains("cookie"), "a line that is switched off was sent: {head}");
+    assert_eq!(body, b"{\"listing_id\":\"l1\"}");
+
+    // The answer pane: how it went, and the same viewers as the list's detail pane.
+    let (said, wrong) = line(&s);
+    assert!(said.starts_with("200 · ") && said.contains("h1") && !wrong, "{said}");
+    assert!(!s.answer_in_flight());
+    let open = s.compose.current().unwrap();
+    assert_eq!((open.draft.id, open.answer.as_ref().unwrap().session.as_path()), (id, s.model.dir()));
+    let Loaded::Ready(page) = open.pane.page(s.model.dir(), seq, None, Tab::Response) else { panic!("the answer's page is not there") };
+    let shown = match &page.content {
+        Content::Text(text) | Content::Head(text) => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(shown.contains("\"ok\"") && shown.contains("/api/cart?x=1"), "{shown}");
+
+    // The history has it, with the exchange it made; and, once it ended, how it ended.
+    s.pump();
+    let sent = &s.compose.history.sent;
+    assert_eq!((sent.len(), sent[0].seq, sent[0].session.as_path(), sent[0].status), (1, seq, s.model.dir(), Some(200)));
+    assert_eq!(sent[0].draft, s.compose.current().unwrap().draft);
+    // Kept where the window was told to keep its files, and nowhere else.
+    assert_eq!(History::load(&tmp.path().join("config")).0, s.compose.history);
+
+    // "Show in Traffic".
+    s.screen = Screen::Compose;
+    s.show_in_traffic(seq);
+    assert_eq!((s.screen, s.selected), (Screen::Traffic, Some(seq)));
+
+    // Out of the history again: a new draft that shows the answer of then.
+    s.compose.open_sent(0);
+    assert_eq!(s.compose.open.len(), 2);
+    assert_eq!(begun(&s), Some(seq));
+    assert!(line(&s).0.starts_with("200"));
+
+    // "Edit in Compose" on the recorded exchange: the same request, as that exchange's client.
+    s.edit_in_compose(seq);
+    let made = &s.compose.current().unwrap().draft;
+    assert_eq!((made.method.as_str(), made.url.as_str(), &made.body, made.from_seq, made.from_session.as_deref()), ("POST", site.url("/api/cart?x=1").as_str(), &Body::Text("{\"listing_id\":\"l1\"}".into()), Some(seq), Some(s.model.dir())));
+    assert_eq!(made.wire_identity(s.model.dir()), (None, Some(seq), None));
+    assert_eq!(s.screen, Screen::Compose);
+    s.send_draft();
+    pump_until(&mut s, "the edited one", |s| begun(s).is_some_and(|new| new != seq && ended(s, new)));
+    assert_eq!(site.heads().len(), 2);
+    assert_eq!(site.heads()[1].lines().next(), Some("POST /api/cart?x=1 HTTP/1.1"));
+
+    drop(s);
+    runtime.block_on(running.stop());
+}
+
+#[test]
+fn repeat_from_traffic_selects_the_new_entry() {
+    let Bench { tmp: _tmp, runtime, running, site, mut s } = bench();
+    let first = get(&mut s, &site.url("/listings?sort=price"));
+    s.screen = Screen::Traffic;
+    s.select(Some(first));
+
+    s.repeat_selected();
+    assert_eq!(s.selected, Some(first), "nothing is waited for");
+    pump_until(&mut s, "the repeat to be selected", |s| s.selected.is_some_and(|seq| seq != first));
+    let new = s.selected.unwrap();
+    pump_until(&mut s, "the repeat to end", |s| ended(s, new));
+    let entry = s.model.entry(new).unwrap();
+    assert_eq!((entry.client.as_str(), entry.status, entry.url.as_str()), ("repeat", Some(200), site.url("/listings?sort=price").as_str()));
+    assert_eq!((s.selection(), marks::read(s.model.dir()).unwrap().selection), (vec![new], vec![new]), "selected as a press on its row would select it");
+    assert!(s.reveal, "and scrolled into sight");
+    assert_eq!(s.status.error, "");
+    // The site got the same request twice.
+    let heads = site.heads();
+    assert_eq!(heads.len(), 2);
+    assert_eq!(heads[0], heads[1]);
+    assert_eq!(running.session().count(), 2);
+
+    // What cannot be repeated says why, in the proxy's words, and changes nothing.
+    s.repeat(vec![999], 1, 1, 0);
+    pump_until(&mut s, "the refusal", |s| !s.status.error.is_empty());
+    assert!(s.status.error.contains("no exchange 999"), "{}", s.status.error);
+    assert_eq!((s.selected, running.session().count()), (Some(new), 2));
+
+    // "Repeat…": three times.
+    s.repeat(vec![first], 3, 2, 1);
+    pump_until(&mut s, "three more", |s| s.selection().len() == 3);
+    assert_eq!(running.session().count(), 5);
+    assert_eq!(s.status.error, "");
+
+    drop(s);
+    runtime.block_on(running.stop());
+}
+
+#[test]
+fn repeat_of_several_rows_keeps_their_order() {
+    let Bench { tmp: _tmp, runtime, running, site, mut s } = bench();
+    let a = get(&mut s, &site.url("/a"));
+    let b = get(&mut s, &site.url("/b"));
+    let c = get(&mut s, &site.url("/c"));
+    assert_eq!((a, b, c), (1, 2, 3));
+    // Selected in another order than they were recorded in.
+    s.select(Some(c));
+    s.toggle_selected(a);
+    s.toggle_selected(b);
+    assert_eq!((s.selected, s.selection()), (Some(c), vec![a, b, c]));
+    s.toggle_selected(b);
+    assert_eq!(s.selection(), [a, c]);
+    s.select_through(a);
+    assert_eq!((s.selected, s.selection()), (Some(c), vec![a, b, c]), "shift: everything between");
+    assert_eq!(marks::read(s.model.dir()).unwrap().selection, [a, b, c]);
+
+    s.repeat_selected();
+    pump_until(&mut s, "the three repeats", |s| s.selection() == [4, 5, 6]);
+    pump_until(&mut s, "their ends", |s| (4..=6).all(|seq| ended(s, seq)));
+    // In the order of the recording, whatever the order of the presses.
+    let paths: Vec<&str> = (4..=6).map(|seq| s.model.entry(seq).unwrap().path.as_str()).collect();
+    assert_eq!(paths, ["/a", "/b", "/c"]);
+    assert_eq!(s.selected, Some(4), "the detail pane shows the first of them");
+    assert!((4..=6).all(|seq| s.model.entry(seq).unwrap().client == "repeat"));
+    assert_eq!(site.heads().len(), 6);
+
+    drop(s);
+    runtime.block_on(running.stop());
+}
+
+#[test]
+fn a_send_that_fails_shows_the_proxys_error_in_the_answer_pane() {
+    let Bench { tmp, runtime, running, site, mut s } = bench();
+    // Nobody listens there: the exchange is begun, recorded, and fails.
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let open = s.compose.new_draft();
+    open.draft.set_url(&format!("http://{closed}/nobody"));
+    open.refresh();
+    s.send_draft();
+    pump_until(&mut s, "the failure", |s| begun(s).is_some_and(|seq| ended(s, seq)));
+    let seq = begun(&s).unwrap();
+    let (said, wrong) = line(&s);
+    assert!(wrong && said.starts_with("failed: "), "{said}");
+    assert_eq!(said, crate::window::summary(s.model.entry(seq).unwrap(), false), "what the list says of it");
+    s.pump();
+    assert_eq!(s.compose.history.sent[0].status, Some(0), "the history knows it got no answer");
+
+    // What the proxy refuses is not sent at all, and the pane says why in its words.
+    let refused = |s: &mut WinState, change: &dyn Fn(&mut super::draft::Draft)| {
+        let exchanges = running.session().count();
+        let open = s.compose.new_draft();
+        open.draft.set_url(&site.url("/x"));
+        change(&mut open.draft);
+        open.refresh();
+        s.send_draft();
+        pump_until(s, "the refusal", |s| matches!(answer(s).map(|a| &a.state), Some(AnswerState::Refused(_))));
+        assert_eq!(running.session().count(), exchanges, "something was sent");
+        let (said, wrong) = line(s);
+        assert!(wrong);
+        said
+    };
+    let said = refused(&mut s, &|draft| draft.identity = Identity::Profile("netscape_4".into()));
+    assert!(said.contains("unknown profile \"netscape_4\""), "{said}");
+    let said = refused(&mut s, &|draft| draft.identity = Identity::MirrorOf(77));
+    assert!(said.contains("no connection 77"), "{said}");
+    let said = refused(&mut s, &|draft| draft.set_url("ftp://files.example.com/a"));
+    assert!(said.contains("cannot be requested"), "{said}");
+    let said = refused(&mut s, &|draft| {
+        draft.body = Body::Text("hello".into());
+        draft.headers = vec![Field::new("Content-Length", "999")];
+        draft.content_length_typed = true;
+    });
+    assert!(said.contains("content-length says 999"), "{said}");
+    // What the window itself can tell is not asked of the proxy.
+    let said = refused(&mut s, &|draft| draft.body = Body::File(tmp.path().join("not-there.bin")));
+    assert!(said.contains("cannot be read"), "{said}");
+    assert_eq!(site.heads().len(), 0);
+    assert_eq!(s.compose.history.sent.len(), 1, "only what was sent is history");
+
+    // Recording is off: the proxy says so, and what to do.
+    s.toggle_recording();
+    assert_eq!(s.run_state(), RunState::Paused);
+    let said = refused(&mut s, &|_| {});
+    assert!(said.contains("recording is off"), "{said}");
+    s.toggle_recording();
+
+    // The proxy is gone and the window cannot get another: it says that.
+    drop(s);
+    runtime.block_on(running.stop());
+    let read_only = tmp.path().join("read-only");
+    crate::demo::canned(&read_only).unwrap();
+    let mut read = WinState::of_session(&read_only).unwrap();
+    read.compose.new_draft().draft.set_url("https://shop.example.com/");
+    read.send_draft();
+    let (said, wrong) = line(&read);
+    assert!(wrong && said.contains("No proxy is running"), "{said}");
+    read.select(Some(1));
+    read.repeat_selected();
+    assert!(read.status.error.contains("no proxy is running"), "{}", read.status.error);
+}
+
+#[test]
+fn without_a_proxy_send_gets_one_first_and_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = Site::start();
+    let read_only = tmp.path().join("read-only");
+    crate::demo::canned(&read_only).unwrap();
+    let mut s = WinState::of_session(&read_only).unwrap();
+    assert_eq!(s.run_state(), RunState::ReadOnly);
+    // What the real window does with the real directories, with a temporary one here.
+    let dir = tmp.path().join("own");
+    s.launcher = Some(Arc::new(move || {
+        std::fs::create_dir_all(&dir)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let running = runtime.block_on(Proxy::start(config(&dir)))?;
+        Ok(Launched::Own(running, runtime))
+    }));
+
+    let open = s.compose.new_draft();
+    open.draft.set_url(&site.url("/from-nothing"));
+    open.refresh();
+    s.send_draft();
+    assert_eq!(answer(&s).map(|a| a.state.clone()), Some(AnswerState::Sending));
+    pump_until(&mut s, "a proxy and the answer", |s| begun(s).is_some_and(|seq| ended(s, seq)));
+    assert_eq!((s.status.origin, s.run_state()), (Origin::Own, RunState::Recording));
+    assert_eq!(s.model.dir(), tmp.path().join("own/session"));
+    assert!(s.compose.notice.contains("Started a proxy on 127.0.0.1:"), "{}", s.compose.notice);
+    assert!(line(&s).0.starts_with("200"));
+    assert_eq!(site.heads().len(), 1);
+
+    // A repeat out of a session that is only read: the same, and the request is composed
+    // again from its record, since the new proxy never recorded it.
+    let mut s2 = WinState::of_session(&read_only).unwrap();
+    let dir = tmp.path().join("own2");
+    let target = site.url("/again");
+    std::fs::write(
+        read_only.join("raw/000009.json"),
+        std::fs::read_to_string(read_only.join("raw/000009.json")).unwrap().replace("http://api.example.org/v1/status", &target),
+    )
+    .unwrap();
+    s2.launcher = Some(Arc::new(move || {
+        std::fs::create_dir_all(&dir)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let running = runtime.block_on(Proxy::start(config(&dir)))?;
+        Ok(Launched::Own(running, runtime))
+    }));
+    s2.select(Some(9));
+    s2.repeat_selected();
+    pump_until(&mut s2, "the repeat in a new session", |s| s.selected == Some(1) && ended(s, 1));
+    let entry = s2.model.entry(1).unwrap();
+    assert_eq!((entry.client.as_str(), entry.path.as_str(), entry.status), ("compose", "/again", Some(200)));
+    assert_eq!(site.heads()[1].lines().next(), Some("GET /again HTTP/1.1"));
+    assert!(site.heads()[1].contains("User-Agent: curl/8.7.1\r\n"), "the recorded lines, as recorded: {}", site.heads()[1]);
+}

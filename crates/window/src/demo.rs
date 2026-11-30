@@ -19,9 +19,12 @@ use geist_core::marks;
 use geist_core::render;
 use geist_core::session::{ExchangeMeta, Outcome, Session, TunnelRecord};
 
+use crate::compose::draft::{Body, Draft, Identity};
+use crate::compose::store::{Folder, Sent};
+use crate::compose::{Answer, AnswerState, List, Popup, Section, Target, curl, now};
 use crate::model::View;
 use crate::viewers::Viewer;
-use crate::window::{Origin, Status, Tab, WinState};
+use crate::window::{Origin, RepeatDialog, Screen, Status, Tab, WinState};
 
 pub const SCENES: &[(&str, fn(&mut WinState))] = &[
     // The window's own proxy has just started and nothing has gone through it yet.
@@ -101,6 +104,93 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         s.detail.view.message = Some(2);
     }),
     ("proxy-timing", |s| show(s, CART, Tab::Timing)),
+    // The Compose tab. Nothing open yet: what it is for and how to begin.
+    ("proxy-compose-empty", |s| {
+        fill(s);
+        s.screen = Screen::Compose;
+    }),
+    // A recorded request, opened to be changed: its query as rows.
+    ("proxy-compose-draft", |s| compose(s, LISTINGS, Section::Params)),
+    ("proxy-compose-headers", |s| {
+        compose(s, LISTINGS, Section::Headers);
+        if let Some(open) = s.compose.current_mut() {
+            // The cookie is left out of this sending.
+            open.toggle_row(List::Headers, 3);
+        }
+    }),
+    ("proxy-compose-body-json", |s| {
+        compose(s, CART, Section::Body);
+        if let Some(open) = s.compose.current_mut() {
+            let _ = open.format_json();
+        }
+    }),
+    // Sent, and answered: the same viewers as the list's detail pane.
+    ("proxy-compose-answer", |s| {
+        compose(s, CART, Section::Body);
+        answered(s, CART, None);
+    }),
+    ("proxy-compose-saved", |s| {
+        compose(s, CART, Section::Headers);
+        saved(s);
+        answered(s, CART, None);
+    }),
+    ("proxy-compose-identity", |s| {
+        compose(s, CART, Section::Identity);
+        if let Some(open) = s.compose.current_mut() {
+            open.set_identity(Identity::MirrorOf(3));
+        }
+        answered(s, CART, None);
+    }),
+    // What the proxy refused, in its words.
+    ("proxy-compose-refused", |s| {
+        compose(s, CART, Section::Identity);
+        if let Some(open) = s.compose.current_mut() {
+            open.set_identity(Identity::Profile("netscape_4".into()));
+            open.answer = Some(Answer {
+                state: AnswerState::Refused("unknown profile \"netscape_4\"; valid names include chrome_149, firefox_151 (and more)".into()),
+                session: Default::default(),
+                said: None,
+            });
+        }
+    }),
+    // A cURL command was pasted into the empty URL field: offered, not taken.
+    ("proxy-compose-curl-offer", |s| {
+        fill(s);
+        s.screen = Screen::Compose;
+        s.compose.new_draft();
+        s.compose.offer_curl("curl 'https://shop.example.com/api/cart' -H 'content-type: application/json' --data-raw '{\"listing_id\":\"l1\"}'");
+    }),
+    ("proxy-compose-form", |s| {
+        fill(s);
+        s.screen = Screen::Compose;
+        let made = curl::parse("curl https://shop.example.com/login -d 'user=demo&remember=1&next=%2Faccount'");
+        if let Ok(draft) = made {
+            let open = s.compose.open_draft(draft);
+            open.set_body_kind(crate::compose::BodyKind::Form);
+            open.section = Section::Body;
+        }
+    }),
+    ("proxy-compose-menus", |s| {
+        compose(s, CART, Section::Headers);
+        saved(s);
+        s.compose.popup = Some(Popup::Item(Target::Saved(101), None));
+    }),
+    ("proxy-compose-method", |s| {
+        compose(s, CART, Section::Params);
+        s.compose.popup = Some(Popup::Method);
+    }),
+    // The menu of the list's rows, on two selected exchanges.
+    ("proxy-traffic-repeat-menu", |s| {
+        fill(s);
+        s.select(Some(CART));
+        s.toggle_selected(LISTINGS);
+        s.context = Some(rune::PointerPress { x: 330.0, y: 176.0 });
+    }),
+    ("proxy-repeat-dialog", |s| {
+        fill(s);
+        s.select(Some(CART));
+        s.repeat_dialog = Some(RepeatDialog::of(vec![CART]));
+    }),
 ];
 
 /// The exchanges of the canned session the scenes open, by their numbers.
@@ -109,6 +199,61 @@ const CART: u64 = 4;
 const HERO: u64 = 5;
 const FONT: u64 = 6;
 const SOCKET: u64 = 14;
+
+/// The canned session, and the request of exchange `seq` opened in Compose.
+fn compose(s: &mut WinState, seq: u64, section: Section) {
+    fill(s);
+    s.select(Some(seq));
+    s.edit_in_compose(seq);
+    if let Some(open) = s.compose.current_mut() {
+        open.section = section;
+    }
+}
+
+/// The draft in front as if it had been sent and exchange `seq` were what came of it.
+fn answered(s: &mut WinState, seq: u64, said: Option<&str>) {
+    let session = s.model.dir().to_path_buf();
+    if let Some(open) = s.compose.current_mut() {
+        open.answer = Some(Answer { state: AnswerState::Begun(seq), session, said: said.map(str::to_string) });
+    }
+}
+
+/// Saved requests in folders, and a history: invented, like everything here.
+fn saved(s: &mut WinState) {
+    let session = s.model.dir().to_path_buf();
+    let made = |id: u64, name: &str, command: &str| {
+        let mut draft = curl::parse(command).unwrap_or_else(|_| Draft::new(id));
+        (draft.id, draft.name) = (id, name.to_string());
+        draft
+    };
+    let shop = vec![
+        made(100, "Listings, cheapest first", "curl 'https://shop.example.com/api/event/5521904/listings?sort=price&quantity=2' -H 'accept: application/json'"),
+        made(101, "Add to cart", "curl https://shop.example.com/api/cart -H 'content-type: application/json' --data-raw '{\"listing_id\":\"l1\",\"quantity\":2}'"),
+        made(102, "Change quantity", "curl -X PATCH https://shop.example.com/api/cart/l1 -H 'content-type: application/json' --data-raw '{\"quantity\":4}'"),
+        made(103, "Empty the cart", "curl -X DELETE https://shop.example.com/api/cart"),
+        made(104, "Checkout status", "curl https://shop.example.com/api/checkout/status"),
+    ];
+    let captcha = vec![made(110, "Interstitial", "curl https://geo.captcha.example.org/interstitial/ -d 'cid=demo&hash=0000'")];
+    s.compose.saved.folders = vec![
+        Folder { name: "Shop".into(), drafts: shop.clone() },
+        Folder { name: "Captcha".into(), drafts: captcha.clone() },
+        Folder { name: "Scratch".into(), drafts: Vec::new() },
+    ];
+    let moment = now();
+    let sent = |draft: &Draft, seq: u64, ago: u64, status: Option<u16>| Sent { draft: draft.clone(), seq, session: session.clone(), at: moment - ago, status, body_dropped: None };
+    s.compose.history.sent = vec![
+        sent(&shop[1], 4, 20, Some(201)),
+        sent(&shop[0], 3, 140, Some(200)),
+        sent(&shop[4], 7, 900, Some(403)),
+        sent(&captcha[0], 8, 4_000, Some(200)),
+        sent(&shop[3], 10, 9_000, Some(500)),
+        sent(&shop[2], 11, 100_000, Some(0)),
+    ];
+    // One of the saved requests is open beside the draft, unchanged; one is new.
+    s.compose.open_saved(100);
+    s.compose.new_draft().draft.body = Body::None;
+    s.compose.active = 0;
+}
 
 /// The canned session with exchange `seq` selected and `tab` of it open.
 fn show(s: &mut WinState, seq: u64, tab: Tab) {
@@ -132,6 +277,7 @@ fn fill(s: &mut WinState) {
             s.status = Status { origin: Origin::Attached, address: "127.0.0.1:8888".into(), api: Some("http://127.0.0.1:7777".into()), ..Status::default() };
             // A picture is taken once: whatever the pane shows has to be there by then.
             s.detail.patient = true;
+            s.compose.patient = true;
             s.scene = Some(tmp);
         }
         Err(e) => s.status.error = format!("the canned session could not be written: {e}"),

@@ -662,6 +662,20 @@ impl Model {
         self.version += 1;
     }
 
+    /// The client connections the session has recorded, by their numbers, each with the
+    /// program it belongs to and what the site was shown for it.
+    pub fn connections(&self) -> Vec<(u64, String)> {
+        let mut all: Vec<(u64, String)> = self.conns.iter().map(|(id, conn)| {
+            let who = conn.process.as_ref().map_or("unknown program", |(_, name)| name.as_str());
+            (*id, match &conn.identity {
+                Some(identity) => format!("{who} · {identity}"),
+                None => who.to_string(),
+            })
+        }).collect();
+        all.sort_unstable_by_key(|(id, _)| *id);
+        all
+    }
+
     /// Changes whenever anything the views are built from does.
     pub fn version(&self) -> u64 {
         self.version

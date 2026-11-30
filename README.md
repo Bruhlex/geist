@@ -263,6 +263,127 @@ request looks the same and is treated the same. There is no limit on how long a 
 take to answer a client that keeps waiting, on how long a request body may stall, or on
 how long a tunnel may stay open.
 
+## The window
+
+```
+cargo run -p geist-window                      # follows the proxy that is running, or starts its own
+cargo run -p geist-window -- SESSION_DIR       # a recorded session, read-only
+cargo run -p geist-window -- --control PATH    # the proxy on that control socket
+cargo run -p geist-window -- --listen 127.0.0.1:9000
+```
+
+Without a session directory the window follows the proxy whose control socket answers
+(`--control`, else the default socket of the port in `--listen`, else of 8888); when none
+does, it starts one of its own with the defaults of `geist run`, which stops when
+the window closes. It has no private way to a proxy: what it shows it reads from the
+session's files, and what it asks for (`record`, `repeat`, `compose`) it asks over the
+control socket, as the command line does.
+
+The toolbar switches between the window's two tabs:
+
+- **Traffic**: what passed through the proxy, as a list (in order, or by client and host)
+  and, beside it, the selected exchange in full. A press selects; with ⌘ held a row joins
+  or leaves the selection, with ⇧ everything up to it joins. The selection is what
+  `marks.json` and the Data API's `?selected` say.
+- **Compose**: requests the proxy makes itself, see below.
+
+| Key | Where | What |
+|---|---|---|
+| ↑ ↓ | Traffic | the selection moves through the rows shown |
+| ⌘R | Traffic | **Repeat**: sends what is selected again, as recorded, and selects the new exchanges |
+| ⌘E | Traffic | **Edit in Compose**: opens the selected request as a draft |
+| ⌘T | both | a new, empty draft in Compose |
+| ⌘↵ | Compose | sends the draft in front (↵ in the URL field does too) |
+| ⌘S | Compose | saves the draft in front |
+| ⌘W | Compose | closes the draft in front (with none open: the window) |
+
+(⌘ is Ctrl off macOS.) The same actions are in the menu of a row (right click) and beside
+the selected exchange's summary: **Repeat**, **Repeat…** (how often, how many in flight
+at once, how long between two starts; the limits are the proxy's: 1000 and 32),
+**Edit in Compose**, and in the menu **Copy as cURL** and **Copy URL**. With several
+rows selected, Repeat sends them in the order they were recorded in, whatever order they
+were pressed in. A tunnel was never read and has no request to send again.
+
+### Compose
+
+A workbench for requests: build one, or take one from the recording, send it through the
+proxy, and read the answer beside it. Every sending is an ordinary exchange of the
+session (`client` is `compose`, or `repeat` with `repeat_of`), so it is in Traffic, in
+`show` and in the Data API as well; "Show in Traffic" on the answer goes there.
+
+- **Left: saved requests and history.** Saved requests are kept in folders (the `+`
+  makes one; a right click or `⋯` on a request renames, duplicates, moves it to another
+  folder or deletes it). Under them, the last 200 requests that were sent, the newest
+  first, each with how it ended; a press opens one as a new draft, showing the answer it
+  got then while that session is still on disk. The field on top searches both.
+- **Middle: the draft.** Several can be open as tabs; a dot marks what is not saved.
+  The method (the list, or any other word) and the URL stand in one line with **Send**.
+  Under it:
+  - **Params** — the URL's query as rows. The two stay in step: a row changed is written
+    into the URL, a URL typed is taken apart into rows. They are shown as they stand in
+    the URL (nothing is percent-decoded, so nothing can come back different); what could
+    not stand in a URL (a space, `&`, `#`) is encoded when a row is written into it.
+  - **Headers** — rows with a checkbox, a name and a value. They are sent in the order
+    and spelling shown; ↑ and ↓ move a row, and a row that is switched off stays and is
+    not sent. Nothing is added by the window. A `Content-Length` row follows the body
+    unless you typed its value yourself: then it is sent as typed, and the proxy refuses
+    it when it is not the body's length.
+  - **Body** — None, Text, JSON (with "Format JSON"), Form (rows, sent
+    `name=value&…`, percent-encoded) or File (read when the request is sent). Choosing a
+    kind sets a `Content-Type` row where there is none, or where it is one this switch
+    set; any other is yours and stays. A recorded body that is not text is kept as it is
+    ("Binary") and sent untouched unless you replace it.
+  - **Identity** — which client the site is shown: **As recorded** (for a draft made
+    from an exchange of the running session: that exchange's client, rebuilt from its
+    connection's record; for any other draft: what the proxy shows for a request without
+    a client), **Mirror of a connection** of the running session, a **Profile** by name,
+    or **Plain**; and the HTTP version (the site's choice, HTTP/1.1, HTTP/2). These are
+    `compose`'s `identity`, `from` and `proto`; the answer's summary says what really
+    went out (`mirrored`, `nearest:…`, …) and its Overview why.
+- **Right: the answer** of the draft's last sending: the status, how long it took, its
+  size, the protocol and the identity, and the Response, Request, Cookies, Timing and
+  Overview of that exchange — the viewers of the Traffic tab, on the exchange the proxy
+  recorded. While the proxy has not answered it says "Sending…", then "Waiting for the
+  answer…"; a request the proxy refuses (an unknown profile, a URL that cannot be
+  requested, recording switched off) shows the proxy's own error, and one that failed on
+  the way shows that. A response that never ends (an event stream) stays open: the pane
+  says so and shows what has arrived. There is no way to end it but stopping the proxy.
+
+**From the recording.** ⌘E (or "Edit in Compose") on an exchange opens its request as a
+draft: method, URL, every header line in the recorded order and spelling, the body. Sent
+unchanged, it is what a repeat sends. The pseudo-headers of an HTTP/2 request are not
+rows: method and URL say the same, and the proxy never sends them as lines.
+
+**cURL.** "Paste cURL" makes a draft of the command on the clipboard, and a command
+pasted into the empty URL field is offered as one ("Paste as cURL" / "Paste as text")
+rather than converted silently. It reads `-X`, `-H`, `-d`/`--data`/`--data-raw`/
+`--data-binary`/`--data-urlencode`/`--json`, `-G`, `-I`, `-u`, `-b`, `-A`, `-e`, `--url`,
+`--compressed`, `--http1.1`, `--http2`, quoting as a POSIX shell (`'…'`, `"…"`, `$'…'`,
+a backslash before a line end), and passes over what is only about curl's own output and
+`-k`. What curl would add by itself is added as rows (`POST` and a form's content type
+for a body, `Accept-Encoding` for `--compressed`). No file is read (`--data-binary @f`
+becomes a body from that file) and nothing is run; `-F` and options it does not know are
+an error. "Copy as cURL" (also in the menu of a row in Traffic) writes a command that
+sends what the draft sends; it leaves `Content-Length` to curl.
+
+**Without a proxy.** In a session that is only read, or after the proxy has stopped,
+Send first gets the window a proxy — the one that is running on the usual port, else
+one of its own — and says so; from then on the window shows that proxy's session (the
+one that was open is still on disk: Menu, Open session…). Repeat does the same, and the
+request is then composed again from its record, since `repeat` knows only exchanges the
+running proxy recorded itself: it goes out without the recorded client's identity.
+
+**Files.** In the configuration directory (beside the CA): `compose.json` (saved
+requests), `compose-history.json` (the last 200 sent; a body over 1 MiB is not kept, and
+the entry says how large it was) and `compose-open.json` (the drafts that are open,
+saved or not, written a moment after each change and when the window closes: a restart
+loses nothing). Each is written to a temporary file and renamed; one that cannot be read
+is set aside as `<name>.broken` and the tab starts empty. They hold whatever the
+requests hold — cookies and tokens among it — and stay on this machine.
+
+Not there: environments and `{{variables}}`, scripts, OAuth helpers, importing
+collections, multipart forms.
+
 ## Pointing a client at it
 
 ```
@@ -1038,4 +1159,4 @@ What follows from mirroring:
 - Request trailers are recorded but not forwarded. `grep --body` reads each body into
   memory.
 - The helpers for trusting the CA are macOS only, and so is naming the client's process.
-  No window yet, no rules, no repeat.
+  No rules yet.

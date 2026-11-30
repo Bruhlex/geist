@@ -7,6 +7,7 @@
 //! control socket, marks and selection through `marks.json`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::rc::Rc;
@@ -15,6 +16,8 @@ use rune::{Align, Color, Cursor, Cx, El, FileDialogOptions, FileDialogResult, Ke
 use serde_json::json;
 use geist_core::{RunningProxy, control, marks, session};
 
+use crate::actions::{Jobs, Launcher};
+use crate::compose::Compose;
 use crate::detail::{self, Pane};
 use crate::feed::{self, Feed, Source};
 use crate::list::{self, LIST_W, ROW_H};
@@ -50,6 +53,25 @@ impl Tab {
             Tab::Timing => "Timing",
         }
     }
+}
+
+/// The two halves of the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Screen {
+    /// What passed through the proxy.
+    #[default]
+    Traffic,
+    /// Requests the proxy is asked to make.
+    Compose,
+}
+
+/// "Repeat…": how often, how many at once, how long between two.
+pub struct RepeatDialog {
+    pub seqs: Vec<u64>,
+    pub count: TextEdit,
+    pub concurrency: TextEdit,
+    pub delay: TextEdit,
+    pub error: String,
 }
 
 /// Where what the window shows comes from.
@@ -115,8 +137,28 @@ pub struct WinState {
     pub feed: Feed,
     pub view: View,
     pub filter: TextEdit,
+    /// The exchange the detail pane shows.
     pub selected: Option<u64>,
+    /// What is selected beside it (with the command or the shift key held).
+    pub also: BTreeSet<u64>,
     pub tab: Tab,
+    pub screen: Screen,
+    pub compose: Compose,
+    /// The workers that ask the proxy to send, and what they have handed back.
+    pub jobs: Jobs,
+    /// Gets the window a proxy when something is to be sent and it has none.
+    pub launcher: Option<Launcher>,
+    /// Exchanges a repeat made, to be selected once the list has them.
+    pub select_when_there: Vec<u64>,
+    /// The selection changed from somewhere else than the list: scroll it into sight.
+    pub reveal: bool,
+    /// The menu of the list's rows is open, where the pointer was.
+    pub context: Option<rune::PointerPress>,
+    pub repeat_dialog: Option<RepeatDialog>,
+    /// The field that is to get the focus when the window next has a say.
+    pub focus: Option<&'static str>,
+    /// When the answer pane last looked at an exchange in flight.
+    answer_seen: f64,
     /// What the detail pane has chosen and has made of the selected exchange.
     pub detail: Pane,
     pub status: Status,
@@ -145,7 +187,18 @@ impl Default for WinState {
             view: View::Sequence,
             filter: TextEdit::new(""),
             selected: None,
+            also: BTreeSet::new(),
             tab: Tab::default(),
+            screen: Screen::default(),
+            compose: Compose::default(),
+            jobs: Jobs::default(),
+            launcher: None,
+            select_when_there: Vec::new(),
+            reveal: false,
+            context: None,
+            repeat_dialog: None,
+            focus: None,
+            answer_seen: 0.0,
             detail: Pane::default(),
             status: Status::default(),
             menu: false,
@@ -206,10 +259,38 @@ impl WinState {
     pub fn open_session(&mut self, dir: &Path) {
         self.menu = false;
         match WinState::of_session(dir) {
-            // The pane's workers go on waking this window.
-            Ok(opened) => *self = WinState { view: self.view, scroll: self.scroll.clone(), detail: Pane::with_waker(self.detail.waker()), ..opened },
+            Ok(opened) => self.replace_session(opened),
             Err(e) => self.status.error = e.to_string(),
         }
+    }
+
+    /// Shows what `opened` shows — its session, its proxy — and keeps everything that is
+    /// the window's own: the view, the Compose tab, the workers.
+    pub fn replace_session(&mut self, opened: WinState) {
+        let WinState { model, feed, status, _runtime, scene, .. } = opened;
+        // The feed first: a proxy of the window's own stops on its runtime, which goes after.
+        self.feed = feed;
+        self._runtime = _runtime;
+        self.model = model;
+        self.status = status;
+        self.scene = scene.or(self.scene.take());
+        self.filter = TextEdit::new("");
+        self.selected = None;
+        self.also.clear();
+        self.select_when_there.clear();
+        self.context = None;
+        self.repeat_dialog = None;
+        self.menu = false;
+        *self.rows_cache.borrow_mut() = None;
+        // The pane's workers go on waking this window.
+        self.detail = Pane::with_waker(self.detail.waker());
+    }
+
+    /// What wakes the window from another thread: given to everything that works there.
+    pub fn set_waker(&mut self, waker: detail::Waker) {
+        self.detail.set_waker(waker.clone());
+        self.compose.set_waker(waker.clone());
+        self.jobs.waker = Some(waker);
     }
 
     pub fn run_state(&self) -> RunState {
@@ -252,17 +333,67 @@ impl WinState {
     /// Selects an exchange, or nothing, and writes that to `marks.json`: the Data API's
     /// `?selected` is what is selected here.
     pub fn select(&mut self, seq: Option<u64>) {
-        if seq.is_some_and(|seq| self.model.entry(seq).is_none()) || self.selected == seq {
+        if seq.is_some_and(|seq| self.model.entry(seq).is_none()) || (self.selected == seq && self.also.is_empty()) {
             return;
         }
+        self.also.clear();
+        self.set_selected(seq);
+    }
+
+    /// Everything that is selected, in the order it was recorded in.
+    pub fn selection(&self) -> Vec<u64> {
+        let mut all: BTreeSet<u64> = self.also.clone();
+        all.extend(self.selected);
+        all.into_iter().collect()
+    }
+
+    /// Selects these exchanges; the first is the one the detail pane shows.
+    pub fn select_many(&mut self, seqs: &[u64]) {
+        let there: Vec<u64> = seqs.iter().copied().filter(|seq| self.model.entry(*seq).is_some()).collect();
+        self.also = there.iter().skip(1).copied().collect();
+        self.set_selected(there.first().copied());
+    }
+
+    /// A press on a row with the command key held: the row joins the selection or leaves it.
+    pub fn toggle_selected(&mut self, seq: u64) {
+        if self.model.entry(seq).is_none() {
+            return;
+        }
+        let mut all = self.selection();
+        match all.iter().position(|have| *have == seq) {
+            Some(at) => {
+                all.remove(at);
+            }
+            None => all.push(seq),
+        }
+        // The pane stays on what it showed while that is still selected.
+        let shown = self.selected.filter(|shown| all.contains(shown)).or(if all.contains(&seq) { Some(seq) } else { all.first().copied() });
+        self.also = all.into_iter().filter(|have| Some(*have) != shown).collect();
+        self.set_selected(shown);
+    }
+
+    /// A press on a row with the shift key held: everything the list shows from the
+    /// selected row to this one.
+    pub fn select_through(&mut self, seq: u64) {
+        let Some(from) = self.selected else { return self.select(Some(seq)) };
+        let rows = self.rows();
+        let shown: Vec<u64> = rows.iter().filter_map(|row| if let Row::Entry { seq, .. } = row { Some(*seq) } else { None }).collect();
+        let (Some(a), Some(b)) = (shown.iter().position(|have| *have == from), shown.iter().position(|have| *have == seq)) else { return self.select(Some(seq)) };
+        self.also = shown[a.min(b)..=a.max(b)].iter().copied().filter(|have| *have != from).collect();
+        self.set_selected(Some(from));
+    }
+
+    fn set_selected(&mut self, seq: Option<u64>) {
+        if self.selected != seq {
+            // Which message of a WebSocket is open is said of one exchange, not of the next.
+            self.detail.view.message = None;
+        }
         self.selected = seq;
-        // Which message of a WebSocket is open is said of one exchange, not of the next.
-        self.detail.view.message = None;
         // Nothing is open: there is no session to write it to.
         if self.model.dir().as_os_str().is_empty() {
             return;
         }
-        let selection: Vec<u64> = seq.into_iter().collect();
+        let selection = self.selection();
         match marks::update(self.model.dir(), |marks| marks.selection = selection) {
             Ok(marks) => self.model.set_marks(marks),
             Err(e) => self.status.error = format!("the selection could not be written to marks.json: {e}"),
@@ -312,7 +443,36 @@ impl WinState {
             feed::apply(&mut self.model, event);
             changed = true;
         }
-        changed
+        changed | self.take_done()
+    }
+
+    /// The keys of the two tabs: `mod+enter` sends, `mod+s` saves, `mod+t` opens a new
+    /// draft and `mod+w` closes the one in front (Compose); `mod+r` repeats what is selected
+    /// and `mod+e` opens it in Compose (Traffic). True when the key was one of these.
+    pub fn shortcut(&mut self, event: &KeyEvent) -> bool {
+        let mods = event.mods;
+        if !mods.cmd || mods.alt || mods.shift || self.repeat_dialog.is_some() {
+            return false;
+        }
+        match (self.screen, &event.key) {
+            (Screen::Compose, Key::Enter) if self.compose.current().is_some() => self.send_draft(),
+            (Screen::Compose, Key::Command('s')) if self.compose.current().is_some() => self.compose.save_current(0),
+            (_, Key::Command('t')) => {
+                self.screen = Screen::Compose;
+                self.compose.new_draft();
+                self.focus = Some(crate::compose::view::URL_KEY);
+            }
+            // With no draft open the key is the window's own: it closes it.
+            (Screen::Compose, Key::Command('w')) if self.compose.current().is_some() => self.compose.close(self.compose.active),
+            (Screen::Traffic, Key::Command('r')) if !self.selection().is_empty() => self.repeat_selected(),
+            (Screen::Traffic, Key::Command('e')) if self.selected.is_some() => {
+                if let Some(seq) = self.selected {
+                    self.edit_in_compose(seq);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// A key nobody else wanted. Up and down move the selection through the rows the list
@@ -443,6 +603,24 @@ pub fn poll(s: &mut WinState, clock: f64, tx: &mut Tx) -> bool {
     if rune::is_headless() {
         return changed;
     }
+    // What was typed into a draft is written a moment later, not with every key.
+    s.compose.flush(Some(clock));
+    if std::mem::take(&mut s.reveal) {
+        let [offset, viewport] = s.scroll.get();
+        if let Some(y) = s.selected_row().and_then(|row| scroll_for(row, ROW_H, offset, viewport)) {
+            tx.scroll_to_y(list::SCROLL_KEY, y);
+        }
+    }
+    if let Some(key) = s.focus.take() {
+        tx.focus(key, false);
+    }
+    // An answer that is on its way is looked at again before long: its record grows
+    // without the index saying so.
+    if s.screen == Screen::Compose && s.answer_in_flight() && clock - s.answer_seen >= 0.4 {
+        s.answer_seen = clock;
+        changed = true;
+        tx.wake_after(std::time::Duration::from_millis(400));
+    }
     // The marks are the command line's to change too; a look now and then is enough.
     if clock - s.marks_read >= 1.0 {
         s.marks_read = clock;
@@ -454,8 +632,21 @@ pub fn poll(s: &mut WinState, clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// The keys that work wherever the focus is, a text field included. True when the key was
+/// one of them.
+pub fn shortcut(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.key_repeat() || !s.shortcut(event) {
+        return false;
+    }
+    if let Some(key) = s.focus.take() {
+        tx.focus(key, false);
+    }
+    true
+}
+
 pub fn on_key(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if !s.key(event) {
+    // The arrows are the list's, and the list is not in sight in Compose.
+    if s.screen != Screen::Traffic || s.repeat_dialog.is_some() || !s.key(event) {
         return false;
     }
     let [offset, viewport] = s.scroll.get();
@@ -468,15 +659,38 @@ pub fn on_key(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn view(s: &WinState, _: &mut Cx<WinState>) -> El {
     let ui = Rc::new(Ui::new());
     let mut layer = Vec::new();
-    let panes = row().w_full().grow(1.0).min_h(0.0)
-        .child(col().w(LIST_W).h_full().child(list::list(s, &ui)))
-        .child(el().w(1.0).h_full().fill(ui.border))
-        .child(detail(s, &ui));
+    let panes = match s.screen {
+        Screen::Traffic => row().w_full().grow(1.0).min_h(0.0)
+            .child(col().w(LIST_W).h_full().child(list::list(s, &ui)))
+            .child(el().w(1.0).h_full().fill(ui.border))
+            .child(detail(s, &ui)),
+        Screen::Compose => crate::compose::view::screen(s, &ui, &mut layer),
+    };
+    if let (Screen::Traffic, Some(at)) = (s.screen, s.context) {
+        layer.push(crate::menu::context_menu(s, &ui, at));
+    }
+    if let Some(dialog) = &s.repeat_dialog {
+        layer.push(crate::menu::repeat_dialog(&ui, dialog));
+    }
     let base = col().w_full().h_full().fill(ui.bg_primary)
+        // Before any field takes a key: these work wherever the focus is.
+        .on_key_preview(shortcut)
         .child(toolbar(s, &ui, &mut layer))
         .child(panes)
         .child(status_line(s, &ui));
     rune_kit::root(base, layer)
+}
+
+/// One half of the switch between the window's two tabs.
+fn screen_tab(ui: &Ui, label: &str, screen: Screen, active: bool, first: bool) -> El {
+    el().key(format!("screen-{label}")).h(28.0).px(16.0).center()
+        .corners(if first { [6.0, 0.0, 0.0, 6.0] } else { [0.0, 6.0, 6.0, 0.0] })
+        .fill(if active { ui.accent_blue } else { ui.bg_tertiary })
+        .border(1.0, if active { ui.accent_blue } else { ui.border_subtle })
+        .hover(theme::ink().alpha(0.06))
+        .cursor(Cursor::Pointer).role("tab").label(label).no_window_drag()
+        .on_press(move |s: &mut WinState| s.screen = screen)
+        .child(text(label).font(font(600.0, 12.5, 16.0)).color(if active { Color::WHITE } else { ui.text_primary }))
 }
 
 /// The recording light: what the proxy is doing, and a press to pause or resume it.
@@ -524,6 +738,9 @@ fn toolbar(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
             .on_press_tx(|s: &mut WinState, tx: &mut Tx| tx.copy(s.status.address.clone()))
             .child(text(s.status.address.clone()).font(mono(12.0)).color(if state == RunState::Stopped { ui.text_muted } else { ui.text_primary })));
     }
+    let screens = row().center_y()
+        .child(screen_tab(ui, "Traffic", Screen::Traffic, s.screen == Screen::Traffic, true))
+        .child(screen_tab(ui, "Compose", Screen::Compose, s.screen == Screen::Compose, false).ml(-1.0));
     let views = row().center_y()
         .child(segment(ui, "Structure", View::Structure, s.view == View::Structure, true))
         .child(segment(ui, "Sequence", View::Sequence, s.view == View::Sequence, false).ml(-1.0));
@@ -545,16 +762,21 @@ fn toolbar(s: &WinState, ui: &Rc<Ui>, layer: &mut Vec<El>) -> El {
     // The window's own buttons sit over the left end of this bar on macOS, so it starts
     // clear of them; the bar is also what the window is dragged by.
     let lead = if cfg!(target_os = "macos") { 84.0 } else { 12.0 };
-    row().key("toolbar").w_full().h(44.0).pl(lead).pr(12.0).gap(12.0).center_y().window_drag()
+    let mut bar = row().key("toolbar").w_full().h(44.0).pl(lead).pr(12.0).gap(12.0).center_y().window_drag()
         .fill(ui.bg_secondary).border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
-        .child(left)
-        .child(views)
-        .child(el().grow(1.0))
-        .child(filter)
-        .child(pause)
-        .child(tool_button(ui, "Clear", false).key("clear").help("Hide what was recorded so far; no file is deleted")
-            .on_press(|s: &mut WinState| s.clear()))
-        .child(tool_button(ui, "Menu ▾", s.menu).key(MENU_KEY).on_press(|s: &mut WinState| s.menu = !s.menu))
+        .child(screens)
+        .child(left);
+    // What sorts, filters and clears the list is the list's.
+    bar = match s.screen {
+        Screen::Traffic => bar.child(views).child(el().grow(1.0)).child(filter),
+        Screen::Compose => bar.child(el().grow(1.0)),
+    };
+    bar = bar.child(pause);
+    if s.screen == Screen::Traffic {
+        bar = bar.child(tool_button(ui, "Clear", false).key("clear").help("Hide what was recorded so far; no file is deleted")
+            .on_press(|s: &mut WinState| s.clear()));
+    }
+    bar.child(tool_button(ui, "Menu ▾", s.menu).key(MENU_KEY).on_press(|s: &mut WinState| s.menu = !s.menu))
 }
 
 const MENU_KEY: &str = "menu";
@@ -608,9 +830,23 @@ fn detail(s: &WinState, ui: &Rc<Ui>) -> El {
         return el().grow(1.0).min_w(0.0).h_full().center()
             .child(text("Select an exchange to see it in full.").font(font(400.0, 13.0, 18.0)).color(ui.text_muted));
     };
+    let seq = e.seq;
+    let many = s.also.len() + 1;
+    // What can be done with the request: again as it was, or changed. A tunnel has none.
+    let mut again = row().gap(4.0).center_y();
+    if e.proto != "tunnel" {
+        again = again
+            .child(tool_button(ui, &if many > 1 { format!("Repeat {many}") } else { "Repeat".to_string() }, false).key("detail-repeat")
+                .help("Send it again, as recorded, and select the new exchange (⌘R)").on_press(|s: &mut WinState| s.repeat_selected()))
+            .child(tool_button(ui, "Repeat…", false).key("detail-repeat-more").help("Send it again several times").on_press(|s: &mut WinState| s.ask_repeat()))
+            .child(tool_button(ui, "Edit in Compose", false).key("detail-edit").help("Open the request in Compose to change it and send it (⌘E)")
+                .on_press(move |s: &mut WinState| s.edit_in_compose(seq)));
+    }
     let head = col().key("detail-head").w_full().px(14.0).py(10.0).gap(8.0).border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
         .child(text(format!("{} {}", e.method, e.url)).font(mono(12.5)).color(ui.text_primary).wrap_anywhere().max_lines(3).selectable(true))
-        .child(text(summary(e, s.model.stopped())).font(font(500.0, 12.0, 16.0)).color(outcome_ink(ui, e)).selectable(true))
+        .child(row().w_full().gap(10.0).center_y()
+            .child(text(summary(e, s.model.stopped())).font(font(500.0, 12.0, 16.0)).color(outcome_ink(ui, e)).selectable(true).truncate().grow(1.0).min_w(0.0))
+            .child(again))
         .child(detail::tab_bar(ui, &Tab::ALL, s.tab, |s, tab| s.tab = tab));
     col().grow(1.0).min_w(0.0).h_full()
         .child(head)

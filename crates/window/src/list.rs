@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, El, GrowthSpec, col, el, row, text};
+use rune::{Color, Cursor, El, GrowthSpec, Tx, col, el, row, text};
 
 use crate::model::{Entry, Row, View};
 use crate::theme::{self, Ui, font, mono, scroll};
@@ -118,7 +118,7 @@ fn exchange(s: &WinState, ui: &Ui, e: &Entry, depth: u8) -> El {
     let mark = s.model.marks().entries.get(&seq);
     let (bookmarked, struck) = (mark.is_some_and(|m| m.bookmark), mark.is_some_and(|m| m.strike));
     let highlight = mark.and_then(|m| m.highlight.as_deref()).map(|colour| ui.highlight(colour));
-    let selected = s.selected == Some(seq);
+    let selected = s.selected == Some(seq) || s.also.contains(&seq);
     let ink = outcome_ink(ui, e);
     // Under its host a line says the path; standing alone it says where it went too.
     let name = if s.view == View::Structure || e.proto == "tunnel" {
@@ -155,7 +155,25 @@ fn exchange(s: &WinState, ui: &Ui, e: &Entry, depth: u8) -> El {
         .fill(fill)
         .cursor(Cursor::Pointer).hover(theme::ink().alpha(0.03))
         .help(format!("{} · {} · {}", summary(e, s.model.stopped()), e.client, e.start))
-        .on_press(move |s: &mut WinState| s.select(Some(seq)))
+        // With the command key a row joins or leaves the selection, with shift everything
+        // up to it joins: several can be repeated at once.
+        .on_press_tx(move |s: &mut WinState, tx: &mut Tx| {
+            let mods = tx.mods();
+            if mods.cmd {
+                s.toggle_selected(seq);
+            } else if mods.shift {
+                s.select_through(seq);
+            } else {
+                s.select(Some(seq));
+            }
+        })
+        // The menu is of what is selected; a row that is not becomes the selection first.
+        .on_secondary_press(move |s: &mut WinState, at, _: &mut Tx| {
+            if !s.selection().contains(&seq) {
+                s.select(Some(seq));
+            }
+            s.context = Some(at);
+        })
         .child(cells);
     if let Some(colour) = highlight {
         line = line.child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(3.0).fill(colour));
