@@ -575,16 +575,28 @@ pub(crate) fn request_released(shared: &Shared, ruled: &mut Ruled, record: &mut 
     }
     let url_changed = edit.url.as_ref().is_some_and(|url| *url != out.url);
     let lines_given = edit.headers.is_some();
+    // What the edit's lines are not to decide: the pseudo-headers, and a Host line it
+    // leaves as it was.
+    let held_pseudo: Vec<Header> = out.headers.iter().filter(|h| h.name.starts_with(':')).cloned().collect();
+    let held_host = http1::header(&out.headers, "host").map(|value| value.to_vec());
     let Edited { lines: lines_changed, body: body_changed, framing_kept } = edit_message(&mut out.headers, whole, edit.headers, edit.body, held.decoded, h2);
     if framing_kept {
         record.note(&framing_kept_note(&held.rule, Phase::Request));
     }
+    // An HTTP/2 request's pseudo-headers are not lines an edit moves, drops or changes:
+    // those that were held go first again, in their order, and say what method and URL say.
+    if h2 && lines_given {
+        out.headers.retain(|h| !h.name.starts_with(':'));
+        out.headers.splice(0..0, held_pseudo);
+    }
     if let Some(url) = edit.url.filter(|_| url_changed) {
+        let host_kept = http1::header(&out.headers, "host").map(|value| value.to_vec()) == held_host;
         match lines_given {
-            // The lines are as they were given: only what repeats the URL follows it.
-            true => out.url = url,
+            // The lines are as they were given, but for a Host line the edit left as it
+            // was: that follows the URL, as when the URL alone is edited.
+            true if !host_kept => out.url = url,
             // As for a rewrite: the Host line follows a URL that names another host.
-            false => rewrite::retarget(out, url),
+            _ => rewrite::retarget(out, url),
         }
     }
     sync_pseudo(out);

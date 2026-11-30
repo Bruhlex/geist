@@ -944,6 +944,26 @@ impl Model {
         self.version += 1;
     }
 
+    /// The proxy's devices now, each by name with its tunnel address: an address a
+    /// connection line once named another device at (one that was removed, whose address
+    /// another has now) is not taken for that device any more. What comes from it is filed
+    /// by the address until a line of the device that has it names it. What was filed under
+    /// the old name stays there.
+    pub fn devices_known(&mut self, devices: &[(String, String)]) {
+        let stale: Vec<String> = self
+            .peer_at
+            .iter()
+            .filter(|(address, group)| {
+                let name = self.device_of(**group);
+                !devices.iter().any(|(holder, at)| at == *address && Some(holder) == name.as_ref())
+            })
+            .map(|(address, _)| address.clone())
+            .collect();
+        for address in stale {
+            self.peer_at.remove(&address);
+        }
+    }
+
     /// A connection's line said that the device of group `device` has tunnel address
     /// `address`: what came from that address without a line of its own (plain HTTP) and
     /// was filed under the address is the device's from now on, and so is what comes.

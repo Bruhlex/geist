@@ -44,6 +44,12 @@ pub fn in_subnet(addr: Ipv4Addr) -> bool {
     addr.octets()[..3] == SERVER_ADDR.octets()[..3]
 }
 
+/// The address of the tunnel's network whose last octet is `host`.
+pub(crate) fn host_address(host: u8) -> Ipv4Addr {
+    let [a, b, c, _] = SERVER_ADDR.octets();
+    Ipv4Addr::new(a, b, c, host)
+}
+
 /// The port of the server's DNS, and of its page with the certificate steps.
 pub const DNS_PORT: u16 = 53;
 pub const PAGE_PORT: u16 = 80;

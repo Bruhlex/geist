@@ -434,8 +434,9 @@ enum BreakpointCommand {
     },
     /// List the exchanges a running proxy holds now: `ID  phase  #SEQ  …`
     Held {
-        /// As JSON, as the control socket answers: each with its `head` (what an edit can
-        /// change) and its body as `body_b64`
+        /// As JSON, as the control socket lists them, each with its `head` (what an edit
+        /// can change) and its body as `body_b64` (asked for by itself: the control
+        /// socket's list gives only its length)
         #[arg(long)]
         json: bool,
         #[command(flatten)]
@@ -1127,16 +1128,12 @@ fn held_line(held: &serde_json::Value) -> String {
         Some(status) => format!("{status}  "),
         None => String::new(),
     };
-    let body = match (held["body_b64"].as_str(), held["body_too_large"].as_bool()) {
+    let body = match (held["body_length"].as_u64(), held["body_too_large"].as_bool()) {
         (_, Some(true)) => "a body too large to hold, which goes on as it came".to_string(),
-        (Some(encoded), _) => {
-            // How long what base64 stands for is: three bytes for four characters, less the padding.
-            let bytes = (encoded.len() / 4 * 3).saturating_sub(encoded.bytes().rev().take_while(|b| *b == b'=').count());
-            match held["body_decoded_from"].as_str() {
-                Some(coding) => format!("{bytes} bytes, decoded from {coding}"),
-                None => format!("{bytes} bytes"),
-            }
-        }
+        (Some(bytes), _) => match held["body_decoded_from"].as_str() {
+            Some(coding) => format!("{bytes} bytes, decoded from {coding}"),
+            None => format!("{bytes} bytes"),
+        },
         (None, _) => "no body".to_string(),
     };
     format!("{}  {:<8}  #{}  {status}{} {}  ({}, {body}, since {})", number("id"), text("phase"), number("seq"), text("method"), text("url"), text("rule"), text("since"))
@@ -1165,8 +1162,16 @@ fn breakpoint(command: BreakpointCommand) -> io::Result<()> {
         }
         BreakpointCommand::Held { json, control } => {
             let reply = asked_soon(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "list"}))?;
-            let held = reply["held"].as_array().cloned().unwrap_or_default();
+            let mut held = reply["held"].as_array().cloned().unwrap_or_default();
             if json {
+                // The list says how long each body is; the bodies are asked for one by one,
+                // so that each comes out with its `head` as an edit is made from them. One
+                // that is let go of meanwhile has none.
+                for one in &mut held {
+                    let id = one["id"].as_u64().unwrap_or(0);
+                    let body = asked_soon(&control.path(), &serde_json::json!({"cmd": "breakpoints", "op": "body", "id": id})).map(|body| body["body_b64"].clone());
+                    one["body_b64"] = body.unwrap_or(serde_json::Value::Null);
+                }
                 let mut text = serde_json::to_string_pretty(&held).map_err(io::Error::other)?;
                 text.push('\n');
                 return print(&text);

@@ -43,8 +43,8 @@ pub const TUNNEL_MTU: usize = 1280;
 /// A socket's receive buffer: the largest window TCP has without scaling.
 const RX_BUFFER: usize = 65535;
 const TX_BUFFER: usize = 65535;
-/// How long a connection the proxy has let go of may take to deliver what is still in its
-/// transmit buffer and to close; then it is reset.
+/// How long a socket that is over is kept for what it still has to say (its reset) to go
+/// out; and how long a half-open one is, past the handshake's time.
 const LINGER: Duration = Duration::from_secs(5);
 /// A connection that is silent is probed this often, and one whose device has not been
 /// heard for [`DEAD_AFTER`] is ended: a phone that left without closing does not keep
@@ -144,12 +144,25 @@ struct Conn {
     _place: OwnedSemaphorePermit,
     /// The proxy has the stream.
     handed: bool,
-    /// The proxy has let go of the stream; the socket closes and is then removed, at the
-    /// latest at this moment.
-    released: Option<Instant>,
+    /// The proxy has let go of the stream: what is in the transmit buffer is still
+    /// delivered, then the socket closes and is removed.
+    released: Option<Released>,
     /// The device closed its side (a FIN came): the end of what can be read is an end,
     /// not a reset.
     remote_fin: bool,
+}
+
+/// A connection the proxy has let go of, on its way to its end. It is kept as long as the
+/// device takes what is left to send — however slowly: an app that is suspended a while
+/// gets the tail of its response — and reset only when the device has taken nothing of it
+/// for its idle bound ([`DEAD_AFTER`], the same as for a device that is silent).
+struct Released {
+    /// How much was left to send when it was last looked at, and when that last shrank.
+    queued: usize,
+    progress: Instant,
+    /// When the socket was first seen closed (by its FIN being acknowledged, a reset, or
+    /// the device's silence): it is removed once what that says has gone out.
+    closed: Option<Instant>,
 }
 
 /// What became of a SYN.
@@ -281,9 +294,15 @@ impl Inner {
     /// at once: left listening, it would answer the next SYN for that address — somebody
     /// else's, perhaps — under this one's name. The same after a reset (`rst`): one that
     /// ends a connection before it is up puts its socket back to listening.
+    ///
+    /// A packet the stack could not take now — the queue of what it sends is full — is
+    /// dropped, as a network drops what does not fit, and the device sends it again. Left
+    /// queued it would be taken later, and a SYN then finds its socket gone and is answered
+    /// with a reset: "connection refused" in the middle of a heavy download.
     pub fn feed(&mut self, packet: Vec<u8>, rst: bool) {
         self.device.rx.push_back(packet);
         self.poll();
+        self.device.rx.clear();
         if let Some(handle) = self.fresh.take() {
             let socket = self.sockets.get::<tcp::Socket>(handle);
             let from = self.conns.get(&handle).map(|conn| IpEndpoint::new(IpAddress::Ipv4(*conn.src.ip()), conn.src.port()));
@@ -345,15 +364,24 @@ impl Inner {
                         ready.push(WgStream { net: net.clone(), handle: *handle, peer: conn.peer, name: conn.name.clone(), src: SocketAddr::V4(conn.src), dst: SocketAddr::V4(conn.dst) });
                     }
                 }
-            } else if let Some(until) = conn.released {
+            } else if let Some(released) = &mut conn.released {
+                let queued = socket.send_queue();
+                if queued < released.queued {
+                    (released.queued, released.progress) = (queued, now);
+                }
                 match state {
                     // Over. (After a reset of the proxy's own the socket still names the
                     // other end until that reset has gone out.)
-                    State::Closed if socket.remote_endpoint().is_none() || now > until + LINGER => gone.push(*handle),
+                    State::Closed => {
+                        let since = *released.closed.get_or_insert(now);
+                        if socket.remote_endpoint().is_none() || now > since + LINGER {
+                            gone.push(*handle);
+                        }
+                    }
                     // Closed both ways; nothing is gained by keeping it for late packets.
                     State::TimeWait => gone.push(*handle),
-                    State::Closed => {}
-                    _ if now > until => socket.abort(),
+                    // The device has taken nothing of what is left for its idle bound.
+                    _ if now.duration_since(released.progress) > DEAD_AFTER => socket.abort(),
                     _ => {}
                 }
             }
@@ -476,8 +504,9 @@ impl Drop for WgStream {
         let mut inner = self.net.lock();
         let inner = &mut *inner;
         if let Some(conn) = inner.conns.get_mut(&self.handle) {
-            conn.released = Some(Instant::now() + LINGER);
-            inner.sockets.get_mut::<tcp::Socket>(self.handle).close();
+            let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
+            conn.released = Some(Released { queued: socket.send_queue(), progress: Instant::now(), closed: None });
+            socket.close();
             self.net.wake.notify_one();
         }
     }
@@ -486,5 +515,73 @@ impl Drop for WgStream {
 impl std::fmt::Debug for WgStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WgStream").field("peer", &self.name).field("src", &self.src).field("dst", &self.dst).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber};
+    use std::net::Ipv4Addr;
+
+    fn syn(src: SocketAddrV4, dst: SocketAddrV4) -> Vec<u8> {
+        let tcp = TcpRepr {
+            src_port: src.port(),
+            dst_port: dst.port(),
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(1000),
+            ack_number: None,
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: Some(1200),
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip = Ipv4Repr { src_addr: *src.ip(), dst_addr: *dst.ip(), next_header: IpProtocol::Tcp, payload_len: tcp.buffer_len(), hop_limit: 64 };
+        let mut packet = vec![0u8; ip.buffer_len() + tcp.buffer_len()];
+        let checksums = ChecksumCapabilities::default();
+        ip.emit(&mut Ipv4Packet::new_unchecked(&mut packet[..]), &checksums);
+        let at = ip.buffer_len();
+        tcp.emit(&mut TcpPacket::new_unchecked(&mut packet[at..]), &IpAddress::Ipv4(*src.ip()), &IpAddress::Ipv4(*dst.ip()), &checksums);
+        packet
+    }
+
+    /// The TCP flags of what the stack sends.
+    fn sent(inner: &mut Inner) -> Vec<(bool, bool)> {
+        inner.device.tx.drain(..).filter_map(|bytes| {
+            let ip = Ipv4Packet::new_checked(&bytes[..]).ok()?;
+            let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+            Some((tcp.syn() && tcp.ack(), tcp.rst()))
+        }).collect()
+    }
+
+    /// A SYN that comes while the queue of what the stack sends is full is dropped, as a
+    /// network drops what does not fit: never answered with a reset (which the device takes
+    /// for "connection refused"), so that its TCP sends it again, and then it is taken.
+    #[test]
+    fn a_syn_under_queue_pressure_is_dropped_not_reset() {
+        let net = Net::new(7);
+        let places = Arc::new(Semaphore::new(8));
+        let name: Arc<str> = Arc::from("iPhone");
+        let peer = PeerId::from_public_key([1; 32]);
+        let (src, dst) = (SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 2), 50000), SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 443));
+        let mut inner = net.lock();
+        for _ in 0..TX_QUEUE {
+            inner.device.tx.push_back(vec![0u8; 20]);
+        }
+        assert_eq!(inner.syn(peer, &name, src, dst, &places, 4), Syn::Take);
+        inner.feed(syn(src, dst), false);
+        // The queue drains; the stack is looked at again: nothing answers that SYN.
+        inner.device.tx.clear();
+        inner.poll();
+        assert_eq!(sent(&mut inner), Vec::<(bool, bool)>::new(), "the SYN was answered");
+        assert_eq!(inner.connections(), 0);
+        // Sent again, it is taken.
+        assert_eq!(inner.syn(peer, &name, src, dst, &places, 4), Syn::Take);
+        inner.feed(syn(src, dst), false);
+        assert_eq!(sent(&mut inner), [(true, false)], "a SYN-ACK");
     }
 }

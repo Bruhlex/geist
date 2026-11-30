@@ -255,7 +255,8 @@ async fn the_state_file_is_private_and_round_trips() {
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(json["version"], 1);
     assert_eq!(json["subnet"], "10.77.0.0/24");
-    assert_eq!(json.as_object().unwrap().keys().collect::<Vec<_>>(), ["version", "server", "subnet", "peers"]);
+    assert_eq!(json.as_object().unwrap().keys().collect::<Vec<_>>(), ["version", "server", "subnet", "last_address", "peers"]);
+    assert_eq!(json["last_address"], "10.77.0.3", "the address given last: the next is given after it");
     assert_eq!(json["server"].as_object().unwrap().keys().collect::<Vec<_>>(), ["private_key", "public_key"]);
     assert_eq!(json["server"]["public_key"], BASE64.encode(peers.server_public_key()));
     let first = &json["peers"][0];
@@ -289,7 +290,9 @@ async fn the_state_file_is_private_and_round_trips() {
     assert_eq!(again.profile("iPhone", "192.0.2.1:51820").unwrap(), profile);
     assert_eq!(std::fs::read_to_string(&state).unwrap(), text, "loading changed the file");
 
-    // Names are one per peer and fit on a line; an address that became free is given again.
+    // Names are one per peer and fit on a line. An address that became free is not given
+    // again while the network has others never given: what a session recorded from it stays
+    // the device's that had it.
     // (1 to 32 of letters, digits, space, `.`, `_` and `-`: nothing a terminal, a page or a
     // file name could take for anything but a name.)
     for bad in ["iPhone", "", "  ", " iPad", "iPad ", "two\nlines", &"x".repeat(200), &"x".repeat(33), "Anna's iPad", "a/b", "<b>", "caf\u{e9}", "a\u{1b}[2J"] {
@@ -299,15 +302,46 @@ async fn the_state_file_is_private_and_round_trips() {
     assert!(again.remove("iPhone").unwrap());
     assert!(!again.remove("iPhone").unwrap());
     assert_eq!(again.profile("iPhone", "192.0.2.1:51820"), None);
-    assert_eq!(again.add("Pixel").unwrap().address, Ipv4Addr::new(10, 77, 0, 2));
-    assert_eq!(again.add(&"x".repeat(32)).unwrap().address, Ipv4Addr::new(10, 77, 0, 4));
+    assert_eq!(again.add("Pixel").unwrap().address, Ipv4Addr::new(10, 77, 0, 4));
+    assert_eq!(again.add(&"x".repeat(32)).unwrap().address, Ipv4Addr::new(10, 77, 0, 5));
     assert!(again.remove(&"x".repeat(32)).unwrap());
-    assert_eq!(Peers::load(&state).unwrap().list().iter().map(|p| p.name.clone()).collect::<Vec<_>>(), ["Anna_s iPad 2.0-x", "Pixel"]);
+    // Also after the state is read again.
+    let reread = Peers::load(&state).unwrap();
+    assert_eq!(reread.add("Fresh").unwrap().address, Ipv4Addr::new(10, 77, 0, 6));
+    assert_eq!(Peers::load(&state).unwrap().list().iter().map(|p| p.name.clone()).collect::<Vec<_>>(), ["Anna_s iPad 2.0-x", "Pixel", "Fresh"]);
 
     // A file that is not the state is an error that names the file and shows nothing of it.
     std::fs::write(&state, format!("{{\"version\":1,\"server\":{{\"private_key\":\"{}\"", "c2VjcmV0")).unwrap();
     let broken = Peers::load(&state).map(|_| ()).expect_err("half a file was read as the state");
     assert!(broken.to_string().contains("wireguard.json") && !broken.to_string().contains("c2VjcmV0"), "{broken}");
+}
+
+/// When every address has been given once, the next device gets the lowest one that is
+/// free again (and a state file of an earlier version, which does not say which address
+/// was given last, goes on after the highest one in use).
+#[tokio::test]
+async fn addresses_are_given_in_turn_and_again_only_when_every_one_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("wireguard.json");
+    let peers = Peers::load(&state).unwrap();
+    for n in 2..=254u8 {
+        assert_eq!(peers.add(&format!("d{n}")).unwrap().address, Ipv4Addr::new(10, 77, 0, n));
+    }
+    assert!(peers.add("one too many").is_err());
+    assert!(peers.remove("d40").unwrap() && peers.remove("d7").unwrap());
+    assert_eq!(peers.add("wraps").unwrap().address, Ipv4Addr::new(10, 77, 0, 7));
+    assert_eq!(peers.add("and on").unwrap().address, Ipv4Addr::new(10, 77, 0, 40));
+
+    let old = tmp.path().join("old.json");
+    let peers = Peers::load(&old).unwrap();
+    peers.add("a").unwrap();
+    peers.add("b").unwrap();
+    peers.add("c").unwrap();
+    assert!(peers.remove("c").unwrap());
+    let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&old).unwrap()).unwrap();
+    json.as_object_mut().unwrap().remove("last_address");
+    std::fs::write(&old, json.to_string()).unwrap();
+    assert_eq!(Peers::load(&old).unwrap().add("d").unwrap().address, Ipv4Addr::new(10, 77, 0, 4));
 }
 
 #[tokio::test]
@@ -693,7 +727,9 @@ async fn a_peer_cannot_take_all_connection_slots() {
     // A place that is given back is taken by the next connection that asks.
     held.remove(0);
     let again = phone.connect_within(site, Duration::from_secs(20)).await.expect("a place that was given back was not given again");
-    assert_eq!(tunnel.stack().stats().tcp_accepted, 6);
+    // The phone has its SYN-ACK; the proxy counts the connection once the phone's ACK of it
+    // has been taken in, a moment later: waited for, not read at once.
+    tunnel.stats(|s| s.tcp_accepted == 6).await;
     drop((held, again));
 }
 
@@ -780,6 +816,32 @@ async fn local_targets_are_refused_to_a_peer_by_default() {
     assert!(got.try_recv().is_err(), "the proxy connected to the local service for a peer");
     let mut buf = [0u8; 16];
     assert!(tokio::time::timeout(SHORT, echo.recv_from(&mut buf)).await.is_err(), "a peer's datagram reached a local service");
+}
+
+/// A connection the proxy has let go of (a `Connection: close` response written whole, the
+/// stream dropped) still delivers what is in its transmit buffer to a device that is slow to
+/// take it — an app that is suspended for a while — and then closes with a FIN; it is not
+/// reset after a few seconds with the tail undelivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_stream_is_delivered_whole_to_a_slow_reader() {
+    const LEN: usize = 100 * 1024;
+    let origin = common::origin_raw_h1();
+    let body = payload(LEN, 3);
+    let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\nConnection: close\r\n\r\n").into_bytes();
+    response.extend_from_slice(&body);
+    origin.respond_with(response);
+    let tunnel = Tunnel::start(|_| {}).await;
+    let phone = tunnel.phone().await;
+    let mut stream = phone.connect(origin.addr).await;
+    stream.write_all(format!("GET /slow HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    // The app reads nothing for a while: its window closes, the rest waits in the proxy's
+    // transmit buffer, and the proxy has let go of the stream.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let mut got = Vec::new();
+    tokio::time::timeout(LONG * 4, stream.read_to_end(&mut got)).await.expect("the stream neither ended nor was delivered").expect("the stream was reset");
+    let at = got.windows(4).position(|w| w == b"\r\n\r\n").expect("no head") + 4;
+    assert_eq!(got.len() - at, LEN, "the tail of the body was lost");
+    assert!(got[at..] == body[..]);
 }
 
 /// This Mac's own address on the network is a local target for a device like loopback is:
@@ -1380,6 +1442,56 @@ async fn aaaa_is_answered_empty_and_other_types_notimp() {
     assert_eq!(stack.names().get(id, Ipv4Addr::new(203, 0, 113, 8)).as_deref(), Some("site.test"));
     assert_eq!(stack.names().len(id), 2);
     assert!(tunnel.lines("udp").is_empty() && tunnel.proxy.entries(0).await.is_empty(), "a DNS question left a record");
+}
+
+/// The server's own DNS answers do not wait in the queue the UDP flows' answers wait in: a
+/// fast flow that keeps that queue full (a download over QUIC, say) does not make the
+/// device's name lookups go unanswered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fast_udp_flow_does_not_crowd_out_the_servers_dns_answers() {
+    // Eight "sites", each answering its first datagram with as many as it can send for
+    // three seconds: more than the stack can put into the tunnel.
+    let mut sites = Vec::new();
+    for _ in 0..8 {
+        let site = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(addr) = site.local_addr().unwrap() else { unreachable!() };
+        sites.push(addr);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let Ok((_, from)) = site.recv_from(&mut buf).await else { return };
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < until {
+                for _ in 0..64 {
+                    let _ = site.send_to(&[7u8; 200], from).await;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+    }
+    let tunnel = Tunnel::start(|_| {}).await;
+    tunnel.resolver(|name| if name == "site.test" { Lookup::Found(vec![Ipv4Addr::new(203, 0, 113, 7)]) } else { Lookup::NoSuchName });
+    let phone = tunnel.phone().await;
+    for (n, site) in sites.iter().enumerate() {
+        phone.udp_send(6100 + n as u16, *site, b"go");
+    }
+    // The flood has begun: the flows' queue is full now.
+    phone.recv_other(LONG).await.expect("the flood never came");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let query = dns_query(6001, "site.test", A);
+    phone.udp_send(6001, DNS, &query);
+    let deadline = tokio::time::Instant::now() + LONG;
+    let mut flood = 0usize;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let packet = phone.recv_other(left).await.unwrap_or_else(|| panic!("the server's DNS answer was lost under the flood ({flood} flood packets came)"));
+        let (from, from_port, _, to_port, payload) = udp_of(&packet);
+        if (from, from_port, to_port) == (SERVER, 53, 6001) {
+            assert_eq!(dns_answer(&payload, &query).rcode, 0);
+            break;
+        }
+        flood += 1;
+    }
+    assert!(flood > 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

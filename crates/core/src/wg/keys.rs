@@ -6,8 +6,15 @@
 //!
 //! ```json
 //! {"version":1,"server":{"private_key":"…","public_key":"…"},"subnet":"10.77.0.0/24",
+//!  "last_address":"10.77.0.2"|null,
 //!  "peers":[{"name":"iPhone","private_key":"…","public_key":"…","address":"10.77.0.2","created":"…"}]}
 //! ```
+//!
+//! `last_address` is the address given last: the next device gets the next free one after
+//! it, and an address is given again only when every one of the network has been given
+//! once (then the lowest free one). So what a session recorded from an address stays the
+//! device's that had it when a device is removed and another added. A file without it (an
+//! earlier one) goes on after the highest address in use.
 //!
 //! Keys are base64 as WireGuard writes them. The file holds every private key of the
 //! tunnel: it has mode 0600, its directory 0700 when this makes it, and it is written
@@ -74,6 +81,8 @@ impl fmt::Debug for Peer {
 struct State {
     server_private: [u8; 32],
     server_public: [u8; 32],
+    /// The last octet of the address given last.
+    last: Option<u8>,
     peers: Vec<Peer>,
 }
 
@@ -188,7 +197,17 @@ impl State {
             let created = entry["created"].as_str().unwrap_or_default().to_string();
             peers.push(Peer { name: name.to_string(), public_key, private_key, address, created });
         }
-        Ok(State { server_private, server_public, peers })
+        let last = match &json["last_address"] {
+            Value::Null => peers.iter().map(|p| p.address.octets()[3]).max(),
+            given => {
+                let address: Ipv4Addr = given.as_str().and_then(|a| a.parse().ok()).ok_or("its last_address is not an address")?;
+                if !super::in_subnet(address) || !HOSTS.contains(&address.octets()[3]) {
+                    return Err(format!("its last_address is not a peer's address in {SUBNET}"));
+                }
+                Some(address.octets()[3])
+            }
+        };
+        Ok(State { server_private, server_public, last, peers })
     }
 
     fn to_json(&self) -> Value {
@@ -201,6 +220,7 @@ impl State {
             "version": 1,
             "server": {"private_key": BASE64.encode(self.server_private), "public_key": BASE64.encode(self.server_public)},
             "subnet": SUBNET,
+            "last_address": self.last.map(|host| super::host_address(host).to_string()),
             "peers": peers,
         })
     }
@@ -251,7 +271,7 @@ impl Peers {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let server_private = random_key()?;
-                let state = State { server_private, server_public: public_of(&server_private), peers: Vec::new() };
+                let state = State { server_private, server_public: public_of(&server_private), last: None, peers: Vec::new() };
                 state.save(path)?;
                 state
             }
@@ -269,7 +289,8 @@ impl Peers {
         &self.inner.path
     }
 
-    /// Makes a peer: a key pair of its own and the lowest address that is free. The name
+    /// Makes a peer: a key pair of its own and the next address after the one given last
+    /// that is free (the lowest free one once the last of the network was given). The name
     /// is what people call the device; it must be one [`check_peer_name`] accepts and not
     /// another peer's. Refused names are `InvalidInput`.
     pub fn add(&self, name: &str) -> io::Result<Peer> {
@@ -279,14 +300,18 @@ impl Peers {
         if state.peers.iter().any(|p| p.name == name) {
             return Err(refused(format!("there is a device named {name:?} already")));
         }
-        let host = HOSTS.clone().find(|host| !state.peers.iter().any(|p| p.address.octets()[3] == *host)).ok_or_else(|| refused(format!("no address is free in {SUBNET}: remove a peer first")))?;
-        let [a, b, c, _] = SERVER_ADDR.octets();
+        let after = state.last.map_or(*HOSTS.start(), |last| last.saturating_add(1));
+        let free = |host: &u8| !state.peers.iter().any(|p| p.address.octets()[3] == *host);
+        let host = HOSTS.clone().filter(|host| *host >= after).chain(HOSTS.clone().filter(|host| *host < after)).find(free);
+        let host = host.ok_or_else(|| refused(format!("no address is free in {SUBNET}: remove a peer first")))?;
         let private_key = random_key()?;
         let created = time::OffsetDateTime::now_utc().replace_nanosecond(0).ok().and_then(|now| now.format(&time::format_description::well_known::Rfc3339).ok()).unwrap_or_default();
-        let peer = Peer { name: name.to_string(), public_key: public_of(&private_key), private_key, address: Ipv4Addr::new(a, b, c, host), created };
+        let peer = Peer { name: name.to_string(), public_key: public_of(&private_key), private_key, address: super::host_address(host), created };
         state.peers.push(peer.clone());
+        let before = state.last.replace(host);
         if let Err(e) = state.save(&self.inner.path) {
             state.peers.pop();
+            state.last = before;
             return Err(e);
         }
         self.inner.generation.fetch_add(1, Ordering::SeqCst);

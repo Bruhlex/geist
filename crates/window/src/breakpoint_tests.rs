@@ -36,12 +36,19 @@ fn held(s: &mut WinState, n: usize) {
     pump_until(s, &format!("{n} held exchange(s)"), |s| s.model.held_count() == n && s.held.list.len() == n);
 }
 
-/// The exchange that was recorded last, selected as a press on its row selects it.
+/// The exchange that was recorded last, selected as a press on its row selects it; when
+/// it is held, once its pane has the body it asked the proxy for.
 fn select_last(s: &mut WinState) -> u64 {
     let seq = s.rows().iter().filter_map(|row| if let crate::model::Row::Entry { seq, .. } = row { Some(*seq) } else { None }).next_back().expect("a row");
     s.screen = Screen::Traffic;
     s.select(Some(seq));
+    opened(s);
     seq
+}
+
+/// Waits until the pane that is shown, if one is, has the body it asked the proxy for.
+fn opened(s: &mut WinState) {
+    pump_until(s, "the held body", |s| s.shown_hold().is_none_or(|pane| !pane.wants_body()));
 }
 
 fn b64(text: &str) -> String {
@@ -71,6 +78,15 @@ fn executing_a_held_exchange_sends_resume_with_the_edit() {
     assert_eq!(names, ["Host", "X-Trace", "Accept", "Content-Type", "Content-Length"]);
     assert_eq!((pane.method.text.as_str(), pane.url.text.as_str(), pane.body.text.as_str(), pane.body_state, pane.json), ("POST", b.site.url("/bp/pay").as_str(), "{\"amount\":5}", BodyState::Text, true));
     assert!(!pane.changed() && pane.edit() == Ok(None));
+    // The list the window asks for every two seconds carries no body: the pane asked for
+    // its body once, and keeps it however often the list is read again.
+    assert_eq!((item.body_length, b.tap.sent("breakpoints", "body")), (Some(12), vec![json!({"cmd": "breakpoints", "op": "body", "id": item.id})]));
+    for _ in 0..3 {
+        b.s.read_held();
+        pump_until(&mut b.s, "the list", |s| !s.held.list.is_empty());
+    }
+    assert_eq!(b.tap.sent("breakpoints", "body").len(), 1);
+    assert_eq!(b.s.shown_hold().unwrap().body.text, "{\"amount\":5}");
 
     // Changed in the pane: the URL, a line taken out, a line changed, one added, the body.
     let id = item.id;
@@ -279,15 +295,20 @@ fn a_held_exchange_released_elsewhere_leaves_the_pane() {
     drop(s);
     drop(tmp);
 
-    // Nobody answers in time: it goes on by itself, and the pane says so.
-    let mut b = bench_with(both_kinds(), Some(Duration::from_millis(1500)));
+    // Nobody answers in time: it goes on by itself, and the pane says so. The time is long
+    // enough for the window to see the hold under a full parallel run (the feed, then a
+    // worker's round trip to the proxy), and the end is waited for as the index says it,
+    // not by a clock of the test's own.
+    let mut b = bench_with(both_kinds(), Some(Duration::from_secs(5)));
     let client = post(&b, "/bp/slow", "hello");
     held(&mut b.s, 1);
     let seq = select_last(&mut b.s);
     let pane = b.s.shown_hold().unwrap();
-    assert_eq!(pane.item.timeout_ms, Some(1500));
-    assert!(pane.item.left_ms(crate::breakpoint_ui::now_ms()).is_some_and(|left| left <= 1500));
+    let id = pane.item.id;
+    assert_eq!(pane.item.timeout_ms, Some(5000));
+    assert!(pane.item.left_ms(crate::breakpoint_ui::now_ms()).is_some_and(|left| left <= 5000));
     // The index says it ended; the window asks what is held now.
+    pump_until(&mut b.s, "the index to say the hold timed out", |s| s.model.released(seq) == Some((id, "timeout")));
     held(&mut b.s, 0);
     assert!(b.s.shown_hold().is_none());
     assert_eq!(b.s.hold_notice().unwrap(), (seq, format!("Exchange {seq} is not held any more: nobody answered in time, and it went on as it was.")));
@@ -325,6 +346,7 @@ fn several_held_exchanges_are_gone_through_and_executed_together() {
     b.s.show_next_held();
     assert_eq!((b.s.selected, b.s.shown_hold().map(|pane| pane.item.id), b.s.held.pinned), (Some(1), Some(1), None));
     b.s.show_next_held();
+    opened(&mut b.s);
     assert_eq!((b.s.selected, b.s.shown_hold().map(|pane| pane.item.id)), (Some(2), Some(2)));
     b.s.held.edits.get_mut(&2).unwrap().body.replace_text("two, changed");
     b.s.show_next_held();
@@ -448,4 +470,52 @@ fn a_listed_hold_is_read_and_an_edit_names_only_what_differs() {
     assert_eq!((pane.body_state, pane.edit()), (BodyState::Text, Ok(None)));
     pane.body.replace_text("x");
     assert_eq!(pane.edit(), Ok(Some(json!({"body_b64": b64("x")}))));
+}
+
+/// Two header values that are not text and look the same once shown (each byte that is no
+/// UTF-8 is shown as U+FFFD) keep each their own bytes: a pane nobody touched names no
+/// change, and a line that was moved goes back with the bytes it came with.
+#[test]
+fn header_values_that_look_alike_keep_their_own_bytes() {
+    let listed = json!({
+        "id": 7, "seq": 12, "phase": "request", "since": "2026-11-30T10:14:02.150+01:00",
+        "head": {"method": "GET", "url": "https://shop.example.com/", "headers": [["x-a", {"base64": BASE64.encode([0xff, b'a'])}], ["x-b", {"base64": BASE64.encode([0xfe, b'a'])}]]},
+        "body_length": null, "body_too_large": false, "rule": "breakpoints#0", "method": "GET", "url": "https://shop.example.com/"});
+    let item = HeldItem::from_json(&listed).unwrap();
+    let mut pane = BreakEdit::of(item);
+    assert_eq!(pane.header_edits[0].value.text, pane.header_edits[1].value.text, "they look alike");
+    assert_eq!(pane.edit(), Ok(None), "an untouched pane offers a change");
+    pane.move_row(1, -1);
+    assert_eq!(pane.edit(), Ok(Some(json!({"headers": [["x-b", {"base64": BASE64.encode([0xfe, b'a'])}], ["x-a", {"base64": BASE64.encode([0xff, b'a'])}]]}))));
+    // A value that is typed over is what was typed.
+    pane.header_edits[0].value.replace_text("plain");
+    pane.absorb();
+    assert_eq!(pane.edit(), Ok(Some(json!({"headers": [["x-b", "plain"], ["x-a", {"base64": BASE64.encode([0xff, b'a'])}]]}))));
+}
+
+/// A held HTTP/2 request: its pseudo-headers are no rows to edit. They are shown as what
+/// the method and the URL make of them, and go back as they came (the proxy has them say
+/// what method and URL say); an edit of the URL alone names the URL alone.
+#[test]
+fn the_pseudo_headers_of_a_held_http2_request_are_shown_not_edited() {
+    let listed = json!({
+        "id": 3, "seq": 4, "phase": "request", "since": "2026-11-30T10:14:02.150+01:00",
+        "head": {"method": "GET", "url": "https://shop.example.com/a?x=1", "headers": [[":method", "GET"], [":scheme", "https"], [":authority", "shop.example.com"], [":path", "/a?x=1"], ["accept", "*/*"]]},
+        "body_length": null, "body_too_large": false, "rule": "breakpoints#0", "method": "GET", "url": "https://shop.example.com/a?x=1"});
+    let mut pane = BreakEdit::of(HeldItem::from_json(&listed).unwrap());
+    assert_eq!(pane.headers.iter().map(|line| line.name.as_str()).collect::<Vec<_>>(), ["accept"], "pseudo-headers are not rows");
+    let shown = |pane: &BreakEdit| pane.pseudo_shown().into_iter().map(|(n, v)| format!("{n}: {v}")).collect::<Vec<_>>();
+    assert_eq!(shown(&pane), [":method: GET", ":scheme: https", ":authority: shop.example.com", ":path: /a?x=1"]);
+    assert_eq!(pane.edit(), Ok(None));
+    // Moving the only row there is, or removing it, never moves a pseudo-header.
+    pane.move_row(0, -1);
+    assert_eq!(pane.edit(), Ok(None));
+    pane.method.replace_text("POST");
+    pane.url.replace_text("https://other.test:8443/b");
+    assert_eq!(shown(&pane), [":method: POST", ":scheme: https", ":authority: other.test:8443", ":path: /b"]);
+    assert_eq!(pane.edit(), Ok(Some(json!({"method": "POST", "url": "https://other.test:8443/b"}))));
+    // With a line changed too, the lines go back with the pseudo-headers first, as held.
+    pane.header_edits[0].value.replace_text("text/html");
+    pane.absorb();
+    assert_eq!(pane.edit().unwrap().unwrap()["headers"], json!([[":method", "GET"], [":scheme", "https"], [":authority", "shop.example.com"], [":path", "/a?x=1"], ["accept", "text/html"]]));
 }

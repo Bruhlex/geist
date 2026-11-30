@@ -178,7 +178,8 @@ impl Edit {
         }
         if let Some(headers) = &self.headers {
             // Pseudo-headers are lines only where the held head has them (an HTTP/2
-            // request): there they are kept as given, and say what method and URL say.
+            // request), and even there an edit does not decide them: the held ones go on
+            // first, as they were, saying what method and URL say.
             let pseudo_ok = held.phase == Phase::Request && held.head.headers.iter().any(|h| h.name.starts_with(':'));
             for h in headers {
                 let name_ok = token(&h.name) || (pseudo_ok && h.name.strip_prefix(':').is_some_and(token));
@@ -255,7 +256,8 @@ pub struct Held {
     /// When it was held (RFC 3339, as the index tells time).
     pub since: String,
     pub head: HeldHead,
-    pub body: Option<Vec<u8>>,
+    /// Shared, not copied: listing what is held hands the same bytes on.
+    pub body: Option<Arc<[u8]>>,
     pub body_too_large: bool,
     pub decoded_from: Option<&'static str>,
     pub takes_body: bool,
@@ -263,12 +265,15 @@ pub struct Held {
 
 impl Held {
     /// As `{"cmd":"breakpoints","op":"list"}` answers:
-    /// `{"id","seq","phase","since","head":{…},"body_b64":"…"|null,"body_too_large":false}`
+    /// `{"id","seq","phase","since","head":{…},"body_length":N|null,"body_too_large":false}`
     /// and beside them the breakpoint (`rule`), the request the exchange is (`method`,
     /// `url`) and, when the body is shown decoded, the coding it came under
     /// (`body_decoded_from`). `head` is what an edit can change: at the request
     /// `{"method","url","headers"}`, at the response `{"status","headers"}`; with
-    /// `body_b64` beside it, it is an `edit`.
+    /// `body_b64` beside it, it is an `edit`. The body itself is not in the list (it is
+    /// asked for every two seconds while anything is held, and a body may be megabytes):
+    /// `body_length` is how long it is, `null` when there is none or it was too large to
+    /// hold; [`Held::body_json`] is the body.
     pub fn to_json(&self) -> Value {
         let head = match self.phase {
             Phase::Request => json!({"method": self.head.method, "url": self.head.url, "headers": headers_json(&self.head.headers)}),
@@ -280,11 +285,22 @@ impl Held {
             "phase": self.phase.as_str(),
             "since": self.since,
             "head": head,
-            "body_b64": self.body.as_ref().map(|body| BASE64.encode(body)),
+            "body_length": self.body.as_ref().map(|body| body.len()),
             "body_too_large": self.body_too_large,
             "rule": self.rule,
             "method": self.head.method,
             "url": self.head.url,
+            "body_decoded_from": self.decoded_from,
+        })
+    }
+
+    /// As `{"cmd":"breakpoints","op":"body","id":7}` answers:
+    /// `{"id","body_b64":"…"|null,"body_too_large":false,"body_decoded_from":null|"gzip"}`.
+    pub fn body_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "body_b64": self.body.as_ref().map(|body| BASE64.encode(body)),
+            "body_too_large": self.body_too_large,
             "body_decoded_from": self.decoded_from,
         })
     }
@@ -394,6 +410,7 @@ impl Holds {
             let id = state.last_id;
             let (tx, rx) = oneshot::channel();
             let since = crate::render::index_time(self.session.now());
+            let body = body.map(Arc::from);
             state.held.insert(id, Entry { held: Held { id, seq, phase, rule, since, head, body, body_too_large, decoded_from, takes_body }, answer: tx });
             self.line(seq, id, phase, "hit");
             (id, rx)
@@ -419,9 +436,16 @@ impl Holds {
         decision
     }
 
-    /// The exchanges that are held now, the one held longest first.
+    /// The exchanges that are held now, the one held longest first. Their bodies are
+    /// shared with the holds, not copied: the lock is held for no longer than it takes to
+    /// count references.
     pub fn list(&self) -> Vec<Held> {
         self.lock().held.values().map(|entry| entry.held.clone()).collect()
+    }
+
+    /// What is held under `id`, when anything is.
+    pub fn get(&self, id: u64) -> Option<Held> {
+        self.lock().held.get(&id).map(|entry| entry.held.clone())
     }
 
     /// Lets held exchange `id` go on, with `edit` when one is given. False when nothing is
@@ -661,13 +685,16 @@ mod tests {
         }
         assert_eq!(only(json!({"status": 404, "headers": [["x", "y"]], "body_b64": ""})).check(&response), Ok(()));
         assert_eq!(only(json!({"headers": [["content-length", "9"], ["X-New", "1"]]})).check(&held(Phase::Request, false, true)), Ok(()));
-        // What is listed of a hold: the head as an edit takes it, the body beside it.
+        // What is listed of a hold: the head as an edit takes it, the body's length beside
+        // it; the body by itself.
         let mut shown = held(Phase::Response, true, false);
-        shown.body = Some(b"hi".to_vec());
+        shown.body = Some(Arc::from(&b"hi"[..]));
         shown.decoded_from = Some("gzip");
         let json = shown.to_json();
         assert_eq!(json["head"], json!({"status": 200, "headers": [["Content-Length", "9"]]}));
-        assert_eq!((&json["id"], &json["phase"], &json["body_b64"], &json["body_too_large"], &json["body_decoded_from"]), (&json!(1), &json!("response"), &json!("aGk="), &json!(false), &json!("gzip")));
+        assert_eq!((&json["id"], &json["phase"], &json["body_length"], &json["body_too_large"], &json["body_decoded_from"]), (&json!(1), &json!("response"), &json!(2), &json!(false), &json!("gzip")));
+        assert!(json.get("body_b64").is_none(), "{json}");
+        assert_eq!(shown.body_json(), json!({"id": 1, "body_b64": "aGk=", "body_too_large": false, "body_decoded_from": "gzip"}));
         assert_eq!(Edit::from_json(&json["head"]).unwrap().check(&shown), Ok(()));
         assert_eq!(held(Phase::Request, true, false).to_json()["head"], json!({"method": "GET", "url": "http://a.test/", "headers": [["Content-Length", "9"]]}));
     }

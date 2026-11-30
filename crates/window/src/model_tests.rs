@@ -1052,3 +1052,40 @@ fn udp_lines_are_no_exchanges_and_are_counted_per_device() {
     assert_eq!(model.udp("iPhone"), before);
     assert_eq!(model.len(), 1);
 }
+
+/// Plain HTTP of a device has no connection line: it is filed by the tunnel address a
+/// connection line named a device at. When the proxy's devices say that address is another
+/// device's now (one was removed, another given its address), what comes from it is not
+/// filed under the old name; the new device's own line names it, and then it is the new
+/// device's. What was the old device's stays the old device's.
+#[test]
+fn an_address_another_device_has_now_is_not_filed_under_the_old_name() {
+    let (_tmp, s) = session();
+    append(s.dir(), &peer_conn_line(1, "10.77.0.2:50101", "iPhone"));
+    let old = exchange(&s, "10.77.0.2:50102", Some(2), "GET", "http://news.example.org/old", 200);
+    let mut model = Model::open(s.dir()).unwrap();
+    assert_eq!(model.entry(old).unwrap().peer.as_deref(), Some("iPhone"));
+    let seen = lines(s.dir()).len();
+
+    // iPhone is removed and iPad has its address.
+    model.devices_known(&[("iPad".to_string(), "10.77.0.2".to_string())]);
+    let new = exchange(&s, "10.77.0.2:50200", Some(3), "GET", "http://news.example.org/new", 200);
+    append(s.dir(), &peer_conn_line(4, "10.77.0.2:50201", "iPad"));
+    let tls = exchange(&s, "10.77.0.2:50201", Some(4), "GET", "https://m.example.com/", 200);
+    let all = lines(s.dir());
+    let mut applied = 0;
+    for line in &all[seen..] {
+        model.apply_line(line);
+        applied += 1;
+        if applied == 1 {
+            assert_ne!(model.entry(new).unwrap().peer.as_deref(), Some("iPhone"), "the new device's plain HTTP was filed under the old name");
+        }
+    }
+    assert_eq!((model.entry(new).unwrap().peer.as_deref(), model.entry(tls).unwrap().peer.as_deref()), (Some("iPad"), Some("iPad")));
+    assert_eq!(model.entry(old).unwrap().peer.as_deref(), Some("iPhone"), "what was iPhone's stays iPhone's");
+    // The device that is still where it was keeps its address.
+    model.devices_known(&[("iPad".to_string(), "10.77.0.2".to_string())]);
+    let later = exchange(&s, "10.77.0.2:50300", Some(5), "GET", "http://news.example.org/later", 200);
+    model.apply_line(lines(s.dir()).last().unwrap());
+    assert_eq!(model.entry(later).unwrap().peer.as_deref(), Some("iPad"));
+}

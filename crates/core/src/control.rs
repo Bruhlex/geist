@@ -18,14 +18,18 @@
 //!   one in force for every request that begins from then on and is written to the rule
 //!   file, then `{"ok":true}`; when a rule is wrong (or the file cannot be written),
 //!   `{"ok":false,"error":"rewrite#1: …"}` naming it, and the old rules stay in force
-//! - `{"cmd":"breakpoints","op":"list"}` → `{"ok":true,"held":[{"id":7,"seq":12,"phase":"request"|"response","since":"…","head":{…},"body_b64":"…"|null,"body_too_large":false,…}]}`:
+//! - `{"cmd":"breakpoints","op":"list"}` → `{"ok":true,"held":[{"id":7,"seq":12,"phase":"request"|"response","since":"…","head":{…},"body_length":N|null,"body_too_large":false,…}]}`:
 //!   the exchanges that breakpoints hold now ([`crate::rules::hold`]), the one held longest
 //!   first. `head` is what can be changed — `{"method","url","headers"}` at the request,
-//!   `{"status","headers"}` at the response — and `body_b64` the body, when it was read
-//!   whole (without its content coding when `body_decoded_from` names one; `null` and
-//!   `body_too_large` when it is larger than is held). Beside them: `rule`, the
-//!   breakpoint, `method` and `url`, the request the exchange is, and `timeout_ms`, how
-//!   long after `since` it goes on by itself when nobody answers
+//!   `{"status","headers"}` at the response — and `body_length` how long the body is, when
+//!   it was read whole (`null` and `body_too_large` when it is larger than is held). The
+//!   body is not in the list (a window asks for it every two seconds while anything is
+//!   held): `body` gives it. Beside them: `rule`, the breakpoint, `method` and `url`, the
+//!   request the exchange is, `body_decoded_from`, and `timeout_ms`, how long after
+//!   `since` it goes on by itself when nobody answers
+//! - `{"cmd":"breakpoints","op":"body","id":7}` → `{"ok":true,"id":7,"body_b64":"…"|null,"body_too_large":false,"body_decoded_from":null|"gzip"}`:
+//!   the body of what is held under that id, as it would go on (without its content coding
+//!   when `body_decoded_from` names one)
 //! - `{"cmd":"breakpoints","op":"resume","id":7,"edit":null|{"method","url","status","headers":[["n","v"]],"body_b64"}}`
 //!   → the exchange goes on, as it is or with what the edit names (every field of it may
 //!   be left out), then `{"ok":true}`; `{"ok":false,"error":"…"}` when nothing is held
@@ -356,12 +360,24 @@ fn breakpoints(shared: &Shared, asked: &Value) -> Value {
                 Err(error) => refused(format!("breakpoints: {error}")),
             }
         }
+        Some("body") => match id() {
+            Ok(id) => match shared.holds.get(id) {
+                // Encoded here, with the holds' lock long let go of.
+                Some(held) => {
+                    let mut reply = held.body_json();
+                    reply["ok"] = true.into();
+                    reply
+                }
+                None => refused(format!("breakpoints: nothing is held under id {id}: it was resumed or aborted already, its time ran out, or its client went away")),
+            },
+            Err(error) => refused(error),
+        },
         Some("abort") => match id() {
             Ok(id) if shared.holds.abort(id) => json!({"ok": true}),
             Ok(id) => refused(format!("breakpoints: nothing is held under id {id}: it was resumed or aborted already, its time ran out, or its client went away")),
             Err(error) => refused(error),
         },
-        _ => refused("breakpoints: \"op\" must be \"list\", \"resume\" or \"abort\"".to_string()),
+        _ => refused("breakpoints: \"op\" must be \"list\", \"body\", \"resume\" or \"abort\"".to_string()),
     }
 }
 

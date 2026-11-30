@@ -544,8 +544,10 @@ or at both — until somebody says what becomes of it.
   to hold) keeps the framing lines it had, whatever the edit says of them, and a note says
   so. And the HTTP/1 side never writes more of a body than its head declared: a body that
   runs past it is cut there, the connection is closed, and the exchange says why. A URL that is edited
-  without the lines being given takes the `Host` line with it when it names another host;
-  an HTTP/2 request's pseudo-headers always say what method and URL say. Trailers stay.
+  with or without the lines takes the `Host` line with it when it names another host —
+  unless the edit's lines changed `Host` themselves, which is then kept as given; an HTTP/2
+  request's pseudo-headers always go first, in their order, saying what method and URL say
+  (pseudo-header lines in an edit are not used; the window shows them read-only). Trailers stay.
 - **A compressed body is shown decoded** (`gzip`, `deflate`, `br`, `zstd`;
   `"body_decoded_from":"gzip"` says so). A body put in its place is sent as it is, without
   the coding. With no body in the edit, the body goes on as it came, compressed.
@@ -634,9 +636,10 @@ On the control socket:
 ```
 {"cmd":"breakpoints","op":"list"}          → {"ok":true,"held":[{"id":7,"seq":12,"phase":"request","since":"2026-11-30T12:00:00.123+01:00",
                                                "head":{"method":"POST","url":"https://…","headers":[["host","…"],…]},
-                                               "body_b64":"…","body_too_large":false,
+                                               "body_length":5,"body_too_large":false,
                                                "rule":"breakpoints#0","method":"POST","url":"https://…","body_decoded_from":null,
                                                "timeout_ms":300000}]}
+{"cmd":"breakpoints","op":"body","id":7}   → {"ok":true,"id":7,"body_b64":"…","body_too_large":false,"body_decoded_from":null}
 {"cmd":"breakpoints","op":"resume","id":7,"edit":null}                       → {"ok":true}
 {"cmd":"breakpoints","op":"resume","id":7,"edit":{"url":"https://…","body_b64":"…"}}
 {"cmd":"breakpoints","op":"abort","id":7}                                    → {"ok":true}
@@ -644,8 +647,11 @@ On the control socket:
 ```
 
 At the response `head` is `{"status":200,"headers":[…]}`, and `method` and `url` beside it
-say which request it answers. `body_b64` is `null` when there is no body, or when it was
-too large to hold (`body_too_large`). An edit has any of `method`, `url`, `status`,
+say which request it answers. The list carries no body, only its length (`body_length`): a
+window asks for the list every two seconds while anything is held, and a held body may be
+megabytes; `body` gives one body, once. `body_length` and `body_b64` are `null` when there
+is no body, or when it was too large to hold (`body_too_large`). `breakpoint held --json`
+prints each held exchange with its body as `body_b64`, asked for one by one. An edit has any of `method`, `url`, `status`,
 `headers`, `body_b64`; a field this build does not know is refused. In the proxy's own
 process: `RunningProxy::held`, `resume_held` and `abort_held`.
 
@@ -1299,7 +1305,11 @@ whoever sends it says that warning to a person first).
 ### The devices
 
 `wireguard peer add NAME` makes a key pair and an address in the tunnel (`10.77.0.2`
-onwards; the proxy is `10.77.0.1`) and prints the profile as a QR code. Names are 1 to 32
+onwards; the proxy is `10.77.0.1`) and prints the profile as a QR code. Addresses are
+given in turn: the next device gets the next one after the address given last
+(`"last_address"` in `wireguard.json`), and one that a removed device had is given again
+only once all 253 have been given, so that what a session recorded from an address (plain
+HTTP has nothing else to tell its device by) stays the device's that had it. Names are 1 to 32
 letters, digits, spaces and `. _ -`. **The code is the device's private key**: whoever
 photographs it can join as that device and have its traffic read here instead. `--png`
 writes a file only you can read (mode 0600); delete it when the phone has scanned it.

@@ -142,12 +142,6 @@ impl Flows {
         (Flows { flows: HashMap::new(), per_peer: HashMap::new(), max, max_per_peer, answers, session, start: Instant::now() }, arriving)
     }
 
-    /// Where an answer is put to go into the tunnel, for what answers without a flow
-    /// (the server's DNS).
-    pub fn answers(&self) -> mpsc::Sender<Answer> {
-        self.answers.clone()
-    }
-
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.flows.len()

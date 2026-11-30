@@ -883,3 +883,41 @@ pub(crate) fn through(proxy: SocketAddr, request: String) -> std::thread::JoinHa
         String::from_utf8_lossy(&got).into_owned()
     })
 }
+
+/// An editor whose rule was changed from somewhere else while it was open: its Save is
+/// refused once, said in the editor, which then stands on the rule as it now is; a second
+/// Save puts what was typed over that. A Save that cannot be asked is said in the editor too.
+#[test]
+fn an_editor_whose_rule_changed_elsewhere_can_save_over_it_once_told() {
+    let mut b = bench_with(three_blocks(), None);
+    known(&mut b.s);
+    b.s.open_rules(Kind::Block);
+    b.s.edit_rule(0);
+    let form = b.s.rules.form_mut().unwrap();
+    form.m.host.replace_text("mine.example");
+    form.typed(Slot::Host);
+    let mut theirs = b.in_force();
+    theirs["block"][0]["match"]["host"] = json!("theirs.example");
+    assert_eq!(b.elsewhere(json!({"cmd": "rules", "op": "set", "rules": theirs}))["ok"], true);
+
+    b.s.save_rule();
+    settled(&mut b.s);
+    let form = b.s.rules.form().expect("the editor stays open");
+    assert!(form.error.contains("changed from somewhere else") && form.error.contains("Save again"), "{}", form.error);
+    assert_eq!(form.m.host.text, "mine.example", "what was typed is kept");
+    assert_eq!(b.in_force()["block"][0]["match"]["host"], "theirs.example", "nothing was set");
+    b.s.save_rule();
+    settled(&mut b.s);
+    assert!(b.s.rules.form().is_none(), "a second Save was refused too: {:?}", b.s.rules.form().map(|form| form.error.clone()));
+    let now = b.in_force();
+    assert_eq!((now["block"][0]["match"]["host"].as_str(), now["block"].as_array().unwrap().len()), (Some("mine.example"), 3));
+
+    // Another change is still with the proxy: Save says so where it was pressed.
+    b.s.edit_rule(1);
+    b.s.rules.busy = true;
+    b.s.save_rule();
+    let form = b.s.rules.form().unwrap();
+    assert!(!form.saving && !form.error.is_empty(), "the editor said nothing");
+    b.s.rules.busy = false;
+    b.stop();
+}

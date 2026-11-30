@@ -3,7 +3,9 @@
 //!
 //! That something is held the window learns from the index (a `breakpoint` line marks the
 //! row, see the model); what is held it asks the proxy (`breakpoints list`), on a worker,
-//! when such a line arrives and every two seconds while anything is held. An exchange is
+//! when such a line arrives and every two seconds while anything is held. The list says
+//! how long a body is and carries none: the body of a held exchange is asked for once
+//! (`breakpoints body`), when its pane is first opened, and kept with the pane. An exchange is
 //! let go as the command line lets it go: `breakpoints resume` with an edit, or with
 //! `"edit": null` when nothing was changed, and `breakpoints abort`. An edit the proxy
 //! refuses is said in the proxy's words, and the exchange stays held.
@@ -46,9 +48,11 @@ pub struct HeldItem {
     /// The lines of what is held, in order: the request's at the request, the response's
     /// at the response. A value is bytes: not every one is text.
     pub headers: Vec<(String, Vec<u8>)>,
-    /// The body, when the proxy read it whole: without its content coding when
-    /// `decoded_from` names one.
+    /// The body, when the proxy read it whole and it has been asked for: without its
+    /// content coding when `decoded_from` names one. The list gives only its length.
     pub body: Option<Vec<u8>>,
+    /// How long the body is, when the proxy read it whole; `None`: there is none.
+    pub body_length: Option<u64>,
     /// It was larger than the proxy takes into memory: it goes on as it came.
     pub body_too_large: bool,
     pub decoded_from: Option<String>,
@@ -70,10 +74,12 @@ impl HeldItem {
             };
             headers.push((pair[0].as_str()?.to_string(), value));
         }
+        // (A list carries no body, only its length; a body that is there is taken.)
         let body = match &held["body_b64"] {
             Value::String(encoded) => Some(BASE64.decode(encoded).ok()?),
             _ => None,
         };
+        let body_length = held["body_length"].as_u64().or_else(|| body.as_ref().map(|body| body.len() as u64));
         Some(HeldItem {
             id: held["id"].as_u64()?,
             seq: held["seq"].as_u64().unwrap_or(0),
@@ -85,6 +91,7 @@ impl HeldItem {
             status: head["status"].as_u64().and_then(|status| u16::try_from(status).ok()),
             headers,
             body,
+            body_length,
             body_too_large: held["body_too_large"] == true,
             decoded_from: text(&held["body_decoded_from"]),
             timeout_ms: held["timeout_ms"].as_u64(),
@@ -156,6 +163,8 @@ pub enum BodyState {
     Binary(usize),
     /// Larger than the proxy takes into memory: it passes through as it is.
     TooLarge,
+    /// Being asked for: it goes on as it is unless it arrives and is changed.
+    Loading,
 }
 
 /// A text field of the pane, for the handlers that have to find it again.
@@ -186,27 +195,55 @@ pub struct BreakEdit {
     pub error: String,
     /// The proxy has been asked to let it go and has not answered yet.
     pub busy: bool,
-    /// Header values that are not text, by the text they are shown as: a line that still
-    /// shows that text goes back with the bytes it came with.
-    binary: HashMap<String, Vec<u8>>,
+    /// The bytes each line came with, beside `headers` and moved with them (`None`: a line
+    /// added here): a line that still shows the text its bytes are shown as goes back with
+    /// those bytes, also when they are not text.
+    originals: Vec<Option<Vec<u8>>>,
+    /// A held HTTP/2 request's pseudo-headers, as they came: no rows to edit. They go back
+    /// first and as they were, and the proxy has them say what method and URL say.
+    pseudo: Vec<(String, Vec<u8>)>,
 }
 
 fn shown_value(value: &[u8]) -> String {
     String::from_utf8_lossy(value).into_owned()
 }
 
+/// What can be done with a held body, and its text when it is text.
+fn body_shown(item: &HeldItem) -> (BodyState, String) {
+    match &item.body {
+        _ if item.body_too_large => (BodyState::TooLarge, String::new()),
+        Some(bytes) if !crate::compose::draft::is_text(bytes) => (BodyState::Binary(bytes.len()), String::new()),
+        Some(bytes) => (BodyState::Text, String::from_utf8_lossy(bytes).into_owned()),
+        // Listed with a length: it is there, and is asked for.
+        None if item.body_length.is_some() => (BodyState::Loading, String::new()),
+        None => (BodyState::Text, String::new()),
+    }
+}
+
+/// Whether the body is shown as JSON: its content type says so, or its text looks it.
+fn looks_json(item: &HeldItem, text: &str) -> bool {
+    let content_type = item.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type")).map(|(_, value)| shown_value(value).to_ascii_lowercase());
+    content_type.as_deref().is_some_and(|t| t.contains("json")) || (content_type.is_none() && text.trim_start().starts_with(['{', '[']))
+}
+
+/// The body of hold `id`, as `breakpoints body` gives it.
+fn body_of(control: &Path, id: u64) -> Result<Option<Vec<u8>>, String> {
+    let reply = ask(control, &json!({"cmd": "breakpoints", "op": "body", "id": id}), Some(geist_core::control::REQUEST_TIMEOUT))?;
+    match &reply["body_b64"] {
+        Value::String(encoded) => BASE64.decode(encoded).map(Some).map_err(|e| format!("the proxy's answer holds a body that is not base64: {e}")),
+        _ => Ok(None),
+    }
+}
+
 impl BreakEdit {
     pub fn of(item: HeldItem) -> BreakEdit {
-        let headers: Vec<Field> = item.headers.iter().map(|(name, value)| Field::new(name.clone(), shown_value(value))).collect();
-        let binary = item.headers.iter().filter(|(_, value)| std::str::from_utf8(value).is_err()).map(|(_, value)| (shown_value(value), value.clone())).collect();
-        let (body_state, text) = match &item.body {
-            _ if item.body_too_large => (BodyState::TooLarge, String::new()),
-            Some(bytes) if !crate::compose::draft::is_text(bytes) => (BodyState::Binary(bytes.len()), String::new()),
-            Some(bytes) => (BodyState::Text, String::from_utf8_lossy(bytes).into_owned()),
-            None => (BodyState::Text, String::new()),
-        };
-        let content_type = item.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type")).map(|(_, value)| shown_value(value).to_ascii_lowercase());
-        let json = content_type.as_deref().is_some_and(|t| t.contains("json")) || (content_type.is_none() && text.trim_start().starts_with(['{', '[']));
+        let is_pseudo = |name: &str| item.phase == HoldPhase::Request && name.starts_with(':');
+        let pseudo = item.headers.iter().filter(|(name, _)| is_pseudo(name)).cloned().collect();
+        let lines: Vec<&(String, Vec<u8>)> = item.headers.iter().filter(|(name, _)| !is_pseudo(name)).collect();
+        let headers: Vec<Field> = lines.iter().map(|(name, value)| Field::new(name.clone(), shown_value(value))).collect();
+        let originals = lines.iter().map(|(_, value)| Some(value.clone())).collect();
+        let (body_state, text) = body_shown(&item);
+        let json = looks_json(&item, &text);
         let mut edit = BreakEdit {
             method: TextEdit::new(item.method.clone()),
             url: TextEdit::new(item.url.clone()),
@@ -218,11 +255,48 @@ impl BreakEdit {
             json,
             error: String::new(),
             busy: false,
-            binary,
+            originals,
+            pseudo,
             item,
         };
         crate::compose::set_rows(&mut edit.header_edits, &edit.headers);
         edit
+    }
+
+    /// The pseudo-headers of a held HTTP/2 request as they will go: what the method and
+    /// the URL as they now stand make of them (a URL that is no URL yet: as they were).
+    pub fn pseudo_shown(&self) -> Vec<(String, String)> {
+        let url = geist_core::rules::Url::parse(self.url.text.trim());
+        self.pseudo
+            .iter()
+            .map(|(name, held)| {
+                let now = match (name.as_str(), &url) {
+                    (":method", _) => Some(self.method.text.trim().to_string()),
+                    (":scheme", Some(url)) => Some(url.scheme.clone()),
+                    (":authority", Some(url)) => Some(url.authority()),
+                    (":path", Some(url)) => Some(url.path_and_query()),
+                    _ => None,
+                };
+                (name.clone(), now.unwrap_or_else(|| shown_value(held)))
+            })
+            .collect()
+    }
+
+    /// Whether its body is still to be asked of the proxy.
+    pub fn wants_body(&self) -> bool {
+        self.body_state == BodyState::Loading
+    }
+
+    /// The body the proxy gave, for a pane that was waiting for it.
+    pub fn body_arrived(&mut self, body: Option<Vec<u8>>) {
+        if !self.wants_body() {
+            return;
+        }
+        self.item.body = body;
+        let (state, text) = body_shown(&self.item);
+        self.json = looks_json(&self.item, &text);
+        self.body_state = state;
+        self.body.replace_text(text);
     }
 
     /// Takes what the header fields say into the lines.
@@ -231,14 +305,17 @@ impl BreakEdit {
         self.error.clear();
     }
 
-    fn rows(&mut self, change: impl FnOnce(&mut Vec<Field>)) {
+    /// Changes the rows, each with the bytes it came with.
+    fn rows(&mut self, change: impl FnOnce(&mut Vec<(Field, Option<Vec<u8>>)>)) {
         self.absorb();
-        change(&mut self.headers);
+        let mut rows: Vec<(Field, Option<Vec<u8>>)> = std::mem::take(&mut self.headers).into_iter().zip(std::mem::take(&mut self.originals)).collect();
+        change(&mut rows);
+        (self.headers, self.originals) = rows.into_iter().unzip();
         crate::compose::set_rows(&mut self.header_edits, &self.headers);
     }
 
     pub fn add_row(&mut self) {
-        self.rows(|rows| rows.push(Field::new("", "")));
+        self.rows(|rows| rows.push((Field::new("", ""), None)));
     }
 
     pub fn remove_row(&mut self, at: usize) {
@@ -260,7 +337,7 @@ impl BreakEdit {
 
     pub fn toggle_row(&mut self, at: usize) {
         self.rows(|rows| {
-            if let Some(row) = rows.get_mut(at) {
+            if let Some((row, _)) = rows.get_mut(at) {
                 row.on = !row.on;
             }
         });
@@ -277,15 +354,17 @@ impl BreakEdit {
     /// The lines as they would go: those that are switched on, a line nothing was typed
     /// into left out, a value that was not text as the bytes it came with.
     fn lines(&self) -> Vec<(String, Vec<u8>)> {
-        self.headers
+        let pseudo = self.pseudo.iter().cloned();
+        pseudo.chain(self.headers
             .iter()
             .zip(&self.header_edits)
-            .map(|(field, edit)| (field.on, edit.name.text.to_string(), edit.value.text.to_string()))
-            .filter(|(on, name, value)| *on && !(name.is_empty() && value.is_empty()))
-            .map(|(_, name, value)| {
-                let bytes = self.binary.get(&value).cloned().unwrap_or_else(|| value.into_bytes());
+            .zip(&self.originals)
+            .map(|((field, edit), original)| (field.on, edit.name.text.to_string(), edit.value.text.to_string(), original))
+            .filter(|(on, name, value, _)| *on && !(name.is_empty() && value.is_empty()))
+            .map(|(_, name, value, original)| {
+                let bytes = original.as_ref().filter(|original| shown_value(original) == value).cloned().unwrap_or_else(|| value.into_bytes());
                 (name, bytes)
-            })
+            }))
             .collect()
     }
 
@@ -572,7 +651,15 @@ impl WinState {
         if let Some(item) = self.shown_item().cloned()
             && !self.held.edits.contains_key(&item.id)
         {
-            self.held.edits.insert(item.id, BreakEdit::of(item));
+            let id = item.id;
+            let pane = BreakEdit::of(item);
+            // Its body, once: the pane keeps it from then on.
+            if pane.wants_body()
+                && let Some((control, _)) = self.proxy()
+            {
+                self.jobs.run(move || Done::HeldBody { result: body_of(&control, id), id, control });
+            }
+            self.held.edits.insert(id, pane);
         }
         // A notice is about the exchange that is selected, and goes with the selection.
         if self.held.notice.is_some_and(|(seq, _)| self.selected != Some(seq)) {
@@ -649,6 +736,19 @@ impl WinState {
             self.held.let_go.insert(id);
             let control = control.clone();
             self.jobs.run(move || Done::LetGo { result: ask(&control, &command, Some(geist_core::control::REQUEST_TIMEOUT)).map(|_| ()), id, control });
+        }
+    }
+
+    /// The body of hold `id` that its pane asked for.
+    pub(crate) fn held_body_arrived(&mut self, control: &Path, id: u64, result: Result<Option<Vec<u8>>, String>) {
+        if self.feed.control() != Some(control) {
+            return;
+        }
+        let Some(pane) = self.held.edits.get_mut(&id) else { return };
+        match result {
+            Ok(body) => pane.body_arrived(body),
+            // It goes on as it is: nothing of it can be changed here.
+            Err(why) => pane.error = format!("The body could not be had from the proxy ({why}): it goes on as it is."),
         }
     }
 

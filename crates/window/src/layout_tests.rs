@@ -317,8 +317,14 @@ fn what_the_menus_change_of_the_layout_is_remembered() {
     assert_eq!(Layout::load(tmp.path()), Layout::default());
 }
 
+/// The body of `a_window_with_no_directory_for_it_writes_its_layout_nowhere`, in a process
+/// of its own whose home (and so whose configuration directory) is a temporary directory.
+/// Alone it does nothing.
 #[test]
-fn a_window_with_no_directory_for_it_writes_its_layout_nowhere() {
+fn layout_nowhere_child() {
+    let Some(home) = std::env::var_os("GEIST_TEST_LAYOUT_HOME") else { return };
+    // Never the person's own directory: the home is the parent's temporary one.
+    assert!(geist_core::ca::default_config_dir().starts_with(&home), "{}", geist_core::ca::default_config_dir().display());
     // As a scene and every test that names none: the layout changes, and no file is made.
     let mut s = WinState::default();
     assert!(s.layout_dir.is_none());
@@ -329,5 +335,41 @@ fn a_window_with_no_directory_for_it_writes_its_layout_nowhere() {
     s.toggle_detail_placement();
     s.toggle_column(Col::Host);
     assert_eq!(s.split_size(Handle::ListW), 700.0);
+    s.reset_columns();
+    s.reset_layout();
     assert!(s.status.error.is_empty(), "{}", s.status.error);
+}
+
+/// Every file named `layout.json` under `dir`.
+fn layout_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(layout_files(&path));
+        } else if path.file_name().is_some_and(|name| name == "layout.json") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn a_window_with_no_directory_for_it_writes_its_layout_nowhere() {
+    let home = tempfile::tempdir().unwrap();
+    // The real one is only looked at, never written: it is as it was afterwards.
+    let real = geist_core::ca::default_config_dir().join("layout.json");
+    let stamp = |path: &std::path::Path| std::fs::metadata(path).ok().and_then(|meta| meta.modified().ok());
+    let before = stamp(&real);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "layout_tests::layout_nowhere_child", "--nocapture", "--test-threads=1"])
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env("GEIST_TEST_LAYOUT_HOME", home.path())
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    assert_eq!(layout_files(home.path()), Vec::<std::path::PathBuf>::new(), "a layout was written into the configuration directory");
+    assert_eq!(stamp(&real), before, "the real configuration directory's layout changed");
 }

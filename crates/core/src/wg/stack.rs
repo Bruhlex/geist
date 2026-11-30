@@ -309,8 +309,9 @@ struct Driver {
     shared: Arc<Shared>,
     flows: Flows,
     dns: Arc<Dns>,
-    /// Where an answer of the server's DNS is put to go back into the tunnel: the queue
-    /// the flows' answers are in.
+    /// Where an answer of the server's DNS is put to go back into the tunnel: a queue of
+    /// its own, ahead of the flows' (a fast flow that keeps theirs full does not crowd a
+    /// name lookup out).
     answers: mpsc::Sender<udp::Answer>,
     peers: Peers,
     /// Which peer a tunnel address is, and its name: the peers as they were at
@@ -445,8 +446,8 @@ impl Driver {
 
     /// One datagram for the server's DNS. An answer that needs nobody goes back at once;
     /// for one the resolver must be asked for, a task waits — there are never more of
-    /// those than [`super::dns::MAX_LOOKUPS`]. An answer that finds the queue into the
-    /// tunnel full is lost, as a datagram is.
+    /// those than [`super::dns::MAX_LOOKUPS`]. The answers have a queue of their own
+    /// ([`DNS_ANSWERS`]): one that finds even that full is lost, as a datagram is.
     fn dns_query(&mut self, key: udp::Key, query: &[u8]) {
         match self.dns.take(key.peer, query, false) {
             Step::Drop => {}
@@ -532,9 +533,13 @@ fn echo_reply(request: &[u8]) -> Option<Vec<u8>> {
     Some(reply)
 }
 
+/// How many answers of the server's DNS may wait to go into the tunnel: their own queue,
+/// not the flows'.
+const DNS_ANSWERS: usize = 256;
+
 async fn run(endpoint: Endpoint, net: Arc<Net>, dns: Arc<Dns>, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     let (flows, mut answers) = Flows::new(shared.session.clone(), shared.budget.flows, shared.budget.flows_per_peer);
-    let to_tunnel = flows.answers();
+    let (to_tunnel, mut dns_answers) = mpsc::channel::<udp::Answer>(DNS_ANSWERS);
     let handshake = shared.limits.handshake;
     let per_peer = per_peer(shared.limits.max_connections);
     let peers = endpoint.monitor().peers().clone();
@@ -585,6 +590,12 @@ async fn run(endpoint: Endpoint, net: Arc<Net>, dns: Arc<Dns>, shared: Arc<Share
                     replies.extend(driver.inbound(peer, packet));
                 }
                 driver.flush(replies).await;
+            }
+            // The server's own answers before the flows': a lookup is what a device waits on.
+            Some(answer) = dns_answers.recv() => {
+                driver.ident = driver.ident.wrapping_add(1);
+                let packets = udp::packets(answer.key.dst, answer.key.src, &answer.payload, TUNNEL_MTU, driver.ident);
+                driver.flush(packets).await;
             }
             answer = answers.recv() => {
                 if let Some(answer) = answer {

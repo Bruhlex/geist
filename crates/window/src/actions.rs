@@ -104,6 +104,8 @@ pub enum Done {
     Rules { control: PathBuf, rules: Result<Value, String>, refused: Option<String>, set: bool },
     /// The proxy on `control` was asked what its breakpoints hold.
     Held { control: PathBuf, result: Result<Vec<crate::breakpoint_ui::HeldItem>, String> },
+    /// The proxy on `control` was asked for the body of hold `id`.
+    HeldBody { control: PathBuf, id: u64, result: Result<Option<Vec<u8>>, String> },
     /// The proxy on `control` was asked to let hold `id` go on, or to abort it.
     LetGo { control: PathBuf, id: u64, result: Result<(), String> },
     /// The proxy on `control` was asked how its WireGuard stands, or to change it.
@@ -125,6 +127,9 @@ pub struct ChromeAnswer {
 
 /// What the extension said of the cookies Chrome holds for a URL.
 pub struct ChromeCookies {
+    /// The URL they were asked for: they are put only into a draft that is still for that
+    /// site.
+    pub url: String,
     /// The value of the `Cookie` header Chrome would send.
     pub header: String,
     pub count: usize,
@@ -239,6 +244,7 @@ fn chrome_cookies(control: &Path, url: &str) -> Result<ChromeCookies, String> {
     let reply = ask(control, &json!({"cmd": "bridge", "op": "cookies", "url": url}), Some(BRIDGE_TIMEOUT))?;
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
     Ok(ChromeCookies {
+        url: url.to_string(),
         header: text(&reply["header"]),
         count: reply["cookies"].as_array().map_or(0, Vec::len),
         left_out: reply["left_out"].as_array().into_iter().flatten().map(|left| format!("{} ({})", text(&left["name"]), text(&left["why"]))).collect(),
@@ -583,7 +589,16 @@ impl WinState {
                     Err(why) => self.set_answer(draft, AnswerState::Refused(why), session, None),
                 },
                 Done::Cookies { draft, result } => {
+                    // The site the cookies are for: scheme, host and port.
+                    let site = |url: &str| geist_core::rules::Url::parse(url.trim()).map(|url| (url.scheme, url.host, url.port));
+                    let now = self.compose.by_id(draft).map(|open| open.draft.url.clone());
                     self.compose.notice = match result {
+                        // The draft went to another site while Chrome was asked: they are not its.
+                        Ok(got) if now.as_deref().is_some_and(|now| site(now) != site(&got.url)) => format!(
+                            "Chrome's cookies for {} were not put in: the request is for another site now ({}). Ask for Chrome's cookies again.",
+                            got.url,
+                            now.unwrap_or_default().trim()
+                        ),
                         Ok(got) => {
                             if let Some(open) = self.compose.by_id(draft) {
                                 open.draft.set_cookie_header(&got.header);
@@ -636,6 +651,7 @@ impl WinState {
                 }
                 Done::Rules { control, rules, refused, set } => self.rules_arrived(&control, rules, refused, set),
                 Done::Held { control, result } => self.held_arrived(&control, result),
+                Done::HeldBody { control, id, result } => self.held_body_arrived(&control, id, result),
                 Done::LetGo { control, id, result } => self.let_go_answered(&control, id, result),
                 Done::Wireguard { control, asked, result } => self.wireguard_answered(&control, asked, result),
                 Done::Profile { control, name, result } => self.profile_arrived(&control, &name, result),

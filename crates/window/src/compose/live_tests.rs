@@ -689,6 +689,45 @@ fn use_chromes_cookies_fills_the_cookie_row_and_says_what_was_left_out() {
     runtime.block_on(running.stop());
 }
 
+/// Chrome's cookies are for the URL they were asked for: when the draft's URL has gone to
+/// another site before they came (an answer may take seconds), they are not put in, and
+/// the notice says why; the same site with another path still takes them.
+#[test]
+fn chromes_cookies_for_another_site_than_the_draft_now_names_are_dropped() {
+    let Bench { tmp, runtime, running, site: _site, mut s } = bridged();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let _ext = FakeExtension::pair(running.bridge_addr().unwrap(), &tmp.path().join("ca"), move |_| {
+        // Answered only when the test has changed the URL.
+        let _ = wait.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10));
+        serde_json::json!({"ok": true, "cookies": [{"name": "sid", "value": "for-a"}], "header": "sid=for-a", "left_out": []})
+    });
+    let open = s.compose.new_draft();
+    open.draft.set_url("https://a.example.com/account");
+    open.draft.headers = vec![Field::new("Accept", "*/*")];
+    open.refresh();
+    s.use_chrome_cookies();
+    let open = s.compose.current_mut().unwrap();
+    open.draft.set_url("https://b.example.com/account");
+    open.refresh();
+    go.send(()).unwrap();
+    pump_until(&mut s, "Chrome's cookies", |s| !s.compose.notice.is_empty());
+    let open = s.compose.current().unwrap();
+    assert_eq!(open.draft.headers, vec![Field::new("Accept", "*/*")], "cookies of a.example.com went into a request for b.example.com");
+    assert!(s.compose.notice.contains("https://a.example.com/account") && s.compose.notice.contains("not put in"), "{}", s.compose.notice);
+
+    // Another path of the same site: they are that site's, and go in.
+    s.compose.notice.clear();
+    s.use_chrome_cookies();
+    let open = s.compose.current_mut().unwrap();
+    open.draft.set_url("https://b.example.com/other");
+    open.refresh();
+    go.send(()).unwrap();
+    pump_until(&mut s, "Chrome's cookies", |s| !s.compose.notice.is_empty());
+    assert_eq!(s.compose.current().unwrap().draft.headers, vec![Field::new("Accept", "*/*"), Field::new("Cookie", "sid=for-a")], "{}", s.compose.notice);
+    runtime.block_on(running.stop());
+}
+
 #[test]
 fn a_draft_sent_through_chrome_follows_the_exchange_the_proxy_recorded() {
     let Bench { tmp, runtime, running, site, mut s } = bridged();

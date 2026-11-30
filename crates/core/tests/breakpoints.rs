@@ -768,7 +768,11 @@ async fn the_control_socket_lists_resumes_and_aborts() {
     let listed = ask(json!({"cmd": "breakpoints", "op": "list"})).await;
     let one = &listed["held"][0];
     assert_eq!(listed["ok"], true);
-    assert_eq!((&one["id"], &one["seq"], &one["phase"], &one["body_b64"], &one["body_too_large"], &one["rule"]), (&json!(1), &json!(1), &json!("request"), &json!(b64(b"hello")), &json!(false), &json!("breakpoints#0")));
+    assert_eq!((&one["id"], &one["seq"], &one["phase"], &one["body_length"], &one["body_too_large"], &one["rule"]), (&json!(1), &json!(1), &json!("request"), &json!(5), &json!(false), &json!("breakpoints#0")));
+    // The list says how long a body is, and carries none: it is asked for every two seconds
+    // while anything is held. The body is asked for by itself, once.
+    assert!(one.get("body_b64").is_none(), "{one}");
+    assert_eq!(ask(json!({"cmd": "breakpoints", "op": "body", "id": 1})).await, json!({"ok": true, "id": 1, "body_b64": b64(b"hello"), "body_too_large": false, "body_decoded_from": null}));
     assert_eq!(one["head"], json!({"method": "POST", "url": origin.url("/bp/a?x=1"), "headers": [["Host", origin.authority()], ["Content-Length", "5"]]}));
     assert!(one["since"].as_str().is_some_and(|since| since.len() >= 20 && since.contains('T')), "{one}");
 
@@ -778,6 +782,8 @@ async fn the_control_socket_lists_resumes_and_aborts() {
         (json!({"cmd": "breakpoints", "op": "resume"}), "\"id\""),
         (json!({"cmd": "breakpoints", "op": "resume", "id": 9}), "nothing is held under id 9"),
         (json!({"cmd": "breakpoints", "op": "abort", "id": 9}), "nothing is held under id 9"),
+        (json!({"cmd": "breakpoints", "op": "body", "id": 9}), "nothing is held under id 9"),
+        (json!({"cmd": "breakpoints", "op": "body"}), "\"id\""),
         (json!({"cmd": "breakpoints", "op": "resume", "id": 1, "edit": {"status": 200}}), "no status"),
         (json!({"cmd": "breakpoints", "op": "resume", "id": 1, "edit": {"bodyb64": ""}}), "unknown field"),
         (json!({"cmd": "breakpoints", "op": "resume", "id": 1, "edit": "x"}), "must be an object"),
@@ -801,15 +807,26 @@ async fn the_control_socket_lists_resumes_and_aborts() {
     held(&proxy, 1).await;
     let listed = ask(json!({"cmd": "breakpoints", "op": "list"})).await;
     let two = &listed["held"][0];
-    assert_eq!((&two["phase"], &two["head"]["status"], &two["body_b64"], &two["method"], &two["url"]), (&json!("response"), &json!(200), &json!(b64(b"ok")), &json!("GET"), &json!(origin.url("/rp/b"))));
+    assert_eq!((&two["phase"], &two["head"]["status"], &two["body_length"], &two["method"], &two["url"]), (&json!("response"), &json!(200), &json!(2), &json!("GET"), &json!(origin.url("/rp/b"))));
+    assert_eq!(ask(json!({"cmd": "breakpoints", "op": "body", "id": 2})).await["body_b64"], json!(b64(b"ok")));
     assert!(two["head"].get("method").is_none() && two["head"]["headers"].is_array(), "{two}");
     assert_eq!(ask(json!({"cmd": "breakpoints", "op": "resume", "id": 2, "edit": null})).await, json!({"ok": true}));
     assert_eq!(answer(&mut io, "GET").await.body, b"ok");
     let mut io = begin(&proxy, get(&origin, "/bp/c")).await;
     held(&proxy, 1).await;
+    assert_eq!(ask(json!({"cmd": "breakpoints", "op": "body", "id": 3})).await, json!({"ok": true, "id": 3, "body_b64": null, "body_too_large": false, "body_decoded_from": null}));
     assert_eq!(ask(json!({"cmd": "breakpoints", "op": "abort", "id": 3})).await, json!({"ok": true}));
     assert_eq!(read_to_close(&mut io).await, b"");
     assert_eq!(ask(json!({"cmd": "breakpoints", "op": "list"})).await, json!({"ok": true, "held": []}));
+
+    // Two held bodies of a mebibyte each: the list is a few hundred bytes all the same.
+    let big = vec![b'x'; 1 << 20];
+    let _first = begin(&proxy, post(&origin, "/bp/big1", "", &big)).await;
+    let _second = begin(&proxy, post(&origin, "/bp/big2", "", &big)).await;
+    held(&proxy, 2).await;
+    let listed = ask(json!({"cmd": "breakpoints", "op": "list"})).await;
+    assert!(listed.to_string().len() < 4096, "the list carries the bodies: {} bytes", listed.to_string().len());
+    assert_eq!(listed["held"][0]["body_length"], json!(1 << 20));
 }
 
 /// An edit that gives a request without a body a framing line (the reviewer's case: a
@@ -832,4 +849,55 @@ async fn an_edit_cannot_frame_a_message_for_a_body_it_does_not_have() {
     assert_eq!((seen[0].header("x-edited"), seen[0].header("content-length")), (Some(&b"1"[..]), None), "{:?}", seen[0].lines());
     proxy.entries(1).await;
     assert!(noted(&proxy, list[0].seq, &["Content-Length", "not used"]), "{:?}", proxy.reader().raw(list[0].seq).unwrap().notes);
+}
+
+/// A held HTTP/2 request's pseudo-headers are not the edit's to move, drop or change: they
+/// go out first, in the order they came, saying what the method and URL say. (Moved or
+/// dropped, the request was taken for one that is not HTTP/2.)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pseudo_headers_of_a_held_http2_request_stay_first_and_say_what_method_and_url_say() {
+    let tls = origin_tls(&["h2"]);
+    let proxy = proxy_with(both_kinds(), None, |cfg| cfg.upstream.extra_roots_pem = Some(tls.root_pem.clone())).await;
+    let send = h2_to(&proxy, &tls).await;
+    let asking = tokio::spawn(h2_send(send, "POST", tls.url("/bp/h2"), vec![("accept", "*/*".to_string())], Some(b"body".to_vec())));
+    let list = held(&proxy, 1).await;
+    let pseudo: Vec<(String, Vec<u8>)> = list[0].head.headers.iter().filter(|h| h.name.starts_with(':')).map(|h| (h.name.clone(), h.value.clone())).collect();
+    assert!(list[0].head.headers[0].name.starts_with(':') && pseudo.len() == 4, "{:?}", list[0].head.headers);
+    // The lines with every pseudo-header gone but one, which is moved last and changed.
+    let mut lines: Vec<Value> = list[0].head.headers.iter().filter(|h| !h.name.starts_with(':')).map(|h| json!([h.name, String::from_utf8_lossy(&h.value)])).collect();
+    lines.push(json!(["x-edited", "1"]));
+    lines.push(json!([":method", "DELETE"]));
+    proxy.running().resume_held(list[0].id, edit(json!({"headers": lines, "body_b64": b64(b"changed body")}))).unwrap();
+    let (status, _, _, _) = asking.await.unwrap().unwrap();
+    assert_eq!(status, 200);
+    let seen = &tls.seen()[0];
+    assert_eq!((seen.method.as_str(), seen.target.as_str(), seen.header("x-edited"), seen.body.as_slice()), ("POST", "/bp/h2", Some(&b"1"[..]), &b"changed body"[..]));
+    proxy.entries(1).await;
+    let sent = proxy.reader().raw(list[0].seq).unwrap().sent.expect("the request was changed");
+    let first: Vec<(String, Vec<u8>)> = sent.headers.iter().take(4).map(|h| (h.name.clone(), h.value.clone())).collect();
+    assert_eq!(first, pseudo, "the pseudo-headers, first and as they were: {:?}", sent.headers);
+    assert!(sent.headers.iter().skip(4).all(|h| !h.name.starts_with(':')), "{:?}", sent.headers);
+}
+
+/// A URL edited together with the lines takes the Host line with it, as an edit of the URL
+/// alone does, when the edit left Host as it was; a Host the edit changed is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edited_url_takes_the_host_line_with_it_unless_the_edit_changed_host() {
+    let (a, b) = (origin_raw_h1(), origin_raw_h1());
+    let proxy = proxy_with(both_kinds(), None, |_| {}).await;
+    for (path, host) in [("/bp/1", None), ("/bp/2", Some("chosen.test"))] {
+        let mut io = begin(&proxy, get(&a, path)).await;
+        let list = held(&proxy, 1).await;
+        let mut lines: Vec<Value> = list[0].head.headers.iter().map(|h| json!([h.name, String::from_utf8_lossy(&h.value)])).collect();
+        if let Some(host) = host {
+            lines[0] = json!(["Host", host]);
+        }
+        lines.push(json!(["X-Edited", "1"]));
+        proxy.running().resume_held(list[0].id, edit(json!({"url": b.url(path), "headers": lines}))).unwrap();
+        assert_eq!(answer(&mut io, "GET").await.status, 200);
+        let seen = b.seen().last().cloned().unwrap();
+        let expected = host.map_or_else(|| b.authority(), str::to_string);
+        assert_eq!((seen.target.as_str(), seen.header("host"), seen.header("x-edited")), (path, Some(expected.as_bytes()), Some(&b"1"[..])), "{:?}", seen.lines());
+    }
+    assert!(a.seen().is_empty());
 }

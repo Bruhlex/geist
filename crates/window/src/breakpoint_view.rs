@@ -85,6 +85,7 @@ fn body(s: &WinState, ui: &Ui, edit: &BreakEdit) -> El {
     let content = match edit.body_state {
         BodyState::TooLarge => small(ui, "Too large to edit: it will pass through as it is. Its content-length, transfer-encoding and content-encoding lines must stay as they are.").color(ui.accent_amber).wrap().key("held-body-too-large"),
         BodyState::Binary(bytes) => small(ui, format!("The body is not text ({}): it goes on as it is.", size_label(bytes as u64))).wrap(),
+        BodyState::Loading => small(ui, format!("The body ({}) is being asked of the proxy. Until it is here it goes on as it is.", size_label(item.body_length.unwrap_or(0)))).wrap().key("held-body-loading"),
         BodyState::Text => {
             if !edit.body.text.is_empty() {
                 head = head.child(text(size_label(edit.body.text.len() as u64)).font(theme::data_small()).color(ui.text_muted));
@@ -176,8 +177,17 @@ pub fn pane(s: &WinState, ui: &Rc<Ui>, edit: &BreakEdit) -> El {
             .child(boxed(ui, field(ui, &edit.status, Slot::Status, "200")).w(84.0))
             .child(text(format!("{} {}", item.method, item.url)).font(theme::data_small()).color(ui.text_muted).truncate().grow(1.0).min_w(0.0).help("The request this is the response to: it has left and cannot be changed any more"))
     };
-    let lines = col().w_full().gap(6.0)
-        .child(title(ui, if request { "Request headers" } else { "Response headers" }))
+    let mut lines = col().w_full().gap(6.0).child(title(ui, if request { "Request headers" } else { "Response headers" }));
+    // An HTTP/2 request's pseudo-headers: read-only, as the method and URL above make them.
+    let pseudo = edit.pseudo_shown();
+    if !pseudo.is_empty() {
+        let mut shown = col().key("held-pseudo").w_full().gap(2.0).px(10.0);
+        for (name, value) in pseudo {
+            shown = shown.child(text(format!("{name}: {value}")).font(theme::data_small()).color(ui.text_muted).wrap_anywhere().selectable(true));
+        }
+        lines = lines.child(shown.help("HTTP/2 pseudo-headers: they follow the method and the URL, and are not edited as lines"));
+    }
+    let lines = lines
         .child(rows(ui, HEADERS, &edit.headers, &edit.header_edits, ("Header-Name", "value"), "Add header"))
         .child(small(ui, "They go on in this order. A line that is switched off is left out.").wrap());
     let content = col().key(format!("held-scroll-{id}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(PAD).gap(16.0)

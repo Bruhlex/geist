@@ -556,6 +556,12 @@ impl WinState {
                     return self.read_devices();
                 }
                 self.devices.state = if reply.is_object() { WgState::On(Devices::of(&reply)) } else { WgState::Off };
+                // Which device has which address now: an address another device had before
+                // is not taken for that one in the traffic any more.
+                if let WgState::On(devices) = &self.devices.state {
+                    let known: Vec<(String, String)> = devices.list.iter().map(|device| (device.name.clone(), device.address.clone())).collect();
+                    self.model.devices_known(&known);
+                }
                 // What the toolbar says is what was just read.
                 self.status.wireguard = match &self.devices.state {
                     WgState::On(devices) => Some(crate::window::WgStatus { addr: devices.addr.clone(), devices: devices.list.len() }),

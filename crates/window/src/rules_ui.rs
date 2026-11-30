@@ -820,11 +820,32 @@ impl WinState {
         });
     }
 
-    /// Says why a change was not made: in the rule that was being saved, in the panel, or
-    /// (for the switches of the bar) in the status line.
+    /// Says why a change was not made: in the rule editor when one is open (whatever was
+    /// pressed), in the panel, or (for the switches of the bar) in the status line.
+    ///
+    /// An editor whose rule was changed from somewhere else while it was open (the rule at
+    /// its place is not the one it was opened on) then stands on the rule as it now is:
+    /// what was typed stays, and Save again puts it in that rule's place.
     fn rules_refused(&mut self, why: String) {
+        let known = self.rules.known.clone();
         match &mut self.rules.panel {
-            Some(Panel { form: Some(form), .. }) if form.saving => (form.error, form.saving) = (why, false),
+            Some(Panel { kind, form: Some(form) }) => {
+                (form.error, form.saving) = (why, false);
+                let now = |at: usize| known.as_ref().and_then(|rules| rules[kind.list()].get(at)).cloned();
+                if let Some((at, shown)) = &mut form.editing {
+                    match now(*at) {
+                        Some(now) if now != *shown => {
+                            *shown = now;
+                            form.error.push_str(". What is typed here is kept: Save again puts it in place of the rule as it now is, Cancel leaves theirs");
+                        }
+                        None => {
+                            form.editing = None;
+                            form.error.push_str(". The rule that was opened is not there any more: Save again adds what is typed here as a new rule");
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
             Some(_) => self.rules.error = why,
             None => self.status.error = format!("the rules were not changed: {why}"),
         }
@@ -963,9 +984,14 @@ impl WinState {
     /// list or in place of the one that was opened. The editor closes when the proxy has
     /// taken it, and says the proxy's reason when it has not.
     pub fn save_rule(&mut self) {
-        let asks = self.proxy().is_some() && !self.rules.busy;
+        let busy = self.rules.busy;
+        let asks = self.proxy().is_some() && !busy;
         let Some(form) = self.rules.form_mut() else { return };
         if form.saving {
+            return;
+        }
+        if busy {
+            form.error = "Another change is still with the proxy: Save again once it has answered.".to_string();
             return;
         }
         let rule = match form.to_json() {

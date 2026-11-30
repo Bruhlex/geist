@@ -1612,6 +1612,7 @@ fn breakpoints_are_set_and_held_exchanges_listed_resumed_and_aborted() {
     // As JSON: what an edit is made from.
     let json: serde_json::Value = serde_json::from_str(&ok(&["held", "--json"])).unwrap();
     assert_eq!(json[0]["head"]["method"], "GET");
+    assert_eq!((&json[0]["body_b64"], &json[0]["body_length"]), (&serde_json::Value::Null, &serde_json::Value::Null), "a GET holds no body: {json}");
     let edit = tmp.path().join("edit.json");
     std::fs::write(&edit, serde_json::json!({"url": format!("http://{site}/pay/1?amount=1"), "headers": [["Host", site.to_string()], ["X-Edited", "yes"]]}).to_string()).unwrap();
     // An edit that cannot be made says so, and the exchange stays held.
