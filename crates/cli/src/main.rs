@@ -14,7 +14,7 @@ use geist_core::replay::{self, ComposeRequest};
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
-use geist_core::{Ca, Config, Control, Limits, LocalTargets, Probe, Proxy, control, default_config_dir, session};
+use geist_core::{Ca, Config, Control, Limits, LocalTargets, Probe, Proxy, caserve, control, default_config_dir, session, sysproxy};
 
 #[derive(Parser)]
 #[command(name = "geist", version, about = "Intercepts other programs' HTTP and HTTPS and records it")]
@@ -127,6 +127,11 @@ enum Command {
         #[command(subcommand)]
         command: CaCommand,
     },
+    /// Point this machine's network settings at a running proxy, or put back what they were
+    SystemProxy {
+        #[command(subcommand)]
+        command: SystemProxyCommand,
+    },
     /// Open the window: on a session directory, on the proxy that is running, or with a proxy of its own
     Window {
         /// Handed to the window as they are: [SESSION_DIR] [--control PATH] [--listen ADDR]
@@ -173,6 +178,37 @@ struct ComposeArgs {
     wait: bool,
     #[command(flatten)]
     control: ControlArgs,
+}
+
+#[derive(Subcommand)]
+enum SystemProxyCommand {
+    /// Point every network service that is switched on at the proxy (web, secure web and,
+    /// when it has one, SOCKS), after saving what they had. macOS: runs `networksetup`
+    On {
+        /// The proxy's HTTP port as the system should connect to it [default: asked of the
+        /// running proxy over its control socket, which must then listen on this machine only]
+        #[arg(long, value_name = "ADDR")]
+        http: Option<SocketAddr>,
+        /// The proxy's SOCKS5 port, beside --http [default: with --http, none]
+        #[arg(long, value_name = "ADDR", requires = "http")]
+        socks: Option<SocketAddr>,
+        #[command(flatten)]
+        control: ControlArgs,
+        #[command(flatten)]
+        dir: CaDir,
+    },
+    /// Put back what `on` (or a `run --system-proxy` that was killed) saved; changes nothing
+    /// when nothing was saved
+    Off {
+        #[command(flatten)]
+        dir: CaDir,
+    },
+    /// Say whether the settings were changed and what was saved. Reads the saved state
+    /// only: neither the system nor a proxy is asked
+    Status {
+        #[command(flatten)]
+        dir: CaDir,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -272,6 +308,11 @@ struct RunArgs {
     /// Client connections served at once, both ports together; further ones wait
     #[arg(long, value_name = "N", default_value_t = geist_core::MAX_CONNECTIONS, value_parser = at_least_one)]
     max_connections: usize,
+    /// Point this machine's network settings at the proxy while it runs, and put back what
+    /// they were when it stops (also on Ctrl-C and SIGTERM). What a killed run left changed
+    /// is put back first. macOS: runs `networksetup`; see `system-proxy`
+    #[arg(long)]
+    system_proxy: bool,
     /// Serve this run's session over the Data API (read-only JSON over HTTP) on 127.0.0.1,
     /// port 7777 unless one is given. It hands cookies and passwords in clear text to
     /// every program on this machine that asks
@@ -305,7 +346,8 @@ impl ControlArgs {
 
 #[derive(Args)]
 struct CaDir {
-    /// Directory holding ca.pem and ca.key [default: the user's config directory]
+    /// Directory holding ca.pem and ca.key, and what was saved of the system's proxy
+    /// settings [default: the user's config directory]
     #[arg(long, value_name = "DIR")]
     ca_dir: Option<PathBuf>,
 }
@@ -352,6 +394,21 @@ enum CaCommand {
         /// Write here instead of stdout
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
+    },
+    /// Serve a page with the steps for iOS, Android and macOS and the CA's public certificate
+    /// (PEM, DER and an iOS profile) over HTTP, until interrupted. A running proxy serves the
+    /// same to its clients at http://geist.proxy/
+    Serve {
+        #[command(flatten)]
+        dir: CaDir,
+        /// Where to listen [default: 127.0.0.1:8890; with --lan 0.0.0.0:8890]
+        #[arg(long, value_name = "ADDR")]
+        listen: Option<SocketAddr>,
+        /// Open it to the network, e.g. for a phone: every interface unless given an address,
+        /// and an address that is not this machine's own is accepted. Whoever can reach it
+        /// can download the certificate (never its key)
+        #[arg(long)]
+        lan: bool,
     },
 }
 
@@ -420,6 +477,7 @@ fn main() -> ExitCode {
         },
         Some(Command::Api { port, sessions }) => done(serve_api(port, &sessions)),
         Some(Command::Ca { command }) => done(ca(command)),
+        Some(Command::SystemProxy { command }) => done(system_proxy(command)),
         Some(Command::Window { args }) => window(&args),
     };
     match result {
@@ -880,6 +938,148 @@ fn ca(command: CaCommand) -> io::Result<()> {
             }
             Ok(())
         }
+        CaCommand::Serve { dir, listen, lan } => serve_ca(&dir, listen, lan),
+    }
+}
+
+/// Where `ca serve` listens unless told: not 8889, which is the proxy's SOCKS5 port.
+const DEFAULT_CA_SERVE_PORT: u16 = 8890;
+
+/// `ca serve`: the page and the certificate over HTTP until interrupted. Only an address
+/// of this machine's own without `--lan`; the CA must be there already.
+fn serve_ca(dir: &CaDir, listen: Option<SocketAddr>, lan: bool) -> io::Result<()> {
+    let addr = listen.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(if lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST }), DEFAULT_CA_SERVE_PORT));
+    // Refused before the CA is read or anything is bound.
+    if !lan && !addr.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--listen {addr} is reachable from other machines; serving the certificate to the network must be asked for                  on purpose: pass --lan as well, or use a 127.0.0.1 address"
+            ),
+        ));
+    }
+    let ca = std::sync::Arc::new(dir.existing()?);
+    warn_about(&ca);
+    if !addr.ip().is_loopback() {
+        eprintln!("{}", caserve::network_warning(addr));
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let server = if lan { caserve::serve_on_network(addr, ca.clone()).await? } else { caserve::serve(addr, ca.clone()).await? };
+        let at = server.addr();
+        println!("ca           {}", ca.common_name());
+        if at.ip().is_unspecified() {
+            println!("serving      http://<this machine's address>:{}/  (every interface)", at.port());
+        } else {
+            println!("serving      http://{at}/");
+        }
+        println!("             the page with the steps, and the certificate as .pem, .cer and .mobileconfig; never the key");
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+        server.stop().await;
+        Ok(())
+    })
+}
+
+/// The address `system-proxy on` points the system at: the one given, or the running
+/// proxy's own as its `status` has it. One that was not given must be this machine's own
+/// (a loopback address): pointing the system at an address on the network, or at every
+/// interface, is not guessed.
+fn system_proxy_target(
+    http: Option<SocketAddr>,
+    socks: Option<SocketAddr>,
+    status: impl FnOnce() -> io::Result<serde_json::Value>,
+) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
+    if let Some(http) = http {
+        return Ok((http, socks));
+    }
+    let status = status().map_err(|e| {
+        io::Error::new(e.kind(), format!("{e}. Start a proxy first (`geist run`), or name the address to point the system at: --http ADDR [--socks ADDR]"))
+    })?;
+    let addr = |key: &str| -> io::Result<Option<SocketAddr>> {
+        let Some(text) = status[key].as_str() else { return Ok(None) };
+        let addr: SocketAddr = text.parse().map_err(|_| io::Error::other(format!("the proxy's status names {text:?} as its {key} address")))?;
+        if !addr.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the proxy listens on {addr}, which is not an address of this machine alone: say which address the                      system should connect to, e.g. --http 127.0.0.1:{} (and --socks ADDR for its SOCKS5 port)",
+                    status["http"].as_str().and_then(|http| http.parse::<SocketAddr>().ok()).map_or(DEFAULT_HTTP_PORT, |http| http.port())
+                ),
+            ));
+        }
+        Ok(Some(addr))
+    };
+    let http = addr("http")?.ok_or_else(|| io::Error::other(format!("the proxy did not say where it listens; it answered {status}")))?;
+    Ok((http, addr("socks")?))
+}
+
+/// What `system-proxy on` and `status` say about a saved state.
+fn system_proxy_summary(saved: &sysproxy::Saved, file: &Path) -> String {
+    let names: Vec<&str> = saved.services.iter().map(|service| service.name.as_str()).collect();
+    let mut text = format!("system proxy on: web and secure web proxy {}", saved.http);
+    if let Some(socks) = saved.socks {
+        text.push_str(&format!(", SOCKS proxy {socks}"));
+    }
+    text.push_str(&format!("
+services     {}
+", names.join(", ")));
+    text.push_str(&format!("saved        {} (what they had before; `geist system-proxy off` puts it back)
+", file.display()));
+    for service in saved.authenticated() {
+        text.push_str(&format!(
+            "warning: {service} had a user name and password, which the system does not hand out: `off` puts the address              back, the password has to be entered again in System Settings
+"
+        ));
+    }
+    text
+}
+
+fn system_proxy(command: SystemProxyCommand) -> io::Result<()> {
+    match command {
+        SystemProxyCommand::On { http, socks, control, dir } => {
+            let dir = dir.path();
+            let (http, socks) = system_proxy_target(http, socks, || control::request(&control.path(), "status"))?;
+            sysproxy::on(&dir, http, socks, &mut SystemRunner)?;
+            match sysproxy::status(&dir) {
+                Some(saved) => print(&system_proxy_summary(&saved, &dir.join(sysproxy::STATE_FILE))),
+                None => Ok(()),
+            }
+        }
+        SystemProxyCommand::Off { dir } => {
+            let dir = dir.path();
+            if sysproxy::off(&dir, &mut SystemRunner)? {
+                println!("system proxy off: the network services have what they had before");
+            } else {
+                println!("nothing to put back: no saved state in {}; nothing was changed", dir.join(sysproxy::STATE_FILE).display());
+            }
+            Ok(())
+        }
+        SystemProxyCommand::Status { dir } => {
+            let file = dir.path().join(sysproxy::STATE_FILE);
+            match sysproxy::status(&dir.path()) {
+                Some(saved) => print(&system_proxy_summary(&saved, &file)),
+                None if file.exists() => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} is there and cannot be read as a saved state: look at it before anything else changes the settings", file.display()),
+                )),
+                None => print(&format!("system proxy off: no saved state in {} (the system itself was not asked)
+", file.display())),
+            }
+        }
+    }
+}
+
+/// The address the system is told for a proxy of this process that listens on `addr`: the
+/// address itself, or this machine's own when the proxy listens on every interface.
+fn system_proxy_addr(addr: SocketAddr) -> SocketAddr {
+    match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port()),
+        IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), addr.port()),
+        _ => addr,
     }
 }
 
@@ -1044,6 +1244,12 @@ fn run(args: RunArgs) -> io::Result<()> {
     if let Some(warning) = network_warning(&network, args.allow_local_targets) {
         eprintln!("{warning}");
     }
+    // What a run that was killed left changed is put back before anything else is done:
+    // the system may be pointing at a port nobody listens on.
+    let config_dir = args.ca.path();
+    if args.system_proxy && config_dir.join(sysproxy::STATE_FILE).exists() && sysproxy::off(&config_dir, &mut SystemRunner)? {
+        eprintln!("system proxy: put back the settings an earlier run left changed");
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async {
@@ -1072,7 +1278,20 @@ fn run(args: RunArgs) -> io::Result<()> {
         println!("ca           {} ({})", args.ca.path().join("ca.pem").display(), running.ca().common_name());
 
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        loop {
+        if args.system_proxy {
+            let (http, socks) = (system_proxy_addr(running.http_addr()), running.socks_addr().map(system_proxy_addr));
+            if let Err(e) = sysproxy::on(&config_dir, http, socks, &mut SystemRunner) {
+                running.stop().await;
+                return Err(e);
+            }
+            let saved = sysproxy::status(&config_dir);
+            let services = saved.iter().flat_map(|saved| &saved.services).map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
+            println!("system proxy {http} for {services} (put back when the proxy stops)");
+            for service in saved.iter().flat_map(|saved| saved.authenticated()) {
+                eprintln!("warning: {service} had a user name and password, which the system does not hand out: the address is put back, the password has to be entered again in System Settings");
+            }
+        }
+        let stopped = loop {
             tokio::select! {
                 line = lines.recv() => match line {
                     // URLs and error texts come from clients and sites.
@@ -1082,15 +1301,23 @@ fn run(args: RunArgs) -> io::Result<()> {
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => println!("        ({missed} lines not shown: see the session)"),
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
                 },
-                _ = running.stopped() => return Ok(()),
-                _ = tokio::signal::ctrl_c() => break,
-                _ = terminate.recv() => break,
+                _ = running.stopped() => break true,
+                _ = tokio::signal::ctrl_c() => break false,
+                _ = terminate.recv() => break false,
             }
+        };
+        // First, while the proxy still answers: the system is not left pointing at a port
+        // that is closed (unless the proxy was stopped from outside, and is closed already).
+        let put_back = if args.system_proxy { sysproxy::off(&config_dir, &mut SystemRunner).map(|_| ()) } else { Ok(()) };
+        if !stopped {
+            running.stop().await;
         }
-        running.stop().await;
-        io::Result::Ok(())
+        if args.system_proxy && put_back.is_ok() {
+            println!("system proxy off: the network services have what they had before");
+        }
+        put_back
     })?;
     // Connections of the upstream client may still be winding down; do not wait for them.
     runtime.shutdown_background();
@@ -1181,6 +1408,82 @@ mod tests {
 
     fn addr(text: &str) -> SocketAddr {
         text.parse().unwrap()
+    }
+
+    /// Only the choice of address is run here. `system-proxy on` and `off` themselves, and
+    /// `run --system-proxy`, are never run by a test: they would change this machine.
+    #[test]
+    fn the_system_is_pointed_at_a_given_address_or_at_a_proxy_on_this_machine_alone() {
+        let status = |http: &str, socks: Option<&str>| {
+            let reply = serde_json::json!({"ok": true, "http": http, "socks": socks});
+            move || Ok(reply)
+        };
+        let unasked = || -> io::Result<serde_json::Value> { panic!("a given address needs no proxy to be asked") };
+        // Given: as given, whatever it is; the proxy is not asked.
+        assert_eq!(system_proxy_target(Some(addr("192.168.1.5:8888")), None, unasked).unwrap(), (addr("192.168.1.5:8888"), None));
+        assert_eq!(system_proxy_target(Some(addr("127.0.0.1:9")), Some(addr("127.0.0.1:10")), unasked).unwrap(), (addr("127.0.0.1:9"), Some(addr("127.0.0.1:10"))));
+        // Not given: the running proxy's, when that is on this machine alone.
+        assert_eq!(system_proxy_target(None, None, status("127.0.0.1:8888", Some("127.0.0.1:8889"))).unwrap(), (addr("127.0.0.1:8888"), Some(addr("127.0.0.1:8889"))));
+        assert_eq!(system_proxy_target(None, None, status("[::1]:8888", None)).unwrap(), (addr("[::1]:8888"), None));
+        for (http, socks) in [("0.0.0.0:8888", None), ("192.168.1.5:8888", None), ("127.0.0.1:8888", Some("0.0.0.0:8889"))] {
+            let error = system_proxy_target(None, None, status(http, socks)).unwrap_err().to_string();
+            assert!(error.contains("--http 127.0.0.1:8888") && error.contains("not an address of this machine alone"), "{error}");
+        }
+        // No proxy answers: nothing to point at.
+        let nobody = || Err(io::Error::new(io::ErrorKind::NotFound, "no proxy answers on the control socket /tmp/x.sock"));
+        let error = system_proxy_target(None, None, nobody).unwrap_err().to_string();
+        assert!(error.contains("no proxy answers") && error.contains("--http ADDR"), "{error}");
+        assert!(system_proxy_target(None, None, || Ok(serde_json::json!({"ok": false}))).is_err());
+
+        // `run --system-proxy` names its own ports: every interface is this machine.
+        assert_eq!(system_proxy_addr(addr("0.0.0.0:8888")), addr("127.0.0.1:8888"));
+        assert_eq!(system_proxy_addr(addr("[::]:8888")), addr("[::1]:8888"));
+        assert_eq!(system_proxy_addr(addr("192.168.1.5:8888")), addr("192.168.1.5:8888"));
+        assert_eq!(system_proxy_addr(addr("127.0.0.1:1")), addr("127.0.0.1:1"));
+    }
+
+    #[test]
+    fn system_proxy_and_ca_serve_parse_as_documented() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["geist"], args].concat()).map(|cli| cli.command);
+        assert!(matches!(parse(&["system-proxy", "on"]), Ok(Some(Command::SystemProxy { command: SystemProxyCommand::On { http: None, socks: None, .. } }))));
+        assert!(matches!(parse(&["system-proxy", "on", "--http", "127.0.0.1:8888", "--socks", "127.0.0.1:8889"]), Ok(Some(Command::SystemProxy { command: SystemProxyCommand::On { http: Some(_), socks: Some(_), .. } }))));
+        // A SOCKS port alone would leave the rest to a proxy that may not be the same one.
+        assert!(parse(&["system-proxy", "on", "--socks", "127.0.0.1:8889"]).is_err());
+        assert!(matches!(parse(&["system-proxy", "off", "--ca-dir", "/x"]), Ok(Some(Command::SystemProxy { command: SystemProxyCommand::Off { .. } }))));
+        assert!(matches!(parse(&["system-proxy", "status"]), Ok(Some(Command::SystemProxy { command: SystemProxyCommand::Status { .. } }))));
+        assert!(parse(&["system-proxy"]).is_err() && parse(&["system-proxy", "toggle"]).is_err());
+        match parse(&["run"]) {
+            Ok(Some(Command::Run(args))) => assert!(!args.system_proxy),
+            _ => panic!("`run` is not a `run`"),
+        }
+        match parse(&["run", "--system-proxy"]) {
+            Ok(Some(Command::Run(args))) => assert!(args.system_proxy),
+            _ => panic!("`run --system-proxy` is not a `run`"),
+        }
+        assert!(matches!(parse(&["ca", "serve"]), Ok(Some(Command::Ca { command: CaCommand::Serve { listen: None, lan: false, .. } }))));
+        assert!(matches!(parse(&["ca", "serve", "--lan", "--listen", "192.168.1.5:9000"]), Ok(Some(Command::Ca { command: CaCommand::Serve { listen: Some(_), lan: true, .. } }))));
+        // Not the SOCKS5 port's number.
+        assert_ne!(DEFAULT_CA_SERVE_PORT, DEFAULT_SOCKS_PORT);
+    }
+
+    #[test]
+    fn the_summary_names_the_proxy_the_services_and_what_cannot_be_put_back() {
+        let setting = |server: &str, authenticated: bool| sysproxy::ProxySetting { enabled: !server.is_empty(), server: server.to_string(), port: 3128, authenticated };
+        let saved = sysproxy::Saved {
+            version: 1,
+            http: addr("127.0.0.1:8888"),
+            socks: Some(addr("127.0.0.1:8889")),
+            socks_changed: true,
+            services: vec![
+                sysproxy::ServiceState { name: "Wi-Fi".into(), web: setting("proxy.corp.test", true), secure: setting("", false), socks: setting("", false), bypass: vec![] },
+                sysproxy::ServiceState { name: "USB 10/100 LAN".into(), web: setting("", false), secure: setting("", false), socks: setting("", false), bypass: vec![] },
+            ],
+        };
+        let text = system_proxy_summary(&saved, Path::new("/cfg/system-proxy.json"));
+        assert!(text.starts_with("system proxy on: web and secure web proxy 127.0.0.1:8888, SOCKS proxy 127.0.0.1:8889
+"), "{text}");
+        assert!(text.contains("Wi-Fi, USB 10/100 LAN") && text.contains("/cfg/system-proxy.json") && text.contains("system-proxy off"), "{text}");
+        assert!(text.contains("warning: Wi-Fi (web proxy proxy.corp.test:3128) had a user name and password"), "{text}");
     }
 
     #[test]

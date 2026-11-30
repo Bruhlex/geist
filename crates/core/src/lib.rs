@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod ca;
+pub mod caserve;
 mod connstore;
 pub mod control;
 mod h2_inbound;
@@ -15,6 +16,7 @@ pub mod render;
 pub mod replay;
 pub mod session;
 mod socks5;
+pub mod sysproxy;
 mod tls;
 pub mod trust;
 pub mod upstream;
@@ -215,6 +217,7 @@ impl Proxy {
             http_addr,
             socks_addr,
             control,
+            config_dir: cfg.ca_dir.clone(),
             stopped: tokio::sync::watch::channel(false).0,
             stopping: tokio::sync::Mutex::new(()),
             api: std::sync::Mutex::new(None),

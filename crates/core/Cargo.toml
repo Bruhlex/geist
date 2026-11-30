@@ -31,6 +31,8 @@ futures-util.workspace = true
 tokio-rustls.workspace = true
 http.workspace = true
 http-body.workspace = true
+# Only to give the iOS profile of a CA the same identifiers every time (caserve).
+sha2.workspace = true
 geist-fingerprint = { path = "../fingerprint" }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -1,5 +1,6 @@
-//! The binary, run as a user would run it. Nothing here touches the keychain: `ca install`
-//! and `ca uninstall` are never run.
+//! The binary, run as a user would run it. Nothing here touches the keychain or the
+//! network settings: `ca install`, `ca uninstall`, `system-proxy on`, `system-proxy off` and
+//! `run --system-proxy` are never run. `system-proxy status` is: it reads one file.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -1205,4 +1206,128 @@ fn repeat_and_compose_send_requests_of_the_proxys_own() {
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(kept().len(), 10);
     assert_eq!(run.index().len(), 10);
+}
+
+/// `ca serve` on this machine alone: the certificate comes over HTTP, the key does not, and
+/// an address on the network is refused without `--lan` before anything is bound. (With
+/// `--lan` it is never run here: no test opens a port to the network.)
+#[test]
+fn ca_serve_hands_out_the_certificate_and_needs_lan_for_the_network() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ca");
+    let ca_dir = dir.to_str().unwrap();
+
+    for addr in ["0.0.0.0:0", "[::]:0"] {
+        let out = geist(&["ca", "serve", "--listen", addr, "--ca-dir", ca_dir]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(stderr(&out).contains("--lan"), "{out:?}");
+    }
+    // Nor does it make a CA in passing.
+    let out = geist(&["ca", "serve", "--listen", "127.0.0.1:0", "--ca-dir", ca_dir]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(stderr(&out).contains("ca init") && !dir.exists(), "{out:?}");
+
+    assert!(ca_init(&dir).status.success());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_geist"))
+        .args(["ca", "serve", "--listen", "127.0.0.1:0", "--ca-dir", ca_dir])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Killed whatever happens below.
+    struct Kill(Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let out = child.stdout.take().unwrap();
+    let mut child = Kill(child);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let addr = loop {
+        let line = rx.recv_timeout(Duration::from_secs(20)).expect("`ca serve` never said where it serves");
+        if let Some(url) = line.strip_prefix("serving").map(str::trim) {
+            break url.trim_start_matches("http://").trim_end_matches('/').to_string();
+        }
+    };
+    assert!(addr.starts_with("127.0.0.1:"), "{addr}");
+
+    let pem = get_through(&addr, &format!("http://{addr}/geist-ca.pem"), "");
+    assert!(pem.starts_with("HTTP/1.1 200 "), "{pem}");
+    assert!(pem.ends_with(&std::fs::read_to_string(dir.join("ca.pem")).unwrap()), "{pem}");
+    let page = get_through(&addr, &format!("http://{addr}/"), "");
+    assert!(page.contains("Certificate Trust Settings") && page.contains("geist-ca.mobileconfig"), "{page}");
+    for path in ["ca.key", "geist-ca.key"] {
+        let answer = get_through(&addr, &format!("http://{addr}/{path}"), "");
+        assert!(answer.starts_with("HTTP/1.1 404 ") && !answer.contains("PRIVATE KEY"), "{answer}");
+    }
+
+    assert!(Command::new("kill").args(["-INT", &child.0.id().to_string()]).status().unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "`ca serve` did not exit on SIGINT");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0));
+    let mut said = String::new();
+    child.0.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+    assert!(!said.contains("warning"), "{said}");
+}
+
+/// A running proxy answers `http://geist.proxy/` itself.
+#[test]
+fn a_running_proxy_serves_its_certificate_under_the_magic_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = Run::start(tmp.path(), "session", &[]);
+    let answer = get_through(&run.http, "http://geist.proxy/geist-ca.pem", "");
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert!(answer.ends_with(&std::fs::read_to_string(tmp.path().join("ca").join("ca.pem")).unwrap()), "{answer}");
+    let index = run.wait_index(1);
+    assert!(index[0].contains("\"host\":\"geist.proxy\"") && index[0].contains("\"status\":200"), "{index:?}");
+    // Its status says the system does not point at it: nothing was saved in its directory.
+    let status = geist(&["status", "--control", run.control.to_str().unwrap()]);
+    assert!(stdout(&status).contains("\"system_proxy\":false"), "{}", stdout(&status));
+}
+
+/// `system-proxy status` reads the saved state and nothing else. (`on` and `off` are never
+/// run by a test: they would change this machine's network settings.)
+#[test]
+fn system_proxy_status_reads_the_saved_state_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("config");
+    let status = || geist(&["system-proxy", "status", "--ca-dir", dir.to_str().unwrap()]);
+    let out = status();
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).starts_with("system proxy off: no saved state in "), "{}", stdout(&out));
+    assert!(!dir.exists(), "status made the directory");
+
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("system-proxy.json");
+    let setting = r#"{"enabled":false,"server":"","port":0,"authenticated":false}"#;
+    std::fs::write(
+        &file,
+        format!(r#"{{"version":1,"http":"127.0.0.1:8888","socks":null,"socks_changed":false,"services":[{{"name":"Wi-Fi","web":{setting},"secure":{setting},"socks":{setting},"bypass":["*.local"]}}]}}"#),
+    )
+    .unwrap();
+    let before = std::fs::read(&file).unwrap();
+    let out = status();
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).starts_with("system proxy on: web and secure web proxy 127.0.0.1:8888\n"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("Wi-Fi") && stdout(&out).contains(file.to_str().unwrap()), "{}", stdout(&out));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    // A file that is not a saved state is said to be there, not passed over as "off".
+    std::fs::write(&file, b"{").unwrap();
+    let out = status();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(stderr(&out).contains("cannot be read"), "{out:?}");
 }

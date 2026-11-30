@@ -59,6 +59,9 @@ pub(crate) struct Shared {
     pub http_addr: SocketAddr,
     pub socks_addr: Option<SocketAddr>,
     pub control: Option<std::path::PathBuf>,
+    /// Where the CA lives, and beside it what [`crate::sysproxy`] saved of the system's
+    /// proxy settings.
+    pub config_dir: std::path::PathBuf,
     /// True once the proxy has stopped.
     pub stopped: tokio::sync::watch::Sender<bool>,
     pub stopping: tokio::sync::Mutex<()>,
@@ -615,6 +618,29 @@ pub(crate) fn reason_phrase(status: u16) -> &'static str {
     http::StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason()).unwrap_or("Unknown")
 }
 
+/// Answers a request for `http://geist.proxy/…` ([`crate::caserve`]): the page with the
+/// steps and the CA's certificate, from the proxy itself. It is recorded like any other
+/// exchange and goes nowhere: no name is resolved, no site is contacted, for any client.
+/// The connection is closed after it; whatever body the request had is not read.
+async fn answer_magic<W: AsyncWrite + Unpin>(w: &mut W, method: &str, url: &str, mut record: ExchangeWriter, shared: &Shared) -> Next {
+    record.note(&format!(
+        "answered by the proxy: {} is the proxy's own page with its CA certificate; the request was not sent anywhere",
+        crate::caserve::MAGIC_HOST
+    ));
+    let answer = crate::caserve::respond(&shared.ca, Some(shared.http_addr), method, url);
+    record.request_sent();
+    record.response_head(answer.status, answer.headers.clone());
+    let _ = record.response_body(&answer.body);
+    record.response_done();
+    let written = async {
+        w.write_all(&answer.to_bytes()).await?;
+        w.flush().await
+    };
+    let outcome = if written.await.is_ok() { Outcome::Complete } else { Outcome::Incomplete };
+    let _ = record.finish(outcome);
+    Next::Close
+}
+
 /// One request and its response.
 async fn exchange<R, W>(
     r: &mut BufReader<R>,
@@ -665,6 +691,9 @@ where
             return Next::Close;
         }
     };
+    if crate::caserve::is_magic(&url) {
+        return answer_magic(w, &head.method, &url, record, shared).await;
+    }
     claim_identity(&mut record, ctx.identity.as_ref(), &url);
     for note in ctx.notes.iter().cloned().chain(http1::spelling_notes(&head)) {
         record.note(&note);

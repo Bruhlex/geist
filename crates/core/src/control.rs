@@ -1,7 +1,10 @@
 //! The control socket: a Unix socket (mode 0600) on which a running proxy answers one JSON
 //! object per line.
 //!
-//! - `{"cmd":"status"}` → `{"ok":true,"pid":…,"http":"…","socks":"…"|null,"session":"…","exchanges":N,"upstream":"…","recording":true|false,"api":"http://127.0.0.1:7777"|null}`
+//! - `{"cmd":"status"}` → `{"ok":true,"pid":…,"http":"…","socks":"…"|null,"session":"…","exchanges":N,"upstream":"…","recording":true|false,"api":"http://127.0.0.1:7777"|null,"system_proxy":true|false}`
+//!   (`system_proxy`: the system's proxy settings were pointed at this proxy's HTTP port and
+//!   not put back yet, as far as the saved state in the proxy's config directory says; see
+//!   [`crate::sysproxy`]. The system itself is not asked)
 //! - `{"cmd":"record","on":true|false}` → recording is switched on or off
 //!   ([`crate::session::Session::set_recording`]), then `{"ok":true,"recording":true|false}`;
 //!   without an `on` that is `true` or `false`, `{"ok":false,"error":"…"}` and nothing changes
@@ -112,6 +115,8 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
                 "upstream": shared.upstream.label(),
                 "recording": shared.session.recording(),
                 "api": shared.api.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|api| format!("http://{}", api.addr())),
+                // One small file read, when there is one.
+                "system_proxy": crate::sysproxy::points_at(&shared.config_dir, shared.http_addr),
             }),
             // Answered once the proxy has stopped: listeners closed, connections ended,
             // exchanges in flight written, the socket file gone.
