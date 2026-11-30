@@ -134,15 +134,10 @@ pub struct Config {
     /// [`bridge`]. `None` for none. The address must be a loopback one; any other is
     /// refused at start.
     pub bridge: Option<bridge::Options>,
-}
-
-/// Where a proxy's rules are: what [`Proxy::start_with_rules`] takes beside [`Config`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RulesConfig {
     /// The rule file ([`rules::file`]): read at the start, written when rules are set.
     /// `None`: `rules.json` in the configuration directory ([`Config::ca_dir`]). A file
     /// that is not there is no rules; one that cannot be read as rules stops the start.
-    pub file: Option<PathBuf>,
+    pub rules: Option<PathBuf>,
     /// How long a breakpoint holds an exchange nobody answers before it goes on as it is.
     /// `None`: [`rules::BREAKPOINT_TIMEOUT`].
     pub breakpoint_timeout: Option<Duration>,
@@ -152,17 +147,12 @@ pub struct Proxy;
 
 impl Proxy {
     /// Binds the listeners, opens the session and starts serving. Must be called from
-    /// inside a tokio runtime. The rules are those of `rules.json` in the configuration
-    /// directory, when there is one.
+    /// inside a tokio runtime. The rules are those of [`Config::rules`], or of `rules.json`
+    /// in the configuration directory, when there is one.
     pub async fn start(cfg: Config) -> io::Result<RunningProxy> {
-        Proxy::start_with_rules(cfg, RulesConfig::default()).await
-    }
-
-    /// [`Proxy::start`], with the rule file named.
-    pub async fn start_with_rules(cfg: Config, rules: RulesConfig) -> io::Result<RunningProxy> {
         // The rules first of all: with a rule that cannot be applied the proxy does not
         // start, rather than run without a rule somebody relies on.
-        let rules_file = rules.file.clone().unwrap_or_else(|| cfg.ca_dir.join(rules::file::FILE_NAME));
+        let rules_file = cfg.rules.clone().unwrap_or_else(|| cfg.ca_dir.join(rules::file::FILE_NAME));
         let active = match rules::Rules::load(&rules_file) {
             Ok(found) => rules::Active::compile(found).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", rules_file.display()))),
             // No file is no rules; it is written when rules are set.
@@ -248,7 +238,7 @@ impl Proxy {
         };
 
         let alpn = upstream.alpn();
-        let holds = rules::Holds::new(session.clone(), rules.breakpoint_timeout.unwrap_or(rules::BREAKPOINT_TIMEOUT));
+        let holds = rules::Holds::new(session.clone(), cfg.breakpoint_timeout.unwrap_or(rules::BREAKPOINT_TIMEOUT));
         let shared = Arc::new(Shared {
             session,
             upstream,

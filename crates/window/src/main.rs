@@ -123,6 +123,9 @@ fn start_proxy(args: &Args) -> io::Result<(geist_core::RunningProxy, tokio::runt
         local_targets: LocalTargets::FromLoopbackOnly,
         api: None,
         bridge: with_bridge.then(|| bridge::Options::at(bridge_addr)),
+        // The rules of `rules.json` in the configuration directory, as `geist run` has them.
+        rules: None,
+        breakpoint_timeout: None,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let running = match runtime.block_on(Proxy::start(cfg(true))) {

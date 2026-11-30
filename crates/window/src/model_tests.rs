@@ -577,6 +577,8 @@ fn config(dir: &Path, control: Control) -> Config {
         local_targets: LocalTargets::default(),
         api: None,
         bridge: None,
+        rules: None,
+        breakpoint_timeout: None,
     }
 }
 
@@ -784,4 +786,51 @@ fn a_hundred_thousand_entries_load_and_filter_quickly() {
     for (what, took) in [("all", t_all), ("status and host", t_blocked), ("text", t_text), ("structure", t_tree)] {
         assert!(took < Duration::from_millis(500), "rows ({what}) took {took:?}");
     }
+}
+
+/// What the rules put in the index: an exchange a rule touched has `rules` on its line,
+/// and a hold at a breakpoint has lines of its own. The first is read as the exchange it
+/// is, the second changes nothing.
+#[test]
+fn the_rules_lines_are_read_as_what_they_are() {
+    let (_tmp, s) = session();
+    let mut blocked = begin(&s, "127.0.0.1:50001", None, "GET", "https://example.com/ads/1");
+    blocked.rules(&["block#0".to_string()]);
+    end(blocked, 403, b"blocked");
+    let held = begin(&s, "127.0.0.1:50002", None, "GET", "https://example.com/held");
+    let index = lines(s.dir());
+    let ruled = index.iter().find(|line| line.contains("\"kind\":\"http\"")).unwrap();
+    assert!(ruled.ends_with(",\"rules\":[\"block#0\"]}"), "{ruled}");
+    // A field the fast reader does not know: the line is read as JSON, to the same entry.
+    assert!(!reads_fast(ruled));
+    let mut model = Model::open(s.dir()).unwrap();
+    let entry = model.entry(1).unwrap().clone();
+    assert_eq!((entry.status, entry.outcome.as_str(), entry.path.as_str(), entry.res_bytes), (Some(403), "complete", "/ads/1", 7));
+    let (_tmp2, other) = session();
+    let mut plain = Model::open(other.dir()).unwrap();
+    plain.apply_line(&ruled.replace(",\"rules\":[\"block#0\"]", ""));
+    assert_eq!(plain.entry(1), Some(&entry));
+
+    // A hold begins and ends: nothing of the model changes, whichever way it ended, and
+    // the exchange that was held is in flight until its own line.
+    let (version, before) = (model.version(), model.entry(2).unwrap().clone());
+    assert_eq!(before.outcome, IN_FLIGHT);
+    for event in ["hit", "resumed", "edited", "aborted", "timeout"] {
+        for phase in ["request", "response"] {
+            model.apply_line(&format!(r#"{{"kind":"breakpoint","seq":2,"id":1,"phase":"{phase}","event":"{event}"}}"#));
+        }
+    }
+    // One for an exchange the model has not seen.
+    model.apply_line(r#"{"kind":"breakpoint","seq":99,"id":2,"phase":"request","event":"hit"}"#);
+    assert_eq!((model.version(), model.len(), model.entry(2)), (version, 2, Some(&before)));
+    assert_eq!(model.entry(99), None);
+    assert_eq!(filtered(&model, ALL), [1, 2]);
+
+    // And from the file, between the other lines.
+    append(s.dir(), r#"{"kind":"breakpoint","seq":2,"id":1,"phase":"request","event":"hit"}"#);
+    append(s.dir(), r#"{"kind":"breakpoint","seq":2,"id":1,"phase":"request","event":"resumed"}"#);
+    end(held, 200, b"ok");
+    let reopened = Model::open(s.dir()).unwrap();
+    assert_eq!(filtered(&reopened, ALL), [1, 2]);
+    assert_eq!((reopened.entry(2).unwrap().status, reopened.entry(2).unwrap().outcome.as_str()), (Some(200), "complete"));
 }

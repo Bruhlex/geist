@@ -16,7 +16,7 @@ use geist_core::rules::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Mat
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
-use geist_core::{Ca, Config, Control, Limits, LocalTargets, Probe, Proxy, RulesConfig, caserve, control, default_config_dir, session, sysproxy};
+use geist_core::{Ca, Config, Control, Limits, LocalTargets, Probe, Proxy, caserve, control, default_config_dir, session, sysproxy};
 
 #[derive(Parser)]
 #[command(name = "geist", version, about = "Intercepts other programs' HTTP and HTTPS and records it")]
@@ -2067,6 +2067,8 @@ fn run(args: RunArgs) -> io::Result<()> {
         local_targets: if args.allow_local_targets { LocalTargets::Always } else { LocalTargets::FromLoopbackOnly },
         api: args.api.map(api_addr),
         bridge: args.bridge.map(|port| bridge::Options::at(api_addr(port))),
+        rules: args.rules.clone(),
+        breakpoint_timeout: Some(Duration::from_secs(args.breakpoint_timeout)),
     };
     if let Some(warning) = network_warning(&network, args.allow_local_targets) {
         eprintln!("{warning}");
@@ -2080,7 +2082,7 @@ fn run(args: RunArgs) -> io::Result<()> {
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async {
-        let running = Proxy::start_with_rules(cfg, RulesConfig { file: args.rules.clone(), breakpoint_timeout: Some(Duration::from_secs(args.breakpoint_timeout)) }).await?;
+        let running = Proxy::start(cfg).await?;
         warn_about(running.ca());
         let mut lines = running.session().subscribe();
         println!("geist {}", env!("CARGO_PKG_VERSION"));

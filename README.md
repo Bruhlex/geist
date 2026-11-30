@@ -642,8 +642,8 @@ process: `RunningProxy::held`, `resume_held` and `abort_held`.
 `get` answers with every field of the file written out. `set` takes the whole rule set,
 checks all of it, puts it in force and writes the rule file; when anything is wrong (or
 the file cannot be written) it changes nothing. In the proxy's own process the same is
-`RunningProxy::rules`, `set_rules` and `rules_file`; `Proxy::start_with_rules` names the
-file (`Proxy::start` uses the default one).
+`RunningProxy::rules`, `set_rules` and `rules_file`; `Config::rules` names the file
+(`None` is the default one).
 
 ### Opening it to the network
 

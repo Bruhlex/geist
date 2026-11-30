@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use geist_core::rules::body::EDIT_CAP;
 use geist_core::rules::{Edit, Held, MAX_HELD, Phase};
-use geist_core::{Config, Control, Proxy, RulesConfig};
+use geist_core::{Config, Control, Proxy};
 
 /// A proxy whose rule file holds `rules`, with breakpoints that wait `timeout` (the
 /// default when `None`).
@@ -23,7 +23,9 @@ async fn proxy_with(rules: Value, timeout: Option<Duration>, configure: impl FnO
     configure(&mut cfg);
     let file = tmp.path().join("rules.json");
     std::fs::write(&file, rules.to_string()).unwrap();
-    let running = Proxy::start_with_rules(cfg, RulesConfig { file: Some(file), breakpoint_timeout: timeout }).await.unwrap();
+    cfg.rules = Some(file);
+    cfg.breakpoint_timeout = timeout;
+    let running = Proxy::start(cfg).await.unwrap();
     TestProxy { addr: running.http_addr(), running: Some(running), tmp }
 }
 

@@ -315,6 +315,8 @@ fn own(s: &mut WinState) {
             local_targets: LocalTargets::default(),
             api: None,
             bridge: None,
+            rules: None,
+            breakpoint_timeout: None,
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;

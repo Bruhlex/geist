@@ -520,6 +520,8 @@ pub fn test_config(dir: &std::path::Path) -> Config {
         local_targets: geist_core::LocalTargets::default(),
         api: None,
         bridge: None,
+        rules: None,
+        breakpoint_timeout: None,
     }
 }
 
