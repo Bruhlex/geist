@@ -7,11 +7,11 @@
 //! The HTTP/1 path, the HTTP/2 path and the proxy's own requests (repeat, compose) ask
 //! them through the same two functions ([`apply`]), and nowhere else is anything changed.
 //!
-//! **Which rules there are in this stage's first two tasks:** the block list (answer 403,
-//! or drop the connection), Map Local and Map Remote ([`map`]), No Caching and Block
-//! Cookies. Rewrite rules and breakpoints are read, checked and kept — a regular
-//! expression is compiled when the rules are set, under a size limit, never per request —
-//! and applied by the tasks that follow.
+//! **Which rules there are:** the block list (answer 403, or drop the connection), Map
+//! Local and Map Remote ([`map`]), Rewrite ([`rewrite`], and [`body`] for the bodies it
+//! changes), No Caching and Block Cookies. A rewrite rule's regular expressions are
+//! compiled when the rules are set, under a size limit, never per request. Breakpoints are
+//! read, checked and kept, and applied by the task that follows.
 //!
 //! **What a rule is matched against** is the request as the client asked for it: its
 //! method and its URL ([`Outgoing::asked_url`]), on the request side and on the response
@@ -19,9 +19,10 @@
 //!
 //! **Order.** The first block rule that matches ends the exchange. Otherwise the first Map
 //! Local rule that matches answers it, and no other rule touches an exchange a rule
-//! answered. Otherwise the first Map Remote rule that matches says where it goes; then No
-//! Caching, then Block Cookies. Within a list the first rule that matches is the one
-//! applied.
+//! answered. Otherwise the first Map Remote rule that matches says where it goes; then
+//! every rewrite rule that matches, in the order of the file; then No Caching, then Block
+//! Cookies. Within the other lists the first rule that matches is the one applied. A
+//! response passes the rewrite rules, No Caching and Block Cookies in the same order.
 //!
 //! **Never silent.** Every rule that changed something is named in the exchange's record
 //! (`"rules": ["block#0"]`), by its id `<list>#<index>`; the two switches are `no_caching`
@@ -31,9 +32,11 @@
 //! It can be blocked by host ([`Active::on_tunnel`]) and nothing else.
 
 pub(crate) mod apply;
+pub mod body;
 pub mod file;
 pub mod map;
 pub mod matcher;
+pub mod rewrite;
 
 pub use file::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Op, REGEX_SIZE_LIMIT, Rewrite, Rules, Step, Toggle, What, Where};
 pub use matcher::{Match, Matcher, Url};
@@ -71,6 +74,14 @@ pub struct Incoming {
     pub headers: Vec<Header>,
     /// The ids of the rules that changed the response.
     pub applied: Vec<String>,
+    /// What the exchange's record must say about what the rules did, beside their ids.
+    pub notes: Vec<String>,
+}
+
+impl Incoming {
+    pub fn new(status: u16, headers: Vec<Header>) -> Incoming {
+        Incoming { status, headers, applied: Vec::new(), notes: Vec::new() }
+    }
 }
 
 /// An answer the proxy gives itself, in place of a site's.
@@ -271,6 +282,7 @@ fn compile_step(step: &Step) -> Result<CompiledStep, String> {
             return Err(format!("\"{field}\" holds a line break or a NUL, which no head can carry"));
         }
     }
+    rewrite::check_step(step)?;
     if step.op == Op::Replace && step.find.is_none() {
         return Err("\"replace\" needs a \"find\": the text (or, with \"regex\": true, the regular expression) to put \"value\" in place of".to_string());
     }
@@ -398,7 +410,7 @@ impl Active {
         self.rules.switched_on() == 0
     }
 
-    /// The rewrite rules that are on (applied from task 3 on).
+    /// The rewrite rules that are on.
     pub fn rewrite_rules(&self) -> &[CompiledRewrite] {
         &self.rewrite
     }
@@ -440,6 +452,18 @@ impl Active {
             }
             name(&mut req.applied, id);
         }
+        // Rewrite: every rule that matches, in the order of the file, each on what the one
+        // before left. The body, when a step is for it, is changed once it is there.
+        for rule in self.rewrite.iter().filter(|rule| rule.matcher.matches(&method, &asked)) {
+            let before = (req.url.clone(), req.headers.clone(), req.notes.len());
+            rewrite::request_head(&rule.steps, req);
+            for note in &mut req.notes[before.2..] {
+                *note = format!("{}: {note}", rule.id);
+            }
+            if req.url != before.0 || req.headers != before.1 {
+                name(&mut req.applied, &rule.id);
+            }
+        }
         if switched(&self.no_caching, &method, &asked) {
             // What makes a request conditional goes; what asks for a fresh answer is set.
             req.headers.retain(|h| !is_any(&h.name, &["if-modified-since", "if-none-match"]));
@@ -463,6 +487,16 @@ impl Active {
     /// What to do with a response before it is delivered. `req` is the request as it left.
     pub fn on_response(&self, req: &Outgoing, res: &mut Incoming) -> ResponseVerdict {
         let Some(asked) = Url::parse(&req.asked_url) else { return ResponseVerdict::Deliver };
+        for rule in self.rewrite.iter().filter(|rule| rule.matcher.matches(&req.method, &asked)) {
+            let before = (res.status, res.headers.clone(), res.notes.len());
+            rewrite::response_head(&rule.steps, res);
+            for note in &mut res.notes[before.2..] {
+                *note = format!("{}: {note}", rule.id);
+            }
+            if res.status != before.0 || res.headers != before.1 {
+                name(&mut res.applied, &rule.id);
+            }
+        }
         if switched(&self.no_caching, &req.method, &asked) {
             // What a cache could keep the answer by, or ask about it again with, goes.
             res.headers.retain(|h| !is_any(&h.name, &["etag", "last-modified", "expires"]));
@@ -480,18 +514,32 @@ impl Active {
         ResponseVerdict::Deliver
     }
 
-    /// Whether a rule wants the request body in memory to change it (rewrite, task 3).
-    pub fn wants_request_body(&self, _req: &Outgoing) -> bool {
-        false
+    /// The rewrite rules that match this request and have a step for the body `where_`.
+    pub fn body_rules(&self, where_: Where, req: &Outgoing) -> Vec<&CompiledRewrite> {
+        let Some(asked) = Url::parse(&req.asked_url) else { return Vec::new() };
+        self.rewrite.iter().filter(|rule| rewrite::has_body_step(&rule.steps, where_) && rule.matcher.matches(&req.method, &asked)).collect()
     }
 
-    /// Whether a rule wants the response body in memory to change it (rewrite, task 3).
-    pub fn wants_response_body(&self, _req: &Outgoing, _res: &Incoming) -> bool {
-        false
+    /// Whether a rule wants the request body in memory to change it: a rewrite rule that
+    /// matches has a step for it. Only then is a body buffered ([`body`]).
+    pub fn wants_request_body(&self, req: &Outgoing) -> bool {
+        !self.rewrite.is_empty() && !self.body_rules(Where::Request, req).is_empty()
     }
 
-    /// A body as the rules change it (rewrite, task 3): unchanged for now.
-    pub fn edit_body(&self, _where: Where, _req: &Outgoing, body: Vec<u8>) -> Vec<u8> {
+    /// Whether a rule wants the response body in memory to change it.
+    pub fn wants_response_body(&self, req: &Outgoing, _res: &Incoming) -> bool {
+        !self.rewrite.is_empty() && !self.body_rules(Where::Response, req).is_empty()
+    }
+
+    /// A body as the rewrite rules that match change it: every rule's body steps for
+    /// `where_`, in order. `body` is the body without any content coding.
+    pub fn edit_body(&self, where_: Where, req: &Outgoing, body: Vec<u8>) -> Vec<u8> {
+        let mut body = body;
+        for rule in self.body_rules(where_, req) {
+            if let Some(changed) = rewrite::apply_body(&rule.steps, where_, &body) {
+                body = changed;
+            }
+        }
         body
     }
 
@@ -582,7 +630,7 @@ mod tests {
         rules.on_request(&mut h2);
         assert_eq!(h2.headers, headers(&[(":method", "GET"), (":path", "/fresh/y"), ("accept", "*/*"), ("cache-control", "no-cache"), ("pragma", "no-cache")]));
 
-        let mut res = Incoming { status: 200, headers: headers(&[("content-type", "text/css"), ("etag", "\"v1\""), ("cache-control", "public, max-age=31536000"), ("last-modified", "x"), ("expires", "y"), ("content-length", "3")]), applied: Vec::new() };
+        let mut res = Incoming::new(200, headers(&[("content-type", "text/css"), ("etag", "\"v1\""), ("cache-control", "public, max-age=31536000"), ("last-modified", "x"), ("expires", "y"), ("content-length", "3")]));
         assert_eq!(rules.on_response(&req, &mut res), ResponseVerdict::Deliver);
         assert_eq!(res.headers, headers(&[("content-type", "text/css"), ("cache-control", "no-cache"), ("content-length", "3"), ("expires", "0")]));
         assert_eq!(res.applied, ["no_caching"]);
@@ -592,13 +640,13 @@ mod tests {
         let before = other.clone();
         rules.on_request(&mut other);
         assert_eq!(other, before);
-        let mut res = Incoming { status: 304, headers: headers(&[("etag", "\"v1\"")]), applied: Vec::new() };
+        let mut res = Incoming::new(304, headers(&[("etag", "\"v1\"")]));
         rules.on_response(&other, &mut res);
         assert_eq!((res.headers, res.applied.len()), (headers(&[("etag", "\"v1\"")]), 0));
         // It is the URL the client asked for that decides, whatever became of it since.
         let mut moved = Outgoing::new("GET", "http://a.test/x", Vec::new());
         moved.url = "http://elsewhere.test/x".to_string();
-        let mut res = Incoming { status: 200, headers: headers(&[("etag", "\"v1\"")]), applied: Vec::new() };
+        let mut res = Incoming::new(200, headers(&[("etag", "\"v1\"")]));
         rules.on_response(&moved, &mut res);
         assert_eq!(res.applied, ["no_caching"]);
     }
@@ -609,13 +657,13 @@ mod tests {
         let mut req = Outgoing::new("GET", "http://a.test/x", headers(&[("Host", "a.test"), ("Cookie", "a=1"), ("Accept", "*/*"), ("cookie", "b=2")]));
         rules.on_request(&mut req);
         assert_eq!((req.headers.clone(), req.applied.clone()), (headers(&[("Host", "a.test"), ("Accept", "*/*")]), vec!["block_cookies".to_string()]));
-        let mut res = Incoming { status: 200, headers: headers(&[("set-cookie", "a=1"), ("content-type", "text/html"), ("set-cookie", "b=2; HttpOnly")]), applied: Vec::new() };
+        let mut res = Incoming::new(200, headers(&[("set-cookie", "a=1"), ("content-type", "text/html"), ("set-cookie", "b=2; HttpOnly")]));
         rules.on_response(&req, &mut res);
         assert_eq!((res.headers, res.applied), (headers(&[("content-type", "text/html")]), vec!["block_cookies".to_string()]));
         // Nothing to take: nothing changed, nothing named.
         let mut bare = Outgoing::new("GET", "http://a.test/x", headers(&[("Host", "a.test")]));
         rules.on_request(&mut bare);
-        let mut res = Incoming { status: 200, headers: headers(&[("content-type", "text/html")]), applied: Vec::new() };
+        let mut res = Incoming::new(200, headers(&[("content-type", "text/html")]));
         rules.on_response(&bare, &mut res);
         assert!(bare.applied.is_empty() && res.applied.is_empty());
     }

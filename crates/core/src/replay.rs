@@ -52,6 +52,8 @@ use serde_json::{Value, json};
 use crate::connstore::{self, ClientFacts};
 use crate::http1::{self, Header};
 use crate::listener::{Shared, claim_identity, host_of, take_trailers};
+use crate::rules::Where;
+use crate::rules::body::EDIT_CAP;
 use crate::session::{ExchangeMeta, ExchangeWriter, Outcome, RawExchange, Session};
 use crate::upstream::{ClientIdentity, HttpVersion, UpstreamError, UpstreamRequest, body_from};
 
@@ -556,7 +558,7 @@ async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWrit
     // The rules, on what is about to go out: the same two questions a client's request is
     // asked ([`crate::rules::apply`]). There is no client to answer or to hang up on: an
     // answer of a rule's is the exchange's response, a drop its end.
-    let ruled = match crate::rules::apply::request(shared, &mut record, &prepared.method, &prepared.url, &prepared.sent) {
+    let mut ruled = match crate::rules::apply::request(shared, &mut record, &prepared.method, &prepared.url, &prepared.sent) {
         crate::rules::apply::Request::Untouched => None,
         crate::rules::apply::Request::Forward(ruled) => Some(ruled),
         crate::rules::apply::Request::Answer(mut canned) => {
@@ -571,6 +573,17 @@ async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWrit
             return;
         }
     };
+    // The body is all here: a body step of a rule changes it now, before anything leaves.
+    let mut body = prepared.body.clone();
+    if !body.is_empty()
+        && let Some(ruled) = ruled.as_deref_mut().filter(|ruled| ruled.wants_request_body())
+    {
+        if body.len() > EDIT_CAP {
+            crate::rules::apply::body_too_large(ruled, &mut record, Where::Request);
+        } else if let Some(changed) = crate::rules::apply::request_body(ruled, &mut record, &body) {
+            body = Bytes::from(changed);
+        }
+    }
     let (method, url, headers) = match &ruled {
         Some(ruled) => (ruled.out.method.clone(), ruled.out.url.clone(), ruled.out.headers.clone()),
         None => (prepared.method.clone(), prepared.url.clone(), prepared.sent.clone()),
@@ -590,7 +603,7 @@ async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWrit
         url,
         version,
         headers,
-        body: (!prepared.body.is_empty()).then(|| body_from(prepared.body.clone())),
+        body: (!body.is_empty()).then(|| body_from(body)),
         allow_local: prepared.allow_local,
         connect_to: None,
         identity: Some(prepared.identity.clone()),
@@ -639,22 +652,39 @@ async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWrit
     }
     // Nobody is delivered this response: what the rules make of its head is on the record
     // all the same (`delivered`), as it is for a client's.
-    let _ = crate::rules::apply::response(ruled.as_deref(), &mut record, res.status, &res.headers);
+    let without_body = prepared.method.eq_ignore_ascii_case("HEAD") || (100..200).contains(&res.status) || res.status == 204 || res.status == 304;
+    let mut answer = crate::rules::apply::response(ruled.as_deref(), &mut record, res.status, &res.headers, without_body);
     if let Some(why) = &res.reordered {
         record.note(why);
     }
     let mut body = res.body;
     let mut received: u64 = 0;
+    // The body as it comes, kept while a rule wants it whole and it is not too large.
+    let mut kept = answer.wants_body().then(Vec::new);
     let outcome = loop {
         match body.next().await {
             Some(Ok(piece)) => {
                 received += piece.len() as u64;
                 let _ = record.response_body(&piece);
+                match &mut kept {
+                    Some(all) if all.len() + piece.len() <= EDIT_CAP => all.extend_from_slice(&piece),
+                    Some(_) => {
+                        kept = None;
+                        if let Some(ruled) = ruled.as_deref() {
+                            crate::rules::apply::body_too_large(ruled, &mut record, Where::Response);
+                        }
+                    }
+                    None => {}
+                }
             }
             Some(Err(e)) => break Outcome::Failed(format!("the response body broke off after {received} bytes: {e}")),
             None => {
                 record.response_done();
                 record.response_trailers(take_trailers(&res.trailers));
+                // What a client would have been delivered, for the record.
+                if let (Some(all), Some(ruled)) = (&kept, ruled.as_deref()) {
+                    let _ = crate::rules::apply::response_body(ruled, &mut record, &mut answer, all, res.version == HttpVersion::H2);
+                }
                 break Outcome::Complete;
             }
         }

@@ -252,6 +252,10 @@ geist rules map-local add 'example.com/api/config' ./config.json --status 200 --
 geist rules map-remote add 'api.example.com/v1/*' http://127.0.0.1:3000/v1   # send it to another site
 geist rules map-remote add 'example.com' https://staging.example.com --keep-host
 geist rules map-local list               # and `map-remote list`; `remove N` as for block
+geist rules rewrite add 'api.example.com/*' --request --header --set --name Authorization --value 'Bearer test'
+geist rules rewrite add 'example.com/*' --response --body --replace --find 'cdn\.example\.com/(\w+)' --regex --value 'localhost:3000/$1'
+geist rules rewrite add 'example.com/api/*' --response --status --set --value 503
+geist rules rewrite list                 # rewrite#0  on   api.example.com/*: request header set Authorization = "Bearer test"
 geist rules no-caching on|off
 geist rules block-cookies on|off
 ```
@@ -280,7 +284,11 @@ A list that is left out is empty; `on` left out is `true`; a block rule's `actio
 out is `"403"`. A rule is known by its id, `<list>#<index>`, counted from 0 in the order
 of the file: `block#0`, `map_remote#2`; the two switches are `no_caching` and
 `block_cookies`. The order within a list matters: the first rule that matches is the one
-applied.
+applied — but for `rewrite`, where every rule that matches is applied, in the order of the
+list.
+
+`S`, a step of a rewrite rule: `{"where":"request"|"response","what":"header"|"url"|"query"|"body"|"status","op":"set"|"add"|"remove"|"replace","name":null|"…","find":null|"…","regex":false,"value":null|"…"}`;
+see **Rewrite** below.
 
 `M`, the match: `{"scheme":null|"http"|"https","host":"*.example.com","port":null|443,"path":"/api/*","query":null|"*id=*","method":null|"POST"}`.
 
@@ -315,11 +323,13 @@ does not start; a `set` on a running proxy is refused whole, and the rules that 
 force stay in force and stay in the file. Regular expressions are compiled once, when the
 rules are set; nothing is compiled per request.
 
-**What each kind does** (this build: the block list, Map Local, Map Remote and the two
-switches; rewrite rules and breakpoints are read, checked and kept, and **not applied
-yet**). In this order: a block rule that matches ends the exchange; otherwise a Map Local
-rule that matches answers it, and no other rule touches an exchange a rule answered;
-otherwise a Map Remote rule that matches says where it goes, and then the switches act.
+**What each kind does** (this build: the block list, Map Local, Map Remote, Rewrite and
+the two switches; breakpoints are read, checked and kept, and **not applied yet**). In
+this order: a block rule that matches ends the exchange; otherwise a Map Local rule that
+matches answers it, and no other rule touches an exchange a rule answered; otherwise a Map
+Remote rule that matches says where it goes, then every rewrite rule that matches acts,
+and then the switches. A response passes the rewrite rules and the switches in the same
+order.
 
 - **Block.** The first block rule that matches ends the exchange: nothing is sent to the
   site, and no other rule touches it. `"403"`: the proxy answers `403 Forbidden` with one
@@ -328,7 +338,7 @@ otherwise a Map Remote rule that matches says where it goes, and then the switch
   gets no answer. Over HTTP/1 its connection is closed; over HTTP/2 the stream is reset
   (`CANCEL`) and the connection with its other streams goes on. The exchange is recorded
   as `failed`, with `dropped by rule block#N: …` as its error.
-- **Map Local** and **Map Remote**: see below.
+- **Map Local**, **Map Remote** and **Rewrite**: see below.
 - **No Caching**, as Charles does it. From the request `If-Modified-Since` and
   `If-None-Match` are removed, and `Cache-Control: no-cache` and `Pragma: no-cache` are
   set. From the response `ETag`, `Last-Modified` and `Expires` are removed, and
@@ -403,7 +413,7 @@ The request is not sent anywhere; the answer is a file.
 - **Nothing else of the request changes.** `Origin` and `Referer` still name the site the
   client asked; so do cookies, which the client chose for that site. A target that checks
   `Origin`, or a response that redirects to the target's own name, behaves accordingly:
-  rewrite rules (not yet applied) are for that.
+  rewrite rules are for that.
 - **The target sees the client, as the site would have.** The request goes out through
   the same upstream client with the connection's identity: a mirrored browser is
   mirrored at the target. (A mirror is the client's hello only for the host name that
@@ -424,6 +434,70 @@ The request is not sent anywhere; the answer is a file.
   where it really went, `http/NNNNNN.txt` both requests one after the other, and a note
   says `map_remote#0: the request was sent to http://127.0.0.1:3000/v2/items?x=1, not to
   the URL the client asked for`.
+
+**Rewrite: a request or a response, changed on its way.** `{"match":M,"steps":[S]}`. A
+step says where it works (`request`, before it leaves; `response`, before it is
+delivered), on what, and how. The steps of a rule run in order, each on what the one
+before left; every rule that matches is applied, in the order of the list.
+
+| `what` | `set` | `add` | `remove` | `replace` |
+|---|---|---|---|---|
+| `header` | one line of `name` with `value`: the first that is there is changed where it stands and further ones go; without one, a line is added at the end | a line `name: value` at the end | every line of `name` (with `find`: those whose value holds it) | `value` in place of `find` in the values of the lines of `name` (of every line, without a `name`) |
+| `url` (request) | `value` is the URL | – | – | `value` in place of `find` in the URL |
+| `query` (request) | one `name=value` pair: the first where it stands, further ones go; without one, at the end | a pair at the end | every pair of `name` (with `find`: those whose value holds it) | `value` in place of `find` in the values of the pairs of `name` (of every pair, without a `name`) |
+| `status` (response) | `value` is the status | – | – | `value` in place of `find` in its three digits |
+| `body` | `value` is the body | `value` is appended | what `find` finds is taken out (all of the body, without a `find`) | `value` in place of `find` |
+
+- **`find` is literal text**, and so is `value` — unless the step says `"regex": true`:
+  then `find` is a regular expression (Rust's `regex` syntax; no look-around, no
+  back-references, and so no pattern that takes more than linear time) and `value` may
+  name its groups, `$1` or `${name}`. It is matched against bytes: a body that is not
+  text is searched all the same, and `(?-u)\xff` finds a single byte.
+- **What a step does not name is not touched.** The other header lines keep their order
+  and their spelling; a line that is set keeps its place and its spelling too. An HTTP/2
+  request's pseudo-headers are not lines a header step reaches: `:path`, `:scheme` and
+  `:authority` follow a `url` or `query` step, and so does the `Host` line when the URL
+  now names another host or port (and only then).
+- **A step that makes no sense is refused when the rules are set**, by its rule's id and
+  its number (`rewrite#0: step 1: a response has no URL: …`): a `url` or `query` step for
+  a response, a `status` step for a request, `add` or `remove` of a URL or a status, a
+  `set` without a `value`, a header step without the `name` it needs, a status that is
+  not 200 to 599, an empty `find`. What only shows with the traffic — a `replace` that
+  would leave no URL, or a status of four digits — is not applied to that exchange, and
+  a note on it says so.
+- **The query** is taken as the URL carries it: pairs joined by `&`, names compared after
+  percent-decoding. A name or value that is set or added is escaped where a query could
+  not carry it (a space, `&`, `#`, anything not ASCII); `%` is left alone, so what is
+  given escaped stays as given.
+- **Head steps cost nothing but themselves**: nothing is buffered for them, the bodies
+  stream as they always do.
+- **A body is taken into memory only when a body step of a rule that matches wants it**,
+  and only up to 4 MiB (`rules::body::EDIT_CAP`). Until it is all there nothing of the
+  message goes on: a request is not sent, a response head is not delivered. **A body
+  that is larger is not changed**: what was read of it goes on with the rest, in order,
+  streaming as ever, and the exchange says `rewrite#0: the response body is larger than
+  4 MiB, …: it was passed on as it came, and the body steps were not applied`.
+- **A compressed body is changed decoded and sent on decoded.** `gzip`, `deflate`, `br`
+  and `zstd` are undone, the steps see the text, and what goes on is that text without
+  its `content-encoding` line: it is not compressed again. A note says so. A body that
+  is said to be compressed and does not decode, one that decodes to more than 4 MiB, and
+  one under a coding the proxy cannot undo (`compress`, or two at once) are left exactly
+  as they came, with a note.
+- **The message stays well-formed.** After a change `content-length` says the new length
+  and `transfer-encoding` is gone: a chunked HTTP/1 message leaves with a length. Over
+  HTTP/2 the DATA frames carry the new body, and a `content-length` that was there is
+  corrected (one that was not is not added). Trailers stay: an HTTP/1 response that ends
+  with trailers is sent in chunks even after a change, because nothing else can carry
+  them. Steps that leave the body as it was change nothing at all: its coding and its
+  framing stay.
+- **A response without a body does not get one**: the answer to a `HEAD`, a 1xx, a 204
+  and a 304 are never given to a body step. (A response with an empty body has one.) A
+  request without a body is likewise not given one by a rewrite rule.
+- **`Expect: 100-continue`** is answered by the proxy before it reads a request body it
+  wants whole, as it is for every request.
+- **Repeat and compose** are rewritten like a client's request.
+- The record keeps the body that came (`raw/NNNNNN.req`, `.res`) and, beside it, the
+  body that went on: see below.
 
 **Only what is read can be changed.** A tunnel that is passed through unread
 (`--passthrough`, outside `--focus`, not TLS) shows no requests. It can be blocked, and
@@ -448,11 +522,18 @@ keeps both sides of every change:
   differ: `"sent": {"method","url","headers"}`, the request as it left for the site, and
   `"delivered": {"status","headers"}`, the response head as the client got it. (A switch
   that found nothing to take — Block Cookies on a request without cookies — changed
-  nothing and is not named.)
+  nothing and is not named; neither is a rewrite rule whose steps found nothing.)
+- A body a rule changed is kept whole beside the one that came:
+  `raw/NNNNNN.req.sent.bin` is the request body as it left, `raw/NNNNNN.res.delivered.bin`
+  the response body as the client got it (decoded, as it was sent on); `raw/NNNNNN.req`
+  and `.res` stay the client's and the site's bytes. `sent` and `delivered` are then
+  there even when the head did not change. `SessionReader::sent_body_path` and
+  `delivered_body_path` say where the two files are.
 - `http/NNNNNN.txt` has a line `rules: no_caching, block_cookies` and shows the changed
   version under its own heading after the original: `>>> REQUEST AS SENT (changed by the
   rules: …)` after the request, `<<< RESPONSE AS DELIVERED (changed by the rules: …)`
-  after the response.
+  after the response — each with its body when that was changed, and the heading says
+  whether the body under it is the changed one.
 - The exchange's line in `index.jsonl` gains `"rules":[…]`, `show` and `run` print
   `rules: …` at the end of its line, and its Data API entry gains `rules`, `sent` and
   `delivered`. None of these is there for an exchange no rule touched.
@@ -1388,8 +1469,12 @@ What follows from mirroring:
   memory.
 - The helpers for trusting the CA are macOS only, and so are naming the client's process
   and the system proxy. The iOS profile is unsigned.
-- **Rules**: rewrite rules and breakpoints can be written into the rule file and are
-  checked, and are not applied yet. Map Local answers with the file alone: no header of
+- **Rules**: breakpoints can be written into the rule file and are checked, and are not
+  applied yet. A rewrite rule changes a body of at most 4 MiB, and a body it changed is
+  sent on without its content coding, not compressed again. The Data API serves the
+  bodies as they came, not the changed ones (those are in the session directory). A
+  response body a rule wants is read whole before any of the response is delivered: the
+  client waits that much longer for its first byte. Map Local answers with the file alone: no header of
   the site's, no `index.html` for a directory, no range requests (a `Range` header gets
   the whole file). Rules do not reach inside WebSocket messages, and of
   an upgrade request only the block list is asked.

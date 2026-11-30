@@ -1076,3 +1076,663 @@ async fn the_record_shows_both_urls() {
     let entry: Value = serde_json::from_slice(&res.body).unwrap();
     assert_eq!((entry["url"].as_str(), entry["sent"]["url"].as_str(), entry["remoteAddr"]["port"].as_u64()), (Some(asked.as_str()), Some(sent_to.as_str()), Some(u64::from(other.addr.port()))), "{entry}");
 }
+
+// ---------------------------------------------------------------------------------------
+// Rewrite (stage 4, task 3)
+// ---------------------------------------------------------------------------------------
+
+/// A rule file with one rewrite rule, for every request, of these steps.
+fn rewrite(steps: Value) -> Value {
+    json!({"version": 1, "rewrite": [{"match": {}, "steps": steps}]})
+}
+
+fn gzip(text: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(text).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn brotli(text: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = Vec::new();
+    brotli::CompressorWriter::new(&mut out, 4096, 5, 20).write_all(text).unwrap();
+    out
+}
+
+/// `body` as an HTTP/1 chunked body in pieces of `size`, ending with `trailers`.
+fn chunked(body: &[u8], size: usize, trailers: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for piece in body.chunks(size) {
+        out.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+        out.extend_from_slice(piece);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("0\r\n{trailers}\r\n").as_bytes());
+    out
+}
+
+/// An HTTP/1 response of these header lines and this body (already framed as they say).
+fn response_of(lines: &[&str], body: &[u8]) -> Vec<u8> {
+    let mut out = b"HTTP/1.1 200 OK\r\n".to_vec();
+    for line in lines {
+        out.extend_from_slice(format!("{line}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+    out
+}
+
+/// What an HTTP/2 site of the tests answers: status, header lines, body, trailers.
+type H2Reply = (u16, Vec<(&'static str, String)>, Vec<u8>, Vec<(&'static str, &'static str)>);
+
+/// One request as [`H2Site`] received it: path, header lines, body.
+type H2Seen = (String, Vec<(String, String)>, Vec<u8>);
+
+/// An HTTP/2 site behind TLS whose answer the test decides, by path and request body.
+struct H2Site {
+    addr: std::net::SocketAddr,
+    root_pem: String,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<H2Seen>>>,
+}
+
+impl H2Site {
+    fn url(&self, path: &str) -> String {
+        format!("https://127.0.0.1:{}{path}", self.addr.port())
+    }
+
+    fn authority(&self) -> String {
+        self.addr.to_string()
+    }
+
+    fn seen(&self) -> Vec<H2Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+fn h2_site(reply: impl Fn(&str, &[u8]) -> H2Reply + Send + Sync + 'static) -> H2Site {
+    let (config, root_pem) = test_server_config(&["h2"]);
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<H2Seen>>> = std::sync::Arc::default();
+    let (reply, all) = (std::sync::Arc::new(reply), seen.clone());
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (acceptor, reply, all) = (acceptor.clone(), reply.clone(), all.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else { return };
+                let Ok(mut conn) = h2::server::handshake(tls).await else { return };
+                while let Some(Ok((request, mut respond))) = conn.accept().await {
+                    let (reply, all) = (reply.clone(), all.clone());
+                    tokio::spawn(async move {
+                        let (parts, mut recv) = request.into_parts();
+                        let mut body = Vec::new();
+                        while let Some(chunk) = recv.data().await {
+                            // A body that is not as long as its content-length says ends here.
+                            let Ok(chunk) = chunk else { return };
+                            let _ = recv.flow_control().release_capacity(chunk.len());
+                            body.extend_from_slice(&chunk);
+                        }
+                        let path = parts.uri.path_and_query().map(|p| p.to_string()).unwrap_or_default();
+                        let lines = parts.headers.iter().map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+                        all.lock().unwrap().push((path.clone(), lines, body.clone()));
+                        let (status, lines, mut answer, trailers) = reply(&path, &body);
+                        let mut response = http::Response::builder().status(status);
+                        for (name, value) in lines {
+                            response = response.header(name, value);
+                        }
+                        let Ok(mut send) = respond.send_response(response.body(()).unwrap(), false) else { return };
+                        let mut answer = Bytes::from(std::mem::take(&mut answer));
+                        while !answer.is_empty() {
+                            send.reserve_capacity(answer.len());
+                            match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+                                Some(Ok(n)) if n > 0 => {
+                                    if send.send_data(answer.split_to(n.min(answer.len())), false).is_err() {
+                                        return;
+                                    }
+                                }
+                                Some(Ok(_)) => {}
+                                _ => return,
+                            }
+                        }
+                        if trailers.is_empty() {
+                            let _ = send.send_data(Bytes::new(), true);
+                        } else {
+                            let mut map = http::HeaderMap::new();
+                            for (name, value) in trailers {
+                                map.insert(name, http::HeaderValue::from_static(value));
+                            }
+                            let _ = send.send_trailers(map);
+                        }
+                    });
+                }
+            });
+        }
+    });
+    H2Site { addr, root_pem, seen }
+}
+
+/// An HTTP/2 connection through the proxy to the site at `authority`, made by hand.
+async fn h2_to(proxy: &TestProxy, authority: &str) -> h2::client::SendRequest<Bytes> {
+    let tcp = connect_through(proxy.addr, authority).await;
+    let tls = tls_connect(tcp, &proxy.ca_pem(), "127.0.0.1", &["h2"]).await.unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    let (send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    send
+}
+
+/// A response over HTTP/2 with what ended it: status, headers, body, trailers.
+type H2Full = (u16, Vec<(String, String)>, Vec<u8>, Vec<(String, String)>);
+
+/// One request over HTTP/2 as the `h2` crate's client sends and reads it: a response that
+/// is not well-formed (a `content-length` that is not the length of its DATA) is an error.
+async fn h2_send(send: &h2::client::SendRequest<Bytes>, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<H2Full, h2::Error> {
+    let mut request = http::Request::builder().method(method).uri(url);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let mut send = send.clone().ready().await?;
+    let (response, mut stream) = send.send_request(request.body(()).unwrap(), body.is_none())?;
+    if let Some(body) = body {
+        let mut left = Bytes::copy_from_slice(body);
+        while !left.is_empty() {
+            stream.reserve_capacity(left.len());
+            match std::future::poll_fn(|cx| stream.poll_capacity(cx)).await {
+                Some(Ok(n)) if n > 0 => stream.send_data(left.split_to(n.min(left.len())), false)?,
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e),
+                None => break,
+            }
+        }
+        stream.send_data(Bytes::new(), true)?;
+    }
+    let response = tokio::time::timeout(Duration::from_secs(30), response).await.expect("no answer over HTTP/2 in 30 s")?;
+    let status = response.status().as_u16();
+    let lines = |map: &http::HeaderMap| map.iter().map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect::<Vec<_>>();
+    let headers = lines(response.headers());
+    let mut recv = response.into_body();
+    let mut body = Vec::new();
+    while let Some(chunk) = recv.data().await {
+        let chunk = chunk?;
+        let _ = recv.flow_control().release_capacity(chunk.len());
+        body.extend_from_slice(&chunk);
+    }
+    let trailers = recv.trailers().await?.map(|map| lines(&map)).unwrap_or_default();
+    Ok((status, headers, body, trailers))
+}
+
+fn file(proxy: &TestProxy, name: &str) -> Option<Vec<u8>> {
+    std::fs::read(proxy.session_dir().join(name)).ok()
+}
+
+fn lines_of(headers: &[geist_core::http1::Header]) -> Vec<String> {
+    headers.iter().map(|h| format!("{}: {}", h.name, String::from_utf8_lossy(&h.value))).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_header_rewrite_reaches_the_site_in_place() {
+    let origin = origin_raw_h1();
+    let tls = origin_tls(&["h2"]);
+    let steps = json!([
+        {"where": "request", "what": "header", "op": "set", "name": "user-agent", "value": "rewritten/1.0"},
+        {"where": "request", "what": "header", "op": "add", "name": "X-Added", "value": "yes"},
+        {"where": "request", "what": "header", "op": "remove", "name": "x-drop"},
+        {"where": "request", "what": "header", "op": "replace", "name": "Accept-Language", "find": "en", "value": "de"},
+    ]);
+    let proxy = proxy_with(rewrite(steps), |cfg| cfg.upstream.extra_roots_pem = Some(tls.root_pem.clone())).await;
+    let auth = origin.authority();
+
+    // HTTP/1: the lines the rule names are changed where they stand; the others keep
+    // their place and their spelling, and the new line comes last.
+    let res = h1(&proxy, &get(&origin, "/h1", "X-First: 1\r\nUser-Agent: curl/8\r\naccept-language: en-GB, en\r\nX-Drop: a\r\nX-MiXeD-case: Kept\r\nuser-agent: second\r\nx-drop: b\r\nX-Last: 9\r\n")).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        origin.seen()[0].lines(),
+        [format!("Host: {auth}"), "X-First: 1".into(), "User-Agent: rewritten/1.0".into(), "accept-language: de-GB, de".into(), "X-MiXeD-case: Kept".into(), "X-Last: 9".into(), "X-Added: yes".into()]
+    );
+    proxy.entries(1).await;
+    let raw = proxy.reader().raw(1).unwrap();
+    assert_eq!(raw.rules, ["rewrite#0"]);
+    assert_eq!(lines_of(&raw.req_headers)[2..4], ["User-Agent: curl/8".to_string(), "accept-language: en-GB, en".to_string()], "the record keeps what the client sent");
+    assert_eq!(lines_of(&raw.sent.as_ref().expect("what left differs").headers), origin.seen()[0].lines(), "what the record says left is what the site received");
+    assert_eq!(raw.delivered, None, "nothing of the response was changed");
+
+    // HTTP/2: the same, in the order the site's HTTP/2 library hands the fields over.
+    let send = h2_connection(&proxy, &tls).await;
+    let (status, _, _) = h2_get(&send, &tls, "/h2", &[("x-first", "1"), ("user-agent", "curl/8"), ("accept-language", "en"), ("x-drop", "a"), ("x-last", "9")]).await.unwrap();
+    assert_eq!(status, 200);
+    let seen = &tls.seen()[0];
+    let got: Vec<String> = seen.headers.iter().map(|(n, v)| format!("{n}: {}", String::from_utf8_lossy(v))).collect();
+    assert_eq!(got, ["x-first: 1", "user-agent: rewritten/1.0", "accept-language: de", "x-last: 9", "x-added: yes"]);
+    proxy.entries(2).await;
+    let raw = proxy.reader().raw(2).unwrap();
+    let sent = lines_of(&raw.sent.as_ref().unwrap().headers);
+    assert_eq!(sent[..4], [":method: GET".to_string(), ":scheme: https".to_string(), format!(":authority: {}", tls.authority()), ":path: /h2".to_string()], "the pseudo-headers are not a header step's to touch");
+    assert_eq!(sent[4..], ["x-first: 1", "user-agent: rewritten/1.0", "accept-language: de", "x-last: 9", "X-Added: yes"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_url_rewrite_changes_the_request_line_and_pseudo_headers() {
+    let origin = origin_raw_h1();
+    let tls = origin_tls(&["h2"]);
+    let steps = json!([
+        {"where": "request", "what": "url", "op": "replace", "find": "/v1/(\\w+)", "regex": true, "value": "/v2/$1.json"},
+        {"where": "request", "what": "query", "op": "set", "name": "debug", "value": "1"},
+        {"where": "request", "what": "query", "op": "remove", "name": "token"},
+    ]);
+    let proxy = proxy_with(rewrite(steps), |cfg| cfg.upstream.extra_roots_pem = Some(tls.root_pem.clone())).await;
+
+    // HTTP/1: the request line the site reads is the rewritten one; the Host line stays.
+    let res = h1(&proxy, &get(&origin, "/v1/items?token=secret&page=2", "Accept: */*\r\n")).await;
+    assert_eq!(res.status, 200);
+    let seen = &origin.seen()[0];
+    assert_eq!(seen.target, "/v2/items.json?page=2&debug=1");
+    assert_eq!(seen.lines(), [format!("Host: {}", origin.authority()), "Accept: */*".into()]);
+    proxy.entries(1).await;
+    let raw = proxy.reader().raw(1).unwrap();
+    assert_eq!((raw.url.as_str(), raw.rules.as_slice()), (origin.url("/v1/items?token=secret&page=2").as_str(), &strings(&["rewrite#0"])[..]));
+    let sent = raw.sent.as_ref().expect("the URL that left differs");
+    assert_eq!(sent.url, origin.url("/v2/items.json?page=2&debug=1"));
+    assert_eq!(sent.headers, raw.req_headers, "no header line was touched");
+    let text = proxy.reader().detail(1).unwrap();
+    assert!(text.contains(&format!("\nGET {}\n", origin.url("/v1/items?token=secret&page=2"))) && text.contains(&format!("\nGET {}\n", origin.url("/v2/items.json?page=2&debug=1"))), "{text}");
+
+    // HTTP/2: `:path` as the site reads it, and as the record says it left.
+    let send = h2_connection(&proxy, &tls).await;
+    let (status, _, _) = h2_get(&send, &tls, "/v1/users?token=t", &[]).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(tls.seen()[0].target, "/v2/users.json?debug=1");
+    proxy.entries(2).await;
+    let raw = proxy.reader().raw(2).unwrap();
+    let sent = raw.sent.as_ref().unwrap();
+    assert_eq!(sent.url, tls.url("/v2/users.json?debug=1"));
+    assert!(lines_of(&sent.headers).contains(&":path: /v2/users.json?debug=1".to_string()) && lines_of(&raw.req_headers).contains(&":path: /v1/users?token=t".to_string()), "{:?}", sent.headers);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_rewrite_reaches_the_client() {
+    let origin = origin_raw_h1();
+    let tls = origin_tls(&["h2"]);
+    let steps = json!([
+        {"where": "response", "what": "status", "op": "set", "value": "503"},
+        {"where": "response", "what": "header", "op": "set", "name": "Retry-After", "value": "1"},
+    ]);
+    let proxy = proxy_with(rewrite(steps), |cfg| cfg.upstream.extra_roots_pem = Some(tls.root_pem.clone())).await;
+
+    let res = h1(&proxy, &get(&origin, "/h1", "")).await;
+    assert_eq!((res.status, res.body.as_slice(), res.header("retry-after").as_deref()), (503, &b"ok"[..], Some("1")));
+    assert!(res.head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{}", res.head);
+    let send = h2_connection(&proxy, &tls).await;
+    let (status, headers, body) = h2_get(&send, &tls, "/h2", &[]).await.unwrap();
+    assert_eq!((status, body.as_slice(), value_of(&headers, "retry-after")), (503, &b"ok"[..], Some("1")));
+
+    proxy.entries(2).await;
+    for seq in [1, 2] {
+        let raw = proxy.reader().raw(seq).unwrap();
+        assert_eq!((raw.status, raw.rules.as_slice(), raw.sent.as_ref()), (200, &strings(&["rewrite#0"])[..], None), "{seq}");
+        let delivered = raw.delivered.as_ref().expect("the status delivered differs");
+        assert_eq!(delivered.status, 503);
+        assert!(lines_of(&delivered.headers).contains(&"Retry-After: 1".to_string()), "{:?}", delivered.headers);
+        let text = proxy.reader().detail(seq).unwrap();
+        assert!(text.contains("\n<<< RESPONSE (") && text.contains("\n<<< RESPONSE AS DELIVERED (") && text.contains("\n503\n"), "{text}");
+    }
+    let index = index_text(&proxy);
+    assert!(index.lines().filter(|l| l.contains("\"kind\":\"http\"")).all(|l| l.contains("\"status\":200,") && l.contains("\"rules\":[\"rewrite#0\"]")), "{index}");
+}
+
+/// The review focus of the task: whatever the framing of the message a body step changes
+/// — a length, chunks, HTTP/2 frames, with or without a content coding, request or
+/// response — what leaves is a well-formed message with the changed text in it, as the
+/// one that reads it sees it: a real client for responses, a real server for requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_rewrite_keeps_the_message_well_formed_for_every_framing() {
+    const SITE_TEXT: &[u8] = b"<p>the cat sat on the mat; the cat slept</p>";
+    const CLIENT_GETS: &[u8] = b"<p>the elephant sat on the mat; the elephant slept</p>";
+    const CLIENT_TEXT: &[u8] = b"{\"colour\": \"red\", \"n\": 1}";
+    const SITE_GETS: &[u8] = b"{\"colour\": \"ultraviolet\", \"n\": 1}";
+    let steps = json!([
+        {"where": "response", "what": "body", "op": "replace", "find": "cat", "value": "elephant"},
+        {"where": "request", "what": "body", "op": "replace", "find": "\"(colour)\": \"\\w+\"", "regex": true, "value": "\"$1\": \"ultraviolet\""},
+    ]);
+    let origin = origin_raw_h1();
+    let site = h2_site(|path, _| {
+        let length = |body: &[u8]| ("content-length", body.len().to_string());
+        match path {
+            "/plain" => (200, vec![("content-type", "text/html".to_string())], SITE_TEXT.to_vec(), vec![]),
+            "/length" => (200, vec![("content-type", "text/html".to_string()), length(SITE_TEXT)], SITE_TEXT.to_vec(), vec![]),
+            "/gzip" => (200, vec![("content-encoding", "gzip".to_string()), length(&gzip(SITE_TEXT)), ("vary", "accept-encoding".to_string())], gzip(SITE_TEXT), vec![]),
+            "/br" => (200, vec![("content-encoding", "br".to_string())], brotli(SITE_TEXT), vec![]),
+            "/trailers" => (200, vec![("content-type", "application/grpc".to_string())], SITE_TEXT.to_vec(), vec![("grpc-status", "0")]),
+            _ => (200, vec![], b"ok".to_vec(), vec![]),
+        }
+    });
+    let proxy = proxy_with(rewrite(steps), |cfg| cfg.upstream.extra_roots_pem = Some(site.root_pem.clone())).await;
+    let plain = proxied_client(&format!("http://{}", proxy.addr), &proxy.ca_pem(), false);
+    let mut seq = 0;
+
+    // --- Responses over HTTP/1: a length, chunks, gzip with a length, brotli in chunks.
+    let gz = gzip(SITE_TEXT);
+    let br = brotli(SITE_TEXT);
+    let framings: Vec<(&str, Vec<u8>, bool)> = vec![
+        ("content-length", response_of(&["Content-Type: text/html", &format!("Content-Length: {}", SITE_TEXT.len()), "X-After: 1"], SITE_TEXT), false),
+        ("chunked", response_of(&["Content-Type: text/html", "Transfer-Encoding: chunked", "X-After: 1"], &chunked(SITE_TEXT, 7, "")), false),
+        ("gzip", response_of(&["Content-Encoding: gzip", &format!("Content-Length: {}", gz.len()), "X-After: 1"], &gz), true),
+        ("brotli, chunked", response_of(&["Content-Encoding: br", "Transfer-Encoding: chunked", "X-After: 1"], &chunked(&br, 5, "")), true),
+    ];
+    for (what, response, coded) in &framings {
+        origin.respond_with(response.clone());
+        // A real client reads it: the status, the headers, a body of the length they say.
+        let res = plain.get(origin.url("/page")).send().await.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        seq += 1;
+        assert_eq!(res.status().as_u16(), 200, "{what}");
+        let header = |name: &str| res.headers().get(name).map(|v| v.to_str().unwrap().to_string());
+        assert_eq!(header("content-length"), Some(CLIENT_GETS.len().to_string()), "{what}");
+        assert_eq!((header("transfer-encoding"), header("content-encoding"), header("x-after").as_deref()), (None, None, Some("1")), "{what}");
+        assert_eq!(res.bytes().await.unwrap_or_else(|e| panic!("{what}: {e:?}")), CLIENT_GETS, "{what}");
+        // And two in a row on one connection: the first message ends where it says it does.
+        let mut io = proxy.connect().await;
+        for _ in 0..2 {
+            io.write_all(get(&origin, "/page", "").as_bytes()).await.unwrap();
+            let res = tokio::time::timeout(Duration::from_secs(20), read_response(&mut io, "GET")).await.unwrap_or_else(|_| panic!("{what}: no second response")).unwrap();
+            seq += 1;
+            assert_eq!((res.status, res.body.as_slice()), (200, CLIENT_GETS), "{what}");
+        }
+        // The record: the site's bytes as they came, the changed body beside them.
+        proxy.entries(seq).await;
+        let raw = proxy.reader().raw(seq as u64).unwrap();
+        assert_eq!(raw.rules, ["rewrite#0"], "{what}");
+        let site_body = file(&proxy, &format!("raw/{seq:06}.res")).unwrap();
+        assert_eq!(site_body, match *what { "gzip" => gz.clone(), "brotli, chunked" => br.clone(), _ => SITE_TEXT.to_vec() }, "{what}");
+        assert_eq!(file(&proxy, &format!("raw/{seq:06}.res.delivered.bin")).as_deref(), Some(CLIENT_GETS), "{what}");
+        let delivered = lines_of(&raw.delivered.as_ref().expect("the head delivered differs").headers);
+        assert!(delivered.contains(&format!("content-length: {}", CLIENT_GETS.len())) && !delivered.iter().any(|l| l.starts_with("content-encoding") || l.starts_with("transfer-encoding")), "{what}: {delivered:?}");
+        assert_eq!(raw.notes.iter().any(|note| note.contains("rewrite#0") && note.contains("content-encoding") && note.contains("not compressed again")), *coded, "{what}: {:?}", raw.notes);
+        let text = proxy.reader().detail(seq as u64).unwrap();
+        assert!(text.contains("\n<<< RESPONSE AS DELIVERED (") && text.contains("the elephant slept") && text.contains("the cat slept"), "{what}:\n{text}");
+    }
+
+    // --- Responses over HTTP/2, read by the `h2` crate's client: DATA frames of the new
+    // body, a content-length that is true of them where there was one, trailers after them.
+    let send = h2_to(&proxy, &site.authority()).await;
+    for (path, had_length, coded, trailers) in [("/plain", false, false, false), ("/length", true, false, false), ("/gzip", true, true, false), ("/br", false, true, false), ("/trailers", false, false, true)] {
+        let (status, headers, body, ended_with) = h2_send(&send, "GET", &site.url(path), &[], None).await.unwrap_or_else(|e| panic!("{path}: {e}"));
+        seq += 1;
+        assert_eq!((status, body.as_slice()), (200, CLIENT_GETS), "{path}");
+        assert_eq!(value_of(&headers, "content-length").map(str::to_string), had_length.then(|| CLIENT_GETS.len().to_string()), "{path}: {headers:?}");
+        assert_eq!(value_of(&headers, "content-encoding"), None, "{path}");
+        assert_eq!(ended_with, if trailers { vec![("grpc-status".to_string(), "0".to_string())] } else { vec![] }, "{path}");
+        proxy.entries(seq).await;
+        let raw = proxy.reader().raw(seq as u64).unwrap();
+        assert_eq!((raw.rules.as_slice(), raw.proto.as_str()), (&strings(&["rewrite#0"])[..], "HTTP/2.0"), "{path}");
+        assert_eq!(file(&proxy, &format!("raw/{seq:06}.res.delivered.bin")).as_deref(), Some(CLIENT_GETS), "{path}");
+        assert_eq!(raw.notes.iter().any(|note| note.contains("not compressed again")), coded, "{path}: {:?}", raw.notes);
+        assert_eq!(lines_of(&raw.res_trailers), if trailers { vec!["grpc-status: 0".to_string()] } else { vec![] }, "{path}");
+    }
+    // A whole real client over HTTP/2 as well.
+    let h2_client = proxied_client(&format!("http://{}", proxy.addr), &proxy.ca_pem(), true);
+    let res = h2_client.get(site.url("/gzip")).send().await.unwrap();
+    seq += 1;
+    assert_eq!((res.status().as_u16(), res.headers().get("content-length").map(|v| v.to_str().unwrap().to_string())), (200, Some(CLIENT_GETS.len().to_string())));
+    assert_eq!(res.bytes().await.unwrap(), CLIENT_GETS);
+
+    // An HTTP/1 response that ends with trailers keeps them: it stays chunked.
+    origin.respond_with(response_of(&["Transfer-Encoding: chunked", "Trailer: X-Sum"], &chunked(SITE_TEXT, 9, "X-Sum: abc\r\n")));
+    let bytes = raw_bytes(&proxy, format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", origin.url("/t"), origin.authority()).as_bytes()).await;
+    seq += 1;
+    let text = String::from_utf8_lossy(&bytes);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(head.to_ascii_lowercase().contains("transfer-encoding: chunked") && !head.to_ascii_lowercase().contains("content-length"), "{head}");
+    assert_eq!(body, format!("{:x}\r\n{}\r\n0\r\nx-sum: abc\r\n\r\n", CLIENT_GETS.len(), String::from_utf8_lossy(CLIENT_GETS)), "{text}");
+
+    // --- Requests over HTTP/1, read by a server that takes the framing at its word.
+    origin.respond_with(OK_RESPONSE);
+    let gz = gzip(CLIENT_TEXT);
+    let br = brotli(CLIENT_TEXT);
+    let stream = |body: Vec<u8>| wreq::Body::wrap_stream(futures_util::stream::iter(body.chunks(6).map(|piece| Ok::<_, std::io::Error>(Bytes::copy_from_slice(piece))).collect::<Vec<_>>()));
+    let requests: Vec<(&str, wreq::RequestBuilder, Vec<u8>, bool)> = vec![
+        ("content-length", plain.post(origin.url("/up")).header("Content-Type", "application/json").body(CLIENT_TEXT.to_vec()), CLIENT_TEXT.to_vec(), false),
+        ("chunked", plain.post(origin.url("/up")).header("Content-Type", "application/json").body(stream(CLIENT_TEXT.to_vec())), CLIENT_TEXT.to_vec(), false),
+        ("gzip", plain.post(origin.url("/up")).header("Content-Encoding", "gzip").body(gz.clone()), gz.clone(), true),
+        ("brotli, chunked", plain.post(origin.url("/up")).header("Content-Encoding", "br").body(stream(br.clone())), br.clone(), true),
+    ];
+    for (what, request, as_sent, coded) in requests {
+        let before = origin.seen().len();
+        let res = request.send().await.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        seq += 1;
+        assert_eq!((res.status().as_u16(), res.bytes().await.unwrap().as_ref()), (200, &b"ok"[..]), "{what}");
+        let seen = &origin.seen()[before];
+        assert_eq!(String::from_utf8_lossy(&seen.body), String::from_utf8_lossy(SITE_GETS), "{what}");
+        assert_eq!(seen.header("content-length"), Some(SITE_GETS.len().to_string().as_bytes()), "{what}: {:?}", seen.lines());
+        assert_eq!((seen.header("transfer-encoding"), seen.header("content-encoding")), (None, None), "{what}: {:?}", seen.lines());
+        proxy.entries(seq).await;
+        let raw = proxy.reader().raw(seq as u64).unwrap();
+        assert_eq!(raw.rules, ["rewrite#0"], "{what}");
+        assert_eq!(file(&proxy, &format!("raw/{seq:06}.req")), Some(as_sent), "{what}: the record keeps the client's bytes");
+        assert_eq!(file(&proxy, &format!("raw/{seq:06}.req.sent.bin")).as_deref(), Some(SITE_GETS), "{what}");
+        assert_eq!(lines_of(&raw.sent.as_ref().expect("the head that left differs").headers), seen.lines(), "{what}: the record says what the site received");
+        assert_eq!(raw.notes.iter().any(|note| note.contains("rewrite#0") && note.contains("not compressed again")), coded, "{what}: {:?}", raw.notes);
+        let text = proxy.reader().detail(seq as u64).unwrap();
+        assert!(text.contains("\n>>> REQUEST AS SENT (") && text.contains("ultraviolet"), "{what}:\n{text}");
+    }
+
+    // --- Requests over HTTP/2, read by the `h2` crate's server: it ends a stream whose
+    // DATA is not as long as its content-length says, and records nothing of it.
+    for (what, headers, body, had_length) in [
+        ("frames", vec![("content-type", "application/json".to_string())], CLIENT_TEXT.to_vec(), false),
+        ("content-length", vec![("content-length", CLIENT_TEXT.len().to_string())], CLIENT_TEXT.to_vec(), true),
+        ("gzip", vec![("content-encoding", "gzip".to_string()), ("content-length", gz.len().to_string())], gz.clone(), true),
+        ("brotli", vec![("content-encoding", "br".to_string())], br.clone(), false),
+    ] {
+        let before = site.seen().len();
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let (status, _, answer, _) = h2_send(&send, "POST", &site.url("/up"), &headers, Some(&body)).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+        seq += 1;
+        assert_eq!((status, answer.as_slice()), (200, &b"ok"[..]), "{what}");
+        let (_, lines, got) = site.seen().get(before).cloned().unwrap_or_else(|| panic!("{what}: the site took no such request"));
+        assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(SITE_GETS), "{what}");
+        assert_eq!(value_of(&lines, "content-length").map(str::to_string), had_length.then(|| SITE_GETS.len().to_string()), "{what}: {lines:?}");
+        assert_eq!(value_of(&lines, "content-encoding"), None, "{what}");
+        proxy.entries(seq).await;
+        assert_eq!(file(&proxy, &format!("raw/{seq:06}.req.sent.bin")).as_deref(), Some(SITE_GETS), "{what}");
+        assert_eq!(file(&proxy, &format!("raw/{seq:06}.req")), Some(body), "{what}");
+    }
+
+    // A body the steps leave as it was is not touched at all: its coding and framing stay.
+    origin.respond_with(response_of(&["Content-Encoding: gzip", "Transfer-Encoding: chunked"], &chunked(&gzip(b"no such animal here"), 8, "")));
+    let res = h1(&proxy, &get(&origin, "/same", "")).await;
+    seq += 1;
+    assert_eq!((res.header("content-encoding").as_deref(), res.header("transfer-encoding").as_deref(), res.body), (Some("gzip"), Some("chunked"), gzip(b"no such animal here")));
+    proxy.entries(seq).await;
+    let raw = proxy.reader().raw(seq as u64).unwrap();
+    assert!(raw.rules.is_empty() && raw.delivered.is_none() && file(&proxy, &format!("raw/{seq:06}.res.delivered.bin")).is_none(), "{raw:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_over_the_cap_streams_through_untouched_with_a_note() {
+    use geist_core::rules::body::EDIT_CAP;
+    let steps = json!([
+        {"where": "response", "what": "body", "op": "set", "value": "replaced"},
+        {"where": "request", "what": "body", "op": "set", "value": "replaced"},
+    ]);
+    let origin = origin_raw_h1();
+    let tls = origin_tls(&["h2"]);
+    let proxy = proxy_with(rewrite(steps), |cfg| cfg.upstream.extra_roots_pem = Some(tls.root_pem.clone())).await;
+    let big = noise(EDIT_CAP + 70_000);
+    let untouched = |seq: u64, side: &str| {
+        let raw = proxy.reader().raw(seq).unwrap();
+        assert!(
+            raw.notes.iter().any(|note| note.contains("rewrite#0") && note.contains(side) && note.contains("larger than") && note.contains("not applied")),
+            "{seq} {side}: {:?}",
+            raw.notes
+        );
+        raw
+    };
+
+    // A response with a length, and one in chunks: every byte, in order, framed as it was.
+    origin.respond_with(response_of(&[&format!("Content-Length: {}", big.len())], &big));
+    let res = h1(&proxy, &get(&origin, "/length", "")).await;
+    assert_eq!(res.header("content-length"), Some(big.len().to_string()));
+    assert!(res.body == big, "the body with a length arrived changed ({} bytes)", res.body.len());
+    origin.respond_with(response_of(&["Transfer-Encoding: chunked"], &chunked(&big, 60_000, "")));
+    let res = h1(&proxy, &get(&origin, "/chunked", "")).await;
+    assert_eq!(res.header("transfer-encoding").as_deref(), Some("chunked"));
+    assert!(res.body == big, "the chunked body arrived changed ({} bytes)", res.body.len());
+    proxy.entries(2).await;
+    for seq in [1, 2] {
+        let raw = untouched(seq, "response");
+        assert!(raw.rules.is_empty() && raw.delivered.is_none() && raw.outcome == "complete", "{seq}: {:?} {:?}", raw.rules, raw.outcome);
+        assert!(file(&proxy, &format!("raw/{seq:06}.res")).unwrap() == big && file(&proxy, &format!("raw/{seq:06}.res.delivered.bin")).is_none());
+    }
+    // A response at the cap is still changed.
+    let at_cap = vec![b'x'; EDIT_CAP];
+    origin.respond_with(response_of(&[&format!("Content-Length: {}", at_cap.len())], &at_cap));
+    assert_eq!(h1(&proxy, &get(&origin, "/at-cap", "")).await.body, b"replaced");
+
+    // A request: the site reads what the client sent, to the byte.
+    origin.respond_with(OK_RESPONSE);
+    let mut request = format!("POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n\r\n", origin.url("/up"), origin.authority(), big.len()).into_bytes();
+    request.extend_from_slice(&big);
+    let before = origin.seen().len();
+    let res = raw_exchange(proxy.addr, "POST", &request).await;
+    assert_eq!(res.body, b"replaced", "the small response is still changed");
+    let seen = &origin.seen()[before];
+    assert!(seen.body == big && seen.header("content-length") == Some(big.len().to_string().as_bytes()), "the site read {} bytes", seen.body.len());
+    proxy.entries(4).await;
+    let raw = untouched(4, "request");
+    assert!(raw.sent.is_none() && file(&proxy, "raw/000004.req.sent.bin").is_none() && file(&proxy, "raw/000004.req").unwrap() == big);
+    assert_eq!(raw.rules, ["rewrite#0"], "the response of the same exchange was changed");
+
+    // HTTP/2, both ways at once: the site sends back what it got.
+    let send = h2_to(&proxy, &tls.authority()).await;
+    let (status, _, echoed, _) = h2_send(&send, "POST", &tls.url("/echo"), &[], Some(&big)).await.unwrap();
+    assert_eq!(status, 200);
+    assert!(echoed == big && tls.seen()[0].body == big, "{} bytes came back", echoed.len());
+    proxy.entries(5).await;
+    let raw = untouched(5, "request");
+    untouched(5, "response");
+    assert!(raw.rules.is_empty() && raw.sent.is_none() && raw.delivered.is_none() && raw.outcome == "complete", "{:?}", raw.rules);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_that_does_not_decode_is_left_alone_with_a_note() {
+    let steps = json!([
+        {"where": "response", "what": "body", "op": "replace", "find": "a", "value": "b"},
+        {"where": "request", "what": "body", "op": "replace", "find": "a", "value": "b"},
+    ]);
+    let origin = origin_raw_h1();
+    let proxy = proxy_with(rewrite(steps), |_| {}).await;
+    let whole = gzip(b"a banana a day");
+    let cases: Vec<(&str, &str, Vec<u8>, &str)> = vec![
+        // Said to be gzip and is not; gzip cut short; a coding nobody here undoes; two.
+        ("not gzip", "gzip", b"a banana, as it is".to_vec(), "does not decode"),
+        ("cut short", "gzip", whole[..whole.len() - 6].to_vec(), "does not decode"),
+        ("unknown", "compress", b"a banana".to_vec(), "cannot undo"),
+        ("two", "gzip, br", gzip(b"a banana"), "cannot undo"),
+    ];
+    for (nth, (what, coding, body, why)) in cases.iter().enumerate() {
+        let seq = nth as u64 * 2 + 1;
+        // The response.
+        origin.respond_with(response_of(&[&format!("Content-Encoding: {coding}"), &format!("Content-Length: {}", body.len())], body));
+        let res = h1(&proxy, &get(&origin, "/down", "")).await;
+        assert_eq!((res.header("content-encoding").as_deref(), res.header("content-length"), &res.body), (Some(*coding), Some(body.len().to_string()), body), "{what}");
+        // The request.
+        origin.respond_with(OK_RESPONSE);
+        let mut request = format!("POST {} HTTP/1.1\r\nHost: {}\r\nContent-Encoding: {coding}\r\nContent-Length: {}\r\n\r\n", origin.url("/up"), origin.authority(), body.len()).into_bytes();
+        request.extend_from_slice(body);
+        assert_eq!(raw_exchange(proxy.addr, "POST", &request).await.status, 200, "{what}");
+        let seen = origin.seen().last().cloned().unwrap();
+        assert_eq!((seen.header("content-encoding"), &seen.body), (Some(coding.as_bytes()), body), "{what}");
+        proxy.entries(seq as usize + 1).await;
+        for (seq, side) in [(seq, "response"), (seq + 1, "request")] {
+            let raw = proxy.reader().raw(seq).unwrap();
+            assert!(raw.notes.iter().any(|note| note.contains("rewrite#0") && note.contains(side) && note.contains(why) && note.contains("left as it was")), "{what} {side}: {:?}", raw.notes);
+            assert!(raw.rules.is_empty() && raw.sent.is_none() && raw.delivered.is_none(), "{what} {side}: {:?}", raw.rules);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_without_a_body_gets_no_body_edit() {
+    let steps = json!([{"where": "response", "what": "body", "op": "set", "value": "a body that must not appear"}]);
+    let origin = origin_raw_h1();
+    let proxy = proxy_with(rewrite(steps), |_| {}).await;
+    // HEAD: the head says the length the body would have; nothing follows it.
+    origin.respond_with(&b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1234\r\n\r\n"[..]);
+    let mut io = proxy.connect().await;
+    io.write_all(format!("HEAD {} HTTP/1.1\r\nHost: {}\r\n\r\n", origin.url("/head"), origin.authority()).as_bytes()).await.unwrap();
+    let res = read_response(&mut io, "HEAD").await.unwrap();
+    assert_eq!((res.status, res.header("content-length").as_deref(), res.body.len()), (200, Some("1234"), 0));
+    // 304 and 204 on the same connection: it is still in step.
+    for (status, line) in [(304, "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n"), (204, "HTTP/1.1 204 No Content\r\n\r\n")] {
+        origin.respond_with(line.as_bytes());
+        io.write_all(get(&origin, "/bodiless", "").as_bytes()).await.unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(10), read_response(&mut io, "GET")).await.expect("the connection fell out of step").unwrap();
+        assert_eq!((res.status, res.body.len(), res.header("content-length")), (status, 0, None));
+    }
+    // A response with an empty body has one: it is set.
+    origin.respond_with(&b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..]);
+    io.write_all(get(&origin, "/empty", "").as_bytes()).await.unwrap();
+    let res = read_response(&mut io, "GET").await.unwrap();
+    assert_eq!(res.body, b"a body that must not appear");
+    proxy.entries(4).await;
+    for seq in 1..=3 {
+        let raw = proxy.reader().raw(seq).unwrap();
+        assert!(raw.rules.is_empty() && raw.delivered.is_none() && file(&proxy, &format!("raw/{seq:06}.res.delivered.bin")).is_none(), "{seq}: {raw:?}");
+    }
+    assert_eq!(proxy.reader().raw(4).unwrap().rules, ["rewrite#0"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_100_continue_still_works_when_the_request_body_is_buffered() {
+    let steps = json!([{"where": "request", "what": "body", "op": "replace", "find": "draft", "value": "final version"}]);
+    let origin = origin_raw_h1();
+    let proxy = proxy_with(rewrite(steps), |_| {}).await;
+    let mut io = proxy.connect().await;
+    let body = b"this is the draft";
+    io.write_all(format!("PUT {} HTTP/1.1\r\nHost: {}\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n", origin.url("/doc"), origin.authority(), body.len()).as_bytes()).await.unwrap();
+    // The client waits to be told to go on, as one that honours the header does.
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), io.read_line(&mut line)).await.expect("no 100 Continue: the proxy waits for a body the client is waiting to send").unwrap();
+    assert_eq!(line, "HTTP/1.1 100 Continue\r\n");
+    io.read_line(&mut line).await.unwrap();
+    assert!(origin.seen().is_empty(), "the site was sent something before the body was there to change");
+    io.write_all(body).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(10), read_response(&mut io, "PUT")).await.expect("no response").unwrap();
+    assert_eq!(res.status, 200);
+    let seen = &origin.seen()[0];
+    assert_eq!((seen.body.as_slice(), seen.header("content-length")), (&b"this is the final version"[..], Some(&b"25"[..])));
+    proxy.entries(1).await;
+    let raw = proxy.reader().raw(1).unwrap();
+    assert!(raw.notes.iter().any(|note| note.contains("100 Continue")), "{:?}", raw.notes);
+    assert_eq!(raw.notes.iter().filter(|note| note.contains("100 Continue")).count(), 1, "{:?}", raw.notes);
+}
+
+/// What the proxy sends itself goes through the same steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_composed_request_is_rewritten_like_a_clients() {
+    use geist_core::replay::{ComposeRequest, ReplayIdentity};
+    let steps = json!([
+        {"where": "request", "what": "body", "op": "replace", "find": "one", "value": "three"},
+        {"where": "request", "what": "header", "op": "set", "name": "X-By", "value": "rule"},
+        {"where": "response", "what": "body", "op": "replace", "find": "ok", "value": "changed"},
+    ]);
+    let origin = origin_raw_h1();
+    let proxy = proxy_with(rewrite(steps), |_| {}).await;
+    let header = |n: &str, v: &str| geist_core::http1::Header::new(n, v.as_bytes());
+    let request = ComposeRequest { method: "POST".into(), url: origin.url("/made"), headers: vec![header("Host", &origin.authority()), header("Content-Length", "7")], body: b"one two".to_vec(), proto: None };
+    assert_eq!(proxy.running().compose(request, ReplayIdentity::Plain).await.unwrap(), 1);
+    proxy.entries(1).await;
+    let seen = &origin.seen()[0];
+    assert_eq!((seen.body.as_slice(), seen.header("content-length"), seen.header("x-by")), (&b"three two"[..], Some(&b"9"[..]), Some(&b"rule"[..])));
+    let raw = proxy.reader().raw(1).unwrap();
+    assert_eq!((raw.rules.as_slice(), raw.outcome.as_str()), (&strings(&["rewrite#0"])[..], "complete"));
+    assert_eq!((file(&proxy, "raw/000001.req").as_deref(), file(&proxy, "raw/000001.req.sent.bin").as_deref()), (Some(&b"one two"[..]), Some(&b"three two"[..])));
+    assert_eq!((file(&proxy, "raw/000001.res").as_deref(), file(&proxy, "raw/000001.res.delivered.bin").as_deref()), (Some(&b"ok"[..]), Some(&b"changed"[..])));
+    assert!(lines_of(&raw.delivered.as_ref().unwrap().headers).contains(&"content-length: 7".to_string()), "{:?}", raw.delivered);
+}

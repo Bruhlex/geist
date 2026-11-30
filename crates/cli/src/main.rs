@@ -11,7 +11,7 @@ use geist_core::api;
 use geist_core::http1::Header;
 use geist_core::marks::{self, Mark, Marks};
 use geist_core::replay::{self, ComposeRequest};
-use geist_core::rules::{Block, BlockAction, MapLocal, MapRemote, Match, Rules, Toggle};
+use geist_core::rules::{Block, BlockAction, MapLocal, MapRemote, Match, Op, Rewrite, Rules, Step, Toggle, What, Where};
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
@@ -196,6 +196,12 @@ enum RulesCommand {
         #[command(subcommand)]
         command: MapRemoteCommand,
     },
+    /// Rewrite: requests and responses that are changed on their way: a header, the URL,
+    /// the query, the body, the status
+    Rewrite {
+        #[command(subcommand)]
+        command: RewriteCommand,
+    },
     /// No Caching: requests go out without their validators and ask for a fresh answer,
     /// responses come back without what a cache keeps them by
     NoCaching {
@@ -295,6 +301,79 @@ enum MapRemoteCommand {
         at: RulesAt,
     },
     /// Remove the rule `map_remote#N`. The rules after it move up by one
+    Remove {
+        #[arg(value_name = "N")]
+        n: usize,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+}
+
+#[derive(Subcommand)]
+enum RewriteCommand {
+    /// Change what matches a pattern (`[scheme://]host[:port][/path][?query]`, `*` any run
+    /// of characters) by one step: say where (--request or --response), what (--header,
+    /// --url, --query, --body, --status) and how (--set, --add, --remove, --replace).
+    /// A rule of several steps is written with `rules edit`; every rule that matches a
+    /// request is applied, in the order of the list
+    Add {
+        #[arg(value_name = "PATTERN")]
+        pattern: String,
+        /// The step works on the request, before it leaves
+        #[arg(long)]
+        request: bool,
+        /// The step works on the response, before it is delivered
+        #[arg(long)]
+        response: bool,
+        /// On the header lines (of --name; --replace without a name: of every line)
+        #[arg(long)]
+        header: bool,
+        /// On the URL of the request
+        #[arg(long)]
+        url: bool,
+        /// On the query of the request's URL, pair by pair
+        #[arg(long)]
+        query: bool,
+        /// On the body: read whole (up to 4 MiB) and, when it is compressed, decoded
+        #[arg(long)]
+        body: bool,
+        /// On the status of the response
+        #[arg(long)]
+        status: bool,
+        /// Give it --value: one line (or pair) of --name, the first where it stands
+        #[arg(long)]
+        set: bool,
+        /// Append --value: a line or pair of --name at the end, or to the body
+        #[arg(long)]
+        add: bool,
+        /// Drop the lines or pairs of --name (with --find: those whose value holds it);
+        /// of a body, what --find finds
+        #[arg(long)]
+        remove: bool,
+        /// Put --value in place of what --find finds
+        #[arg(long)]
+        replace: bool,
+        /// The header's or the query parameter's name
+        #[arg(long, value_name = "N")]
+        name: Option<String>,
+        /// The text to look for
+        #[arg(long, value_name = "F")]
+        find: Option<String>,
+        /// --find is a regular expression; --value may name its groups ($1, ${name})
+        #[arg(long)]
+        regex: bool,
+        /// The new text
+        #[arg(long, value_name = "V", allow_hyphen_values = true)]
+        value: Option<String>,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the rewrite rules, each with its id (`rewrite#N`) and its steps
+    List {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Remove the rule `rewrite#N`. The rules after it move up by one
     Remove {
         #[arg(value_name = "N")]
         n: usize,
@@ -766,6 +845,40 @@ fn map_remote_line(rule: &MapRemote) -> String {
     format!("{} -> {}{}", rule.r#match.describe(), rule.to, if rule.keep_host { "  (keep host)" } else { "" })
 }
 
+/// The one of `flags` that is set, or what must be said instead.
+fn one_of<T: Copy>(flags: &[(bool, &str, T)], what: &str) -> io::Result<T> {
+    let names = flags.iter().map(|(_, name, _)| *name).collect::<Vec<_>>().join(", ");
+    match flags.iter().filter(|(set, _, _)| *set).collect::<Vec<_>>().as_slice() {
+        [(_, _, one)] => Ok(*one),
+        [] => Err(io::Error::other(format!("say {what}: one of {names}"))),
+        _ => Err(io::Error::other(format!("say {what} once: one of {names}, not several"))),
+    }
+}
+
+/// One step of a rewrite rule as `rules rewrite` lists it:
+/// `request header set X-Env = "staging"`, `response body replace /o(k)/ -> "$1"`.
+fn step_line(step: &Step) -> String {
+    let word = |value: serde_json::Result<serde_json::Value>| value.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    let mut line = format!("{} {} {}", word(serde_json::to_value(step.r#where)), word(serde_json::to_value(step.what)), word(serde_json::to_value(step.op)));
+    if let Some(name) = &step.name {
+        line.push_str(&format!(" {name}"));
+    }
+    match (&step.find, step.regex) {
+        (Some(find), true) => line.push_str(&format!(" /{find}/")),
+        (Some(find), false) => line.push_str(&format!(" {find:?}")),
+        (None, _) => {}
+    }
+    if let Some(value) = &step.value {
+        line.push_str(&format!(" {} {value:?}", if step.find.is_some() { "->" } else { "=" }));
+    }
+    line
+}
+
+/// One rewrite rule as `rules rewrite` lists it: its pattern, then its steps.
+fn rewrite_line(rule: &Rewrite) -> String {
+    format!("{}: {}", rule.r#match.describe(), rule.steps.iter().map(step_line).collect::<Vec<_>>().join("; "))
+}
+
 /// A list of rules as the `list` commands print it: `<list>#N  on|off  <rule>`.
 fn rule_lines(list: &str, lines: impl Iterator<Item = (bool, String)>, none: &str) -> String {
     let lines: String = lines.enumerate().map(|(n, (on, line))| format!("{list}#{n}  {:<3}  {line}\n", if on { "on" } else { "off" })).collect();
@@ -902,6 +1015,33 @@ fn rules(command: RulesCommand) -> io::Result<()> {
             let removed = remove_rule(&mut rules.map_remote, n, "map_remote", "map-remote")?;
             rules_put(&at, &rules)?;
             print(&format!("removed map_remote#{n}  {}\n", map_remote_line(&removed)))
+        }
+        RulesCommand::Rewrite { command: RewriteCommand::Add { pattern, request, response, header, url, query, body, status, set, add, remove, replace, name, find, regex, value, at } } => {
+            let matching = Match::from_pattern(&pattern).map_err(io::Error::other)?;
+            let step = Step {
+                r#where: one_of(&[(request, "--request", Where::Request), (response, "--response", Where::Response)], "where the step works")?,
+                what: one_of(&[(header, "--header", What::Header), (url, "--url", What::Url), (query, "--query", What::Query), (body, "--body", What::Body), (status, "--status", What::Status)], "what the step works on")?,
+                op: one_of(&[(set, "--set", Op::Set), (add, "--add", Op::Add), (remove, "--remove", Op::Remove), (replace, "--replace", Op::Replace)], "what the step does")?,
+                name,
+                find,
+                regex,
+                value,
+            };
+            let mut rules = rules_get(&at)?;
+            rules.rewrite.push(Rewrite { on: true, r#match: matching, steps: vec![step] });
+            // The proxy (or, for a file, the check here) says what is wrong with a step.
+            rules_put(&at, &rules)?;
+            let n = rules.rewrite.len() - 1;
+            print(&format!("rewrite#{n}  on   {}\n", rewrite_line(&rules.rewrite[n])))
+        }
+        RulesCommand::Rewrite { command: RewriteCommand::List { at } } => {
+            print(&rule_lines("rewrite", rules_get(&at)?.rewrite.iter().map(|rule| (rule.on, rewrite_line(rule))), "no rewrite rules"))
+        }
+        RulesCommand::Rewrite { command: RewriteCommand::Remove { n, at } } => {
+            let mut rules = rules_get(&at)?;
+            let removed = remove_rule(&mut rules.rewrite, n, "rewrite", "rewrite")?;
+            rules_put(&at, &rules)?;
+            print(&format!("removed rewrite#{n}  {}\n", rewrite_line(&removed)))
         }
         RulesCommand::NoCaching { state, at } => {
             let mut rules = rules_get(&at)?;

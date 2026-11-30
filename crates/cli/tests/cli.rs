@@ -1499,6 +1499,63 @@ fn rules_work_on_a_file_without_a_proxy_and_a_bad_file_stops_run() {
 }
 
 #[test]
+fn rewrite_rules_are_added_listed_and_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (site, kept) = keeping_origin();
+    let run = Run::start(tmp.path(), "s", &[]);
+    let control = run.control.to_str().unwrap().to_string();
+    let rules = |args: &[&str]| geist_with(&[&["rules", "rewrite"], args, &["--control", &control]].concat(), &[], None);
+    let ok = |args: &[&str]| {
+        let out = rules(args);
+        assert!(out.status.success(), "rules rewrite {args:?}: {}", stderr(&out));
+        stdout(&out)
+    };
+    let get = |path: &str| get_through(&run.http, &format!("http://{site}{path}"), "");
+
+    assert_eq!(ok(&["list"]), "no rewrite rules\n");
+    // A header of the request, where it leaves.
+    let pattern = format!("{site}/api/*");
+    assert_eq!(ok(&["add", &pattern, "--request", "--header", "--set", "--name", "X-Env", "--value", "staging"]), format!("rewrite#0  on   {pattern}: request header set X-Env = \"staging\"\n"));
+    assert!(get("/api/x").ends_with("ok"));
+    assert_eq!(kept.lock().unwrap().last().map(String::as_str), Some(format!("GET /api/x HTTP/1.1\r\nHost: {site}\r\nX-Env: staging\r\n\r\n").as_str()));
+    // A body of the response, with a regular expression and its group.
+    assert_eq!(ok(&["add", &pattern, "--response", "--body", "--replace", "--find", "o(k)", "--regex", "--value", "$1-changed"]), format!("rewrite#1  on   {pattern}: response body replace /o(k)/ -> \"$1-changed\"\n"));
+    let answer = get("/api/x");
+    assert!(answer.ends_with("\r\n\r\nk-changed") && answer.to_ascii_lowercase().contains("\r\ncontent-length: 9\r\n"), "{answer}");
+    assert!(get("/other").ends_with("\r\n\r\nok"), "a request the pattern is not for was changed");
+    assert_eq!(ok(&["add", &pattern, "--request", "--query", "--remove", "--name", "token"]), format!("rewrite#2  on   {pattern}: request query remove token\n"));
+    assert_eq!(
+        ok(&["list"]),
+        format!("rewrite#0  on   {pattern}: request header set X-Env = \"staging\"\nrewrite#1  on   {pattern}: response body replace /o(k)/ -> \"$1-changed\"\nrewrite#2  on   {pattern}: request query remove token\n")
+    );
+    assert_eq!(ok(&["remove", "0"]), format!("removed rewrite#0  {pattern}: request header set X-Env = \"staging\"\n"));
+    assert!(get("/api/y?token=1&z=2").ends_with("k-changed"));
+    assert_eq!(kept.lock().unwrap().last().map(String::as_str), Some(format!("GET /api/y?z=2 HTTP/1.1\r\nHost: {site}\r\n\r\n").as_str()));
+
+    // What says too little or too much is refused here; what makes no sense, by the proxy.
+    for (args, said) in [
+        (&["add", "*", "--header", "--set", "--name", "a", "--value", "b"][..], "--request"),
+        (&["add", "*", "--request", "--response", "--header", "--set", "--name", "a", "--value", "b"][..], "--request"),
+        (&["add", "*", "--request", "--set", "--name", "a", "--value", "b"][..], "--header"),
+        (&["add", "*", "--request", "--header", "--name", "a", "--value", "b"][..], "--set"),
+        (&["add", "*", "--request", "--header", "--set", "--add", "--name", "a", "--value", "b"][..], "--set"),
+        (&["add", "*", "--response", "--url", "--set", "--value", "http://a.test/"][..], "a response has no URL"),
+        (&["add", "*", "--request", "--body", "--replace", "--find", "(", "--regex", "--value", "x"][..], "regular expression"),
+        (&["remove", "7"][..], "rewrite#7"),
+    ] {
+        let out = rules(args);
+        assert!(!out.status.success() && stderr(&out).contains(said), "{args:?}: {}", stderr(&out));
+    }
+    assert_eq!(ok(&["list"]).lines().count(), 2, "a refused rule was kept");
+
+    run.wait_index(4);
+    let listed = stdout(&geist(&["show", run.session.to_str().unwrap()]));
+    assert!(listed.lines().any(|l| l.contains("/api/y?token=1&z=2") && l.ends_with("  rules: rewrite#1, rewrite#0")), "{listed}");
+    let shown = stdout(&geist(&["show", run.session.to_str().unwrap(), "4"]));
+    assert!(shown.contains("\n>>> REQUEST AS SENT (") && shown.contains("\n<<< RESPONSE AS DELIVERED (") && shown.contains("\nk-changed\n"), "{shown}");
+}
+
+#[test]
 fn map_rules_are_added_listed_and_removed() {
     let tmp = tempfile::tempdir().unwrap();
     let site = origin();
