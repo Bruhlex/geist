@@ -127,6 +127,17 @@ fn text_response(out: &mut Respond, status: u16, text: &str) {
     }
 }
 
+/// Answers a stream with what a rule made the answer ([`crate::rules::apply::request`]):
+/// nothing goes to a site. A request body that is still coming is not read.
+async fn answer_canned(mut out: Respond, canned: crate::rules::Canned, head_only: bool, mut record: ExchangeWriter) {
+    crate::rules::apply::record_canned(&mut record, &canned, head_only);
+    let bodiless = head_only || canned.body.is_empty();
+    let queued = out.send_head(canned.status, for_client(&canned.headers), bodiless).and_then(|()| if bodiless { Ok(()) } else { out.send_data(Bytes::from(canned.body), true) });
+    // Written as the client's windows allow; an error is the client taking the stream back.
+    let delivered = queued.is_ok() && out.sent().await.is_ok();
+    let _ = record.finish(if delivered { Outcome::Complete } else { Outcome::Incomplete });
+}
+
 /// One stream: one request and its response.
 async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Option<Arc<ClientIdentity>>) {
     let shared = &ctx.shared;
@@ -156,6 +167,23 @@ async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Opti
         return;
     };
 
+    // The rules, before anything is said to the client or to a site.
+    let ruled = match crate::rules::apply::request(shared, &mut record, &method, &url, &req_headers) {
+        crate::rules::apply::Request::Untouched => None,
+        crate::rules::apply::Request::Forward(ruled) => Some(ruled),
+        crate::rules::apply::Request::Answer(canned) => return answer_canned(out, canned, method.eq_ignore_ascii_case("HEAD"), record).await,
+        // The stream is reset; the connection and its other streams go on.
+        crate::rules::apply::Request::Drop(why) => {
+            out.reset(code::CANCEL);
+            let _ = record.finish(Outcome::Failed(why));
+            return;
+        }
+    };
+    // What leaves: the client's request, or what the rules made of it.
+    let (method, url, req_headers) = match &ruled {
+        Some(ruled) => (ruled.out.method.clone(), ruled.out.url.clone(), ruled.out.headers.clone()),
+        None => (method, url, req_headers),
+    };
     claim_identity(&mut record, identity.as_ref(), &url);
     for note in ctx.notes.iter() {
         record.note(note);
@@ -227,11 +255,16 @@ async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Opti
         record.note(&note);
     }
     ctx.site_addr(&mut record, res.remote_addr);
-    record.response_head(res.status, res.headers.clone());
+    // The site's head goes on the record; what the rules make of it is what is delivered.
+    let delivered = crate::rules::apply::response(ruled.as_deref(), &mut record, res.status, &res.headers);
+    let (status, res_headers) = match &delivered {
+        Some(delivered) => (delivered.status, &delivered.headers),
+        None => (res.status, &res.headers),
+    };
     if let Some(why) = &res.reordered {
         record.note(why);
     }
-    if out.send_head(res.status, for_client(&res.headers), false).is_err() {
+    if out.send_head(status, for_client(res_headers), false).is_err() {
         let _ = record.finish(Outcome::Incomplete);
         return;
     }

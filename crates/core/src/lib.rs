@@ -14,6 +14,7 @@ mod mirror;
 pub mod process;
 pub mod render;
 pub mod replay;
+pub mod rules;
 pub mod session;
 mod socks5;
 pub mod sysproxy;
@@ -130,12 +131,37 @@ pub struct Config {
     pub api: Option<SocketAddr>,
 }
 
+/// Where a proxy's rules are: what [`Proxy::start_with_rules`] takes beside [`Config`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RulesConfig {
+    /// The rule file ([`rules::file`]): read at the start, written when rules are set.
+    /// `None`: `rules.json` in the configuration directory ([`Config::ca_dir`]). A file
+    /// that is not there is no rules; one that cannot be read as rules stops the start.
+    pub file: Option<PathBuf>,
+}
+
 pub struct Proxy;
 
 impl Proxy {
     /// Binds the listeners, opens the session and starts serving. Must be called from
-    /// inside a tokio runtime.
+    /// inside a tokio runtime. The rules are those of `rules.json` in the configuration
+    /// directory, when there is one.
     pub async fn start(cfg: Config) -> io::Result<RunningProxy> {
+        Proxy::start_with_rules(cfg, RulesConfig::default()).await
+    }
+
+    /// [`Proxy::start`], with the rule file named.
+    pub async fn start_with_rules(cfg: Config, rules: RulesConfig) -> io::Result<RunningProxy> {
+        // The rules first of all: with a rule that cannot be applied the proxy does not
+        // start, rather than run without a rule somebody relies on.
+        let rules_file = rules.file.unwrap_or_else(|| cfg.ca_dir.join(rules::file::FILE_NAME));
+        let active = match rules::Rules::load(&rules_file) {
+            Ok(found) => rules::Active::compile(found).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", rules_file.display()))),
+            // No file is no rules; it is written when rules are set.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(rules::Active::default()),
+            Err(e) => Err(e),
+        }
+        .map_err(|e| io::Error::new(e.kind(), format!("the rule file cannot be used ({e}); the proxy does not start with rules it cannot apply")))?;
         // Everything that can be wrong with the configuration first: a start that fails
         // leaves no empty session behind.
         // The proxy dials through the upstream proxy itself as well (ALPN probe, tunnels,
@@ -221,6 +247,9 @@ impl Proxy {
             stopped: tokio::sync::watch::channel(false).0,
             stopping: tokio::sync::Mutex::new(()),
             api: std::sync::Mutex::new(None),
+            rules: std::sync::RwLock::new(Arc::new(active)),
+            rules_file,
+            rules_setting: std::sync::Mutex::new(()),
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {
@@ -320,6 +349,24 @@ impl RunningProxy {
     /// the client that sent it. Returns the new exchanges' numbers once the last has begun.
     pub async fn repeat(&self, seq: u64, count: u32, concurrency: u32, delay: Duration) -> io::Result<Vec<u64>> {
         replay::repeat(&self.shared, seq, count, concurrency, delay).await
+    }
+
+    /// The rule set in force.
+    pub fn rules(&self) -> rules::Rules {
+        self.shared.rules().rules().clone()
+    }
+
+    /// Replaces the rule set: every rule is checked first, and when one is wrong nothing
+    /// changes and the error names it. Otherwise the rule file is written and the new set
+    /// is in force for every request that begins from now on; one in flight finishes under
+    /// the rules it began with.
+    pub fn set_rules(&self, rules: rules::Rules) -> Result<(), String> {
+        self.shared.set_rules(rules)
+    }
+
+    /// Where the rule set is kept.
+    pub fn rules_file(&self) -> &Path {
+        &self.shared.rules_file
     }
 
     /// Returns once the proxy has stopped, whoever stopped it (`stop`, or the `stop`

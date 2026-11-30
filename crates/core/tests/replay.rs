@@ -306,6 +306,60 @@ async fn compose_sends_what_was_given_in_order() {
     assert_eq!(at("/get").body, b"abc");
 }
 
+/// A request the proxy makes itself is a request like any other to the rules: a block
+/// rule answers it, and what a rule changes of it is changed, and recorded as changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn compose_goes_through_the_rules() {
+    use geist_core::rules::Rules;
+    let origin = origin_raw_h1();
+    origin.respond_with(&b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nSet-Cookie: a=1\r\nContent-Length: 2\r\n\r\nok"[..]);
+    let proxy = start_proxy(|_| {}).await;
+    let rules = json!({"version": 1, "block": [{"match": {"path": "/ads/*"}}, {"match": {"path": "/gone"}, "action": "drop"}], "no_caching": {"on": true}, "block_cookies": {"on": true}});
+    proxy.running().set_rules(Rules::from_json(&rules).unwrap()).unwrap();
+    let compose = |path: &str| ComposeRequest { method: "POST".into(), url: origin.url(path), headers: headers(&[("Host", &origin.authority()), ("Cookie", "k=v"), ("If-None-Match", "\"v0\""), ("Content-Length", "2")]), body: b"hi".to_vec(), proto: None };
+
+    // Blocked: the rule answers, nothing leaves.
+    let seq = proxy.running().compose(compose("/ads/1"), ReplayIdentity::Plain).await.unwrap();
+    proxy.entries(1).await;
+    assert!(origin.seen().is_empty(), "a blocked request reached the site");
+    let raw = proxy.reader().raw(seq).unwrap();
+    assert_eq!((raw.client.as_str(), raw.status, raw.outcome.as_str(), raw.rules.as_slice()), ("compose", 403, "complete", &["block#0".to_string()][..]));
+    assert!(raw.notes.iter().any(|note| note.contains("rule block#0 answered") && note.contains("nothing was sent to the site")), "{:?}", raw.notes);
+    assert!(String::from_utf8_lossy(&std::fs::read(proxy.reader().response_body_path(seq)).unwrap()).contains("blocked by rule block#0"));
+    assert_eq!(std::fs::read(proxy.reader().request_body_path(seq)).unwrap(), b"hi", "the request as it was given is on record");
+
+    // Dropped: there is no client connection to close; the exchange ends without a response.
+    let seq = proxy.running().compose(compose("/gone"), ReplayIdentity::Plain).await.unwrap();
+    proxy.entries(2).await;
+    let raw = proxy.reader().raw(seq).unwrap();
+    assert_eq!((raw.status, raw.outcome.as_str(), raw.rules.as_slice()), (0, "failed", &["block#1".to_string()][..]));
+    assert!(raw.error.as_deref().is_some_and(|e| e.contains("block#1") && e.contains("nothing was sent to the site")), "{:?}", raw.error);
+    assert!(origin.seen().is_empty());
+
+    // Not blocked: it leaves as the rules make it, and the record has both versions.
+    let seq = proxy.running().compose(compose("/page"), ReplayIdentity::Plain).await.unwrap();
+    proxy.entries(3).await;
+    let seen = origin.seen();
+    assert_eq!(head_text(&seen[0]), format!("POST /page HTTP/1.1\r\nHost: {}\r\nContent-Length: 2\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n\r\n", origin.authority()));
+    assert_eq!(seen[0].body, b"hi");
+    let raw = proxy.reader().raw(seq).unwrap();
+    assert_eq!(raw.rules, ["no_caching", "block_cookies"]);
+    assert_eq!(raw.req_headers, compose("/page").headers, "the head as it was given");
+    let names = |list: &[Header]| list.iter().map(|h| h.name.to_ascii_lowercase()).collect::<Vec<_>>();
+    assert_eq!(names(&raw.sent.as_ref().expect("what left differs").headers), ["host", "content-length", "cache-control", "pragma"]);
+    assert_eq!(names(&raw.res_headers), ["etag", "set-cookie", "content-length"]);
+    // Nobody is delivered a composed request's response; the record still says what the
+    // rules made of it.
+    assert_eq!(names(&raw.delivered.as_ref().expect("the rules changed the response head").headers), ["content-length", "cache-control", "expires"]);
+
+    // A repeat of it goes through the rules that are in force when it is repeated.
+    proxy.running().set_rules(Rules::default()).unwrap();
+    let again = proxy.running().repeat(seq, 1, 1, Duration::ZERO).await.unwrap();
+    proxy.entries(4).await;
+    let raw = proxy.reader().raw(again[0]).unwrap();
+    assert_eq!((raw.rules.len(), &raw.sent, origin.seen()[1].header("cookie")), (0, &None, Some(&b"k=v"[..])));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn compose_refuses_what_cannot_be_sent_and_records_what_fails() {
     let origin = origin_raw_h1();

@@ -11,10 +11,11 @@ use geist_core::api;
 use geist_core::http1::Header;
 use geist_core::marks::{self, Mark, Marks};
 use geist_core::replay::{self, ComposeRequest};
+use geist_core::rules::{Block, BlockAction, Match, Rules, Toggle};
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
-use geist_core::{Ca, Config, Control, Limits, LocalTargets, Probe, Proxy, caserve, control, default_config_dir, session, sysproxy};
+use geist_core::{Ca, Config, Control, Limits, LocalTargets, Probe, Proxy, RulesConfig, caserve, control, default_config_dir, session, sysproxy};
 
 #[derive(Parser)]
 #[command(name = "geist", version, about = "Intercepts other programs' HTTP and HTTPS and records it")]
@@ -63,6 +64,13 @@ enum Command {
     /// Have a running proxy send a request of your making: a recorded one with changes, one
     /// written down in a file, or one made of flags alone; prints the new exchange's number
     Compose(ComposeArgs),
+    /// The rules by which the proxy changes traffic: the block list, No Caching, Block
+    /// Cookies. They are a running proxy's (set at once, and written to its rule file),
+    /// or, with --file, a rule file's
+    Rules {
+        #[command(subcommand)]
+        command: RulesCommand,
+    },
     /// Bookmark, highlight or strike through exchanges of a session (kept in its marks.json)
     Mark {
         /// A session directory, or `latest` for the one started last
@@ -137,6 +145,85 @@ enum Command {
         /// Handed to the window as they are: [SESSION_DIR] [--control PATH] [--listen ADDR]
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
         args: Vec<String>,
+    },
+}
+
+/// Whose rules a `rules` command works on.
+#[derive(Args)]
+struct RulesAt {
+    /// Work on this rule file instead of a running proxy's rules (a proxy that is running
+    /// reads its file only when it starts)
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["control", "port"])]
+    file: Option<PathBuf>,
+    #[command(flatten)]
+    control: ControlArgs,
+}
+
+#[derive(Subcommand)]
+enum RulesCommand {
+    /// Print the rule set: JSON, as the rule file has it
+    Show {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Replace the rule set with the one in a file. Every rule is checked first: when one
+    /// is wrong it is named, and nothing changes
+    Set {
+        /// A rule file, or `-` for standard input
+        #[arg(value_name = "FILE")]
+        from: PathBuf,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Open the rule set in $VISUAL or $EDITOR and set what is saved there
+    Edit {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// The block list: requests that are answered 403, or dropped, instead of being sent
+    Block {
+        #[command(subcommand)]
+        command: BlockCommand,
+    },
+    /// No Caching: requests go out without their validators and ask for a fresh answer,
+    /// responses come back without what a cache keeps them by
+    NoCaching {
+        state: OnOff,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Block Cookies: `Cookie` is taken out of requests, `Set-Cookie` out of responses
+    BlockCookies {
+        state: OnOff,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlockCommand {
+    /// Block what matches a pattern: `[scheme://]host[:port][/path][?query]`, where `*`
+    /// is any run of characters (`*.ads.example`, `example.com/track/*`)
+    Add {
+        #[arg(value_name = "HOST_OR_URL_PATTERN")]
+        pattern: String,
+        /// Close the connection without an answer instead of answering 403
+        #[arg(long)]
+        drop: bool,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the block rules, each with its id (`block#N`)
+    List {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Remove the block rule `block#N`. The rules after it move up by one
+    Remove {
+        #[arg(value_name = "N")]
+        n: usize,
+        #[command(flatten)]
+        at: RulesAt,
     },
 }
 
@@ -300,6 +387,10 @@ struct RunArgs {
     /// Session directory [default: <cache dir>/geist/sessions/<time>-<pid>]
     #[arg(long, value_name = "DIR")]
     session: Option<PathBuf>,
+    /// The rule file: read at the start (a rule that cannot be applied stops the start),
+    /// written when rules are set [default: rules.json in the CA's directory]
+    #[arg(long, value_name = "PATH")]
+    rules: Option<PathBuf>,
     #[command(flatten)]
     ca: CaDir,
     /// Control socket [default: /tmp/geist-<http port>.sock]
@@ -445,6 +536,7 @@ fn main() -> ExitCode {
             }
             done(compose(&args))
         }
+        Some(Command::Rules { command }) => done(rules(command)),
         Some(Command::Mark { session, seqs, bookmark, no_bookmark, highlight, no_highlight, strike, no_strike }) => {
             // `Some(true)` sets, `Some(false)` clears, `None` leaves as it is.
             let flag = |set: bool, clear: bool| if set { Some(true) } else if clear { Some(false) } else { None };
@@ -532,11 +624,168 @@ fn list_line(entry: &IndexEntry) -> String {
     } else if entry.json.get("incomplete").is_some() {
         line.push_str("  incomplete");
     }
+    line.push_str(&rules_suffix(&entry.json));
     if let Some(error) = entry.json.get("err").and_then(|v| v.as_str()) {
         line.push_str("  error: ");
         line.push_str(error);
     }
     line
+}
+
+/// What a list puts after an exchange that rules touched: `  rules: block#0, no_caching`.
+fn rules_suffix(index_line: &serde_json::Value) -> String {
+    let ids: Vec<&str> = index_line.get("rules").and_then(|rules| rules.as_array()).into_iter().flatten().filter_map(|id| id.as_str()).collect();
+    if ids.is_empty() { String::new() } else { format!("  rules: {}", ids.join(", ")) }
+}
+
+/// The rules a `rules` command works on: a running proxy's, or a rule file's.
+fn rules_get(at: &RulesAt) -> io::Result<Rules> {
+    if let Some(file) = &at.file {
+        return match Rules::load(file) {
+            // A file that is not there yet is no rules; the first change makes it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Rules::default()),
+            loaded => loaded,
+        };
+    }
+    let reply = asked(&at.control.path(), &serde_json::json!({"cmd": "rules", "op": "get"}))
+        .map_err(|e| io::Error::new(e.kind(), format!("{e}. To work on a rule file without a running proxy, say --file PATH")))?;
+    Rules::from_json(&reply["rules"]).map_err(|e| io::Error::other(format!("the proxy's rules cannot be read ({e}): is it a newer build than this command?")))
+}
+
+/// Sets the rules a `rules` command works on. A running proxy checks them, puts them in
+/// force and writes its file; a file is checked here and written whole.
+fn rules_put(at: &RulesAt, rules: &Rules) -> io::Result<()> {
+    match &at.file {
+        Some(file) => {
+            rules.validate().map_err(io::Error::other)?;
+            rules.save(file)
+        }
+        None => asked(&at.control.path(), &serde_json::json!({"cmd": "rules", "op": "set", "rules": rules.to_json()})).map(|_| ()),
+    }
+}
+
+/// A rule set out of what a person wrote: the error names the rule, and where it stood.
+fn rules_parse(text: &str, origin: &str) -> io::Result<Rules> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| io::Error::other(format!("{origin}: not JSON: {e}")))?;
+    Rules::from_json(&value).map_err(|e| io::Error::other(format!("{origin}: {e}")))
+}
+
+/// One block rule as `rules block` lists it: `403` or `drop`, then its pattern.
+fn block_line(rule: &Block) -> String {
+    let action = match rule.action {
+        BlockAction::Forbidden => "403",
+        BlockAction::Drop => "drop",
+    };
+    format!("{action:<4}  {}", rule.r#match.describe())
+}
+
+fn switch_line(name: &str, toggle: &Toggle) -> String {
+    match (toggle.on, toggle.r#match.len()) {
+        (false, _) => format!("{name} off\n"),
+        (true, 0) => format!("{name} on (every request)\n"),
+        (true, n) => format!("{name} on (requests that match one of {n} patterns; see `rules show`)\n"),
+    }
+}
+
+/// `rules edit`: the rule set in the user's editor; what is saved there is set.
+fn rules_edit(at: &RulesAt) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Named by the user, never guessed at: a command that waits in an editor nobody sees
+    // (a script, an agent) would wait for good.
+    let editor = ["VISUAL", "EDITOR"].iter().find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty())).ok_or_else(|| {
+        io::Error::other("no editor is named: set EDITOR (or VISUAL), e.g. `EDITOR=nano geist rules edit`; or write the rules to a file (`rules show`), change it and `rules set` it")
+    })?;
+    let before = rules_get(at)?;
+    let mut text = serde_json::to_string_pretty(&before.to_json()).map_err(io::Error::other)?;
+    text.push('\n');
+    // A copy of the user's own, in the temporary directory: rules may carry tokens.
+    let copy = std::env::temp_dir().join(format!("geist-rules-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&copy);
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&copy).and_then(|mut f| f.write_all(text.as_bytes()))?;
+    let kept = |why: String| io::Error::other(format!("{why}; your edit is kept in {}: fix it there and set it with `geist rules set {}`", copy.display(), copy.display()));
+    // `code -w`, `emacs -nw`: the first word is the program.
+    let mut words = editor.split_whitespace();
+    let status = std::process::Command::new(words.next().unwrap_or_default()).args(words).arg(&copy).status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            let _ = std::fs::remove_file(&copy);
+            return Err(io::Error::other(format!("the editor ({editor}) ended with {status}: nothing was set")));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&copy);
+            return Err(io::Error::other(format!("the editor ({editor}) could not be started ({e}): nothing was set")));
+        }
+    }
+    let edited = std::fs::read_to_string(&copy)?;
+    let after = rules_parse(&edited, "the edited rules").map_err(|e| kept(e.to_string()))?;
+    if after == before {
+        let _ = std::fs::remove_file(&copy);
+        return print("no change\n");
+    }
+    rules_put(at, &after).map_err(|e| kept(e.to_string()))?;
+    let _ = std::fs::remove_file(&copy);
+    print(&format!("rules set: {} switched on\n", after.switched_on()))
+}
+
+fn rules(command: RulesCommand) -> io::Result<()> {
+    match command {
+        RulesCommand::Show { at } => {
+            let mut text = serde_json::to_string_pretty(&rules_get(&at)?.to_json()).map_err(io::Error::other)?;
+            text.push('\n');
+            print(&text)
+        }
+        RulesCommand::Set { from, at } => {
+            let (text, origin) = if from.as_os_str() == "-" {
+                let mut text = String::new();
+                io::Read::read_to_string(&mut io::stdin(), &mut text)?;
+                (text, "standard input".to_string())
+            } else {
+                (std::fs::read_to_string(&from).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", from.display())))?, from.display().to_string())
+            };
+            let rules = rules_parse(&text, &origin)?;
+            rules_put(&at, &rules).map_err(|e| io::Error::new(e.kind(), format!("{origin}: {e}")))?;
+            print(&format!("rules set: {} switched on\n", rules.switched_on()))
+        }
+        RulesCommand::Edit { at } => rules_edit(&at),
+        RulesCommand::Block { command: BlockCommand::Add { pattern, drop, at } } => {
+            let matching = Match::from_pattern(&pattern).map_err(io::Error::other)?;
+            let mut rules = rules_get(&at)?;
+            rules.block.push(Block { on: true, r#match: matching, action: if drop { BlockAction::Drop } else { BlockAction::Forbidden } });
+            rules_put(&at, &rules)?;
+            let (n, rule) = (rules.block.len() - 1, &rules.block[rules.block.len() - 1]);
+            print(&format!("block#{n}  on   {}\n", block_line(rule)))
+        }
+        RulesCommand::Block { command: BlockCommand::List { at } } => {
+            let rules = rules_get(&at)?;
+            if rules.block.is_empty() {
+                return print("no block rules\n");
+            }
+            let lines: String = rules.block.iter().enumerate().map(|(n, rule)| format!("block#{n}  {:<3}  {}\n", if rule.on { "on" } else { "off" }, block_line(rule))).collect();
+            print(&lines)
+        }
+        RulesCommand::Block { command: BlockCommand::Remove { n, at } } => {
+            let mut rules = rules_get(&at)?;
+            if n >= rules.block.len() {
+                return Err(io::Error::other(format!("there is no block#{n}: `rules block list` shows the {} there are", rules.block.len())));
+            }
+            let removed = rules.block.remove(n);
+            rules_put(&at, &rules)?;
+            print(&format!("removed block#{n}  {}\n", block_line(&removed)))
+        }
+        RulesCommand::NoCaching { state, at } => {
+            let mut rules = rules_get(&at)?;
+            rules.no_caching.on = state == OnOff::On;
+            rules_put(&at, &rules)?;
+            print(&switch_line("no caching", &rules.no_caching))
+        }
+        RulesCommand::BlockCookies { state, at } => {
+            let mut rules = rules_get(&at)?;
+            rules.block_cookies.on = state == OnOff::On;
+            rules_put(&at, &rules)?;
+            print(&switch_line("block cookies", &rules.block_cookies))
+        }
+    }
 }
 
 /// What `show` puts after the line of an exchange that is marked: `★` for a bookmark, the
@@ -1203,6 +1452,7 @@ fn exchange_line(index_line: &str) -> Option<String> {
     if entry.get("incomplete").is_some() {
         line.push_str("  incomplete");
     }
+    line.push_str(&rules_suffix(&entry));
     if let Some(error) = entry.get("err").and_then(|v| v.as_str()) {
         line.push_str("  error: ");
         line.push_str(error);
@@ -1253,7 +1503,7 @@ fn run(args: RunArgs) -> io::Result<()> {
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async {
-        let running = Proxy::start(cfg).await?;
+        let running = Proxy::start_with_rules(cfg, RulesConfig { file: args.rules.clone() }).await?;
         warn_about(running.ca());
         let mut lines = running.session().subscribe();
         println!("geist {}", env!("CARGO_PKG_VERSION"));
@@ -1276,6 +1526,11 @@ fn run(args: RunArgs) -> io::Result<()> {
         }
         // Whether clients trust it is theirs to arrange: `geist ca install`.
         println!("ca           {} ({})", args.ca.path().join("ca.pem").display(), running.ca().common_name());
+        // Said when there is something to say: a proxy that changes traffic says so.
+        let on = running.rules().switched_on();
+        if on > 0 || args.rules.is_some() {
+            println!("rules        {} ({on} switched on)", running.rules_file().display());
+        }
 
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         if args.system_proxy {

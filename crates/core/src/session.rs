@@ -25,6 +25,13 @@
 //! address, and a repeat has `repeat_of`, the number of the exchange it repeats, in
 //! `raw/NNNNNN.json` and in both of its index lines.
 //!
+//! **What the rules changed** ([`crate::rules`]) is recorded beside what was there before,
+//! never in its place: `method`, `url`, `req_headers`, `status` and `res_headers` of
+//! `raw/NNNNNN.json` are always the client's request and the site's response. An exchange
+//! a rule touched has `rules` (the rules' ids), and, where they differ, `sent` (the request
+//! head as it left) and `delivered` (the response head the client got); its index line has
+//! `rules` too, and `http/NNNNNN.txt` shows the changed version under its own heading.
+//!
 //! **Recording can be switched off and on** ([`Session::set_recording`]). Whether a thing
 //! is recorded is decided once, when it begins: an exchange ([`Session::begin`]), a client
 //! connection (`Session::connection`), a tunnel, an exchange's WebSocket frames. What
@@ -186,8 +193,38 @@ pub struct RawExchange {
     /// `repeat`): the number of the exchange that was repeated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_of: Option<u64>,
+    /// The rules that touched the exchange, by id (`block#0`, `no_caching`), in the order
+    /// they did. Absent when none did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    /// The request as it left for the site, when a rule made it differ from the client's
+    /// (`method`, `url`, `req_headers` above are always the client's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<SentHead>,
+    /// The response head as the client got it, when a rule made it differ from the site's
+    /// (`status`, `res_headers` above are always the site's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<DeliveredHead>,
     #[serde(default)]
     pub timings: Timings,
+}
+
+/// `sent` of [`RawExchange`]: the request head that left, where the rules changed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentHead {
+    pub method: String,
+    pub url: String,
+    #[serde(with = "header_list")]
+    pub headers: Vec<Header>,
+}
+
+/// `delivered` of [`RawExchange`]: the response head the client got, where the rules
+/// changed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveredHead {
+    pub status: u16,
+    #[serde(with = "header_list")]
+    pub headers: Vec<Header>,
 }
 
 /// How long each phase of an exchange took, in milliseconds. `None` (`null`) is "not
@@ -287,6 +324,9 @@ struct HttpLine<'a> {
     err: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     incomplete: bool,
+    /// The rules that touched the exchange. Absent when none did.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    rules: &'a [String],
 }
 
 /// The index line written when an exchange begins. The line written when it ends
@@ -536,6 +576,9 @@ impl Session {
             recording_failed: None,
             identity: None,
             remote_addr: None,
+            rules: Vec::new(),
+            sent_head: None,
+            delivered_head: None,
             began: Instant::now(),
             called: None,
             sent: None,
@@ -716,6 +759,10 @@ pub struct ExchangeWriter {
     recording_failed: Option<String>,
     identity: Option<String>,
     remote_addr: Option<std::net::SocketAddr>,
+    /// What the rules did: see [`RawExchange::rules`], `sent`, `delivered`.
+    rules: Vec<String>,
+    sent_head: Option<SentHead>,
+    delivered_head: Option<DeliveredHead>,
     // For the timings: when the request head had been read, the upstream client was
     // called, the request was handed over in full, the response head came, the response
     // body ended. Each as far as the exchange got.
@@ -809,6 +856,27 @@ impl ExchangeWriter {
         self.remote_addr = Some(addr);
     }
 
+    /// Rules that touched this exchange, by id: each is named once, in the order given.
+    pub fn rules(&mut self, applied: &[String]) {
+        for id in applied {
+            if !self.rules.contains(id) {
+                self.rules.push(id.clone());
+            }
+        }
+    }
+
+    /// The request head as it leaves for the site, where a rule made it differ from the
+    /// client's. Said before the upstream client is called.
+    pub fn sent(&mut self, method: &str, url: &str, headers: Vec<Header>) {
+        self.sent_head = Some(SentHead { method: method.to_string(), url: url.to_string(), headers });
+    }
+
+    /// The response head as the client gets it, where a rule made it differ from the
+    /// site's. Said before [`Self::response_head`], it is in what that writes to disk.
+    pub fn delivered(&mut self, status: u16, headers: Vec<Header>) {
+        self.delivered_head = Some(DeliveredHead { status, headers });
+    }
+
     /// The phases as far as they were reached. See [`Timings`].
     fn timings(&self) -> Timings {
         let ms = |from: Instant, to: Instant| Some(to.saturating_duration_since(from).as_secs_f64() * 1000.0);
@@ -857,6 +925,9 @@ impl ExchangeWriter {
             identity: self.identity.clone(),
             remote_addr: self.remote_addr.map(|addr| addr.to_string()),
             repeat_of: self.repeat_of,
+            rules: self.rules.clone(),
+            sent: self.sent_head.clone(),
+            delivered: self.delivered_head.clone(),
             timings: self.timings(),
         }
     }
@@ -977,7 +1048,8 @@ impl ExchangeWriter {
         let written = self.write_json(&raw);
         late_failure(&raw_name, written, &mut raw);
 
-        let text = render::exchange_text(&ExchangeView {
+        let changed = render::Changed { rules: &raw.rules, sent: raw.sent.as_ref(), delivered: raw.delivered.as_ref() };
+        let text = render::exchange_text_changed(&changed, &ExchangeView {
             seq: raw.seq,
             client: &raw.client,
             host: &raw.host,
@@ -1035,6 +1107,7 @@ impl ExchangeWriter {
             raw: raw_name,
             err: raw.error.as_deref(),
             incomplete,
+            rules: &raw.rules,
             },
             true,
         );
@@ -1225,7 +1298,8 @@ impl SessionReader {
         // The note the in-flight file carries about itself is for whoever reads that file.
         let notes: Vec<String> = raw.notes.iter().filter(|note| !note.starts_with("in flight: ")).cloned().collect();
         let req_head = raw.req_head.as_deref().and_then(|name| Some((fs::read(self.dir.join(name)).ok()?, name)));
-        let text = render::exchange_text(&ExchangeView {
+        let changed = render::Changed { rules: &raw.rules, sent: raw.sent.as_ref(), delivered: raw.delivered.as_ref() };
+        let text = render::exchange_text_changed(&changed, &ExchangeView {
             seq,
             client: &raw.client,
             host: &raw.host,

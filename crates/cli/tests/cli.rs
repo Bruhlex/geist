@@ -1331,3 +1331,169 @@ fn system_proxy_status_reads_the_saved_state_only() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(stderr(&out).contains("cannot be read"), "{out:?}");
 }
+
+fn geist_with(args: &[&str], env: &[(&str, &str)], stdin: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_geist"));
+    // No editor of the machine's is ever started by a test: only what the test names.
+    command.args(args).env_remove("EDITOR").env_remove("VISUAL").envs(env.iter().copied());
+    command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    if let Some(text) = stdin {
+        child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// An "editor" for `rules edit`: a script that puts `content` into the file it is given.
+fn editor_writing(dir: &Path, name: &str, content: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let (script, text) = (dir.join(name), dir.join(format!("{name}.content")));
+    std::fs::write(&text, content).unwrap();
+    std::fs::write(&script, format!("#!/bin/sh\ncat '{}' > \"$1\"\n", text.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script.to_str().unwrap().to_string()
+}
+
+#[test]
+fn rules_are_shown_set_and_changed_on_a_running_proxy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = origin();
+    let file = tmp.path().join("my-rules.json");
+    std::fs::write(&file, r#"{"version":1,"block":[{"match":{"path":"/ads/*"}}]}"#).unwrap();
+    let run = Run::start(tmp.path(), "s", &["--rules", file.to_str().unwrap()]);
+    let control = run.control.to_str().unwrap().to_string();
+    let rules = |args: &[&str]| geist_with(&[&["rules"], args, &["--control", &control]].concat(), &[], None);
+    let ok = |args: &[&str]| {
+        let out = rules(args);
+        assert!(out.status.success(), "rules {args:?}: {}", stderr(&out));
+        stdout(&out)
+    };
+    let shown = || serde_json::from_str::<serde_json::Value>(&ok(&["show"])).unwrap();
+    let on_disk = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let status = |path: &str| get_through(&run.http, &format!("http://{site}{path}"), "").split(' ').nth(1).unwrap_or("none").to_string();
+
+    // `run` says which rules it runs under, and they are in force.
+    let said = run.printed().into_iter().find(|line| line.starts_with("rules ")).expect("no rules line");
+    assert!(said.contains(file.to_str().unwrap()) && said.contains("1 switched on"), "{said}");
+    assert_eq!((status("/ads/1").as_str(), status("/fine").as_str()), ("403", "200"));
+
+    // `show`: the rule set as the file has it, every field written out.
+    let first = shown();
+    assert_eq!((&first["version"], &first["block"][0]["action"], &first["block"][0]["match"]["path"], &first["no_caching"]["on"]), (&serde_json::json!(1), &serde_json::json!("403"), &serde_json::json!("/ads/*"), &serde_json::json!(false)));
+
+    // The block list: add, list, remove. Every change is in force at once and in the file.
+    assert_eq!(ok(&["block", "add", &format!("{site}/track*"), "--drop"]), format!("block#1  on   drop  {site}/track*\n"));
+    assert_eq!(status("/track?id=1"), "none", "a dropped request was answered");
+    assert_eq!(on_disk(), shown());
+    assert_eq!(ok(&["block", "list"]), format!("block#0  on   403   */ads/*\nblock#1  on   drop  {site}/track*\n"));
+    assert_eq!(ok(&["block", "remove", "0"]), "removed block#0  403   */ads/*\n");
+    assert_eq!((status("/ads/1").as_str(), status("/track").as_str()), ("200", "none"));
+    assert_eq!(ok(&["block", "list"]), format!("block#0  on   drop  {site}/track*\n"));
+    let out = rules(&["block", "remove", "5"]);
+    assert!(!out.status.success() && stderr(&out).contains("block#5") && stderr(&out).contains("block list"), "{}", stderr(&out));
+    let out = rules(&["block", "add", "exa mple.com"]);
+    assert!(!out.status.success() && stderr(&out).contains("host"), "{}", stderr(&out));
+
+    // The two switches.
+    assert_eq!(ok(&["no-caching", "on"]), "no caching on (every request)\n");
+    assert_eq!(ok(&["block-cookies", "on"]), "block cookies on (every request)\n");
+    assert_eq!((shown()["no_caching"]["on"].as_bool(), shown()["block_cookies"]["on"].as_bool()), (Some(true), Some(true)));
+    let answer = get_through(&run.http, &format!("http://{site}/page"), "Cookie: k=v\r\n");
+    assert!(answer.contains("\r\ncache-control: no-cache\r\n") && answer.contains("\r\nexpires: 0\r\n"), "{answer}");
+    assert_eq!(ok(&["block-cookies", "off"]), "block cookies off\n");
+    assert_eq!(shown()["block_cookies"]["on"], false);
+
+    // The session shows which exchanges a rule touched.
+    run.wait_index(6);
+    let listed = stdout(&geist(&["show", run.session.to_str().unwrap()]));
+    assert!(listed.lines().any(|l| l.contains(" 403 ") && l.ends_with("  rules: block#0")), "{listed}");
+    assert!(listed.lines().any(|l| l.contains("/page") && l.ends_with("  rules: no_caching, block_cookies")), "{listed}");
+    assert!(listed.lines().find(|l| l.contains("/fine")).is_some_and(|l| !l.contains("rules")), "{listed}");
+    assert!(run.printed().iter().any(|l| l.contains("/page") && l.ends_with("  rules: no_caching, block_cookies")), "{:?}", run.printed());
+
+    // `set`: a whole rule set from a file or from standard input; a bad one is refused
+    // whole, by the rule's name, and changes nothing.
+    let before = shown();
+    let bad = tmp.path().join("bad.json");
+    std::fs::write(&bad, r#"{"version":1,"block":[{"match":{"path":"/x"}},{"match":{"host":"a.test:80"}}]}"#).unwrap();
+    let out = rules(&["set", bad.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("block#1: ") && stderr(&out).contains("port"), "{}", stderr(&out));
+    assert_eq!((shown(), on_disk()), (before.clone(), before));
+    let out = geist_with(&["rules", "set", "-", "--control", &control], &[], Some(r#"{"version":1,"block":[{"match":{"path":"/stdin"}}]}"#));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "rules set: 1 switched on\n");
+    assert_eq!((status("/stdin").as_str(), status("/track").as_str()), ("403", "200"));
+
+    // `edit`: the rule set goes to the editor, and what it saves is set.
+    let editor = editor_writing(tmp.path(), "ed-good", r#"{"version":1,"block":[{"match":{"path":"/edited"}}],"no_caching":{"on":true}}"#);
+    let out = geist_with(&["rules", "edit", "--control", &control], &[("EDITOR", &editor)], None);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "rules set: 2 switched on\n");
+    assert_eq!((status("/edited").as_str(), status("/stdin").as_str()), ("403", "200"));
+    // What the editor leaves that is no rule set is refused; the edit is kept for another try.
+    let editor = editor_writing(tmp.path(), "ed-bad", r#"{"version":1,"block":[{"match":{"path":"no-slash"}}]}"#);
+    let out = geist_with(&["rules", "edit", "--control", &control], &[("VISUAL", &editor)], None);
+    let said = stderr(&out);
+    assert!(out.status.code() == Some(1) && said.contains("block#0: ") && said.contains("kept in "), "{said}");
+    let kept = PathBuf::from(said.split("kept in ").nth(1).unwrap().split_whitespace().next().unwrap().trim_end_matches([':', '.', ',']));
+    assert!(std::fs::read_to_string(&kept).unwrap().contains("no-slash"), "{}", kept.display());
+    std::fs::remove_file(&kept).unwrap();
+    assert_eq!(status("/edited"), "403", "a refused edit changed the rules");
+    // An editor that saves what it was given changes nothing; one that fails sets nothing.
+    let out = geist_with(&["rules", "edit", "--control", &control], &[("EDITOR", "true")], None);
+    assert!(out.status.success() && stdout(&out) == "no change\n", "{out:?}");
+    let out = geist_with(&["rules", "edit", "--control", &control], &[("EDITOR", "false")], None);
+    assert!(!out.status.success() && stderr(&out).contains("nothing was set"), "{out:?}");
+    // Without an editor named, none is guessed at.
+    let out = geist_with(&["rules", "edit", "--control", &control], &[], None);
+    assert!(!out.status.success() && stderr(&out).contains("EDITOR"), "{out:?}");
+}
+
+#[test]
+fn rules_work_on_a_file_without_a_proxy_and_a_bad_file_stops_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("conf").join("rules.json");
+    let path = file.to_str().unwrap();
+    let rules = |args: &[&str]| geist_with(&[&["rules"], args, &["--file", path]].concat(), &[], None);
+
+    // A file that is not there yet is no rules, and is made by the first change.
+    let out = rules(&["block", "list"]);
+    assert!(out.status.success() && stdout(&out) == "no block rules\n", "{out:?}");
+    assert!(!file.exists());
+    let out = rules(&["block", "add", "*.ads.example"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "block#0  on   403   *.ads.example\n");
+    assert!(rules(&["block", "add", "https://t.example:8443/p/*?id=*", "--drop"]).status.success());
+    assert!(rules(&["no-caching", "on"]).status.success());
+    let shown: serde_json::Value = serde_json::from_str(&stdout(&rules(&["show"]))).unwrap();
+    assert_eq!(shown, serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap());
+    assert_eq!(shown["block"][1], serde_json::json!({"on": true, "match": {"scheme": "https", "host": "t.example", "port": 8443, "path": "/p/*", "query": "id=*", "method": null}, "action": "drop"}));
+    assert_eq!(shown["no_caching"]["on"], true);
+
+    // What cannot be a rule is refused and the file stays as it was.
+    let before = std::fs::read(&file).unwrap();
+    let out = rules(&["block", "add", "ftp://example.com"]);
+    assert!(out.status.code() == Some(1) && stderr(&out).contains("scheme"), "{out:?}");
+    let bad = tmp.path().join("bad.json");
+    std::fs::write(&bad, r#"{"version":1,"blok":[]}"#).unwrap();
+    let out = rules(&["set", bad.to_str().unwrap()]);
+    assert!(out.status.code() == Some(1) && stderr(&out).contains("blok"), "{out:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    // With neither a proxy nor a file there is nothing to work on, and the answer says so.
+    let nobody = tmp.path().join("nobody.sock");
+    let out = geist_with(&["rules", "show", "--control", nobody.to_str().unwrap()], &[], None);
+    assert!(out.status.code() == Some(1) && stderr(&out).contains("no proxy answers") && stderr(&out).contains("--file"), "{out:?}");
+
+    // `run` does not start with a rule it cannot apply.
+    std::fs::write(&bad, r#"{"version":1,"block":[{"match":{}},{"match":{"scheme":"gopher"}}]}"#).unwrap();
+    let out = geist_with(
+        &["run", "--listen", "127.0.0.1:0", "--no-socks", "--ca-dir", tmp.path().join("ca").to_str().unwrap(), "--session", tmp.path().join("s").to_str().unwrap(), "--control", tmp.path().join("c.sock").to_str().unwrap(), "--rules", bad.to_str().unwrap()],
+        &[],
+        None,
+    );
+    let said = stderr(&out);
+    assert!(out.status.code() == Some(1) && said.contains("bad.json") && said.contains("block#1: ") && said.contains("gopher"), "{said}");
+    assert!(!tmp.path().join("s").exists(), "a run that did not start left a session");
+}

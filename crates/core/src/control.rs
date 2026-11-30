@@ -8,6 +8,12 @@
 //! - `{"cmd":"record","on":true|false}` → recording is switched on or off
 //!   ([`crate::session::Session::set_recording`]), then `{"ok":true,"recording":true|false}`;
 //!   without an `on` that is `true` or `false`, `{"ok":false,"error":"…"}` and nothing changes
+//! - `{"cmd":"rules","op":"get"}` → `{"ok":true,"rules":{…}}`: the rule set in force
+//!   ([`crate::rules`]), as the rule file has it, every field written out
+//! - `{"cmd":"rules","op":"set","rules":{…}}` → every rule is checked, the set replaces the
+//!   one in force for every request that begins from then on and is written to the rule
+//!   file, then `{"ok":true}`; when a rule is wrong (or the file cannot be written),
+//!   `{"ok":false,"error":"rewrite#1: …"}` naming it, and the old rules stay in force
 //! - `{"cmd":"repeat","seq":12,"count":1,"concurrency":1,"delay_ms":0}` → the request of
 //!   exchange 12 is sent again ([`crate::replay`]), then `{"ok":true,"seqs":[…]}`: the new
 //!   exchanges' numbers, once the last of them has begun (`count`, `concurrency` and
@@ -127,6 +133,7 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
                 }
                 None => json!({"ok": false, "error": "record: \"on\" must be true or false"}),
             },
+            Some("rules") => rules(&shared, &asked),
             Some("repeat") => crate::replay::control_repeat(&shared, &asked).await,
             Some("compose") => crate::replay::control_compose(&shared, &asked).await,
             Some("stop") => {
@@ -164,6 +171,24 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
         if write.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
             return;
         }
+    }
+}
+
+/// `{"cmd":"rules","op":"get"}` and `{"cmd":"rules","op":"set","rules":{…}}`.
+fn rules(shared: &Shared, asked: &Value) -> Value {
+    let refused = |error: String| json!({"ok": false, "error": error});
+    match asked.get("op").and_then(|op| op.as_str()) {
+        Some("get") => json!({"ok": true, "rules": shared.rules().rules().to_json()}),
+        Some("set") => {
+            let Some(given) = asked.get("rules") else {
+                return refused("rules: \"set\" needs \"rules\": the whole rule set, as the rule file has it".to_string());
+            };
+            match crate::rules::Rules::from_json(given).and_then(|rules| shared.set_rules(rules)) {
+                Ok(()) => json!({"ok": true}),
+                Err(error) => refused(error),
+            }
+        }
+        _ => refused("rules: \"op\" must be \"get\" or \"set\"".to_string()),
     }
 }
 

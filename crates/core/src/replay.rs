@@ -33,8 +33,11 @@
 //! **Recording off.** Both are refused while recording is off: their only result is the
 //! record.
 //!
-//! Every request made here passes [`exchange`], and only there is anything sent: what will
-//! decide over outgoing requests (the rules of this stage) has that one place to sit.
+//! Every request made here passes [`exchange`], and only there is anything sent: there the
+//! rules ([`crate::rules`]) are asked about it, as they are about a client's request. A
+//! block rule answers it (or ends it), and what a rule changes of it is changed and on the
+//! record as changed. The rules are those in force when the request is sent, not when the
+//! exchange it repeats was recorded.
 
 use std::io;
 use std::sync::Arc;
@@ -550,13 +553,33 @@ fn begin(shared: &Arc<Shared>, prepared: &Arc<Prepared>, client: &str, repeat_of
 /// by repeat and compose passes here, and nowhere else is one sent.
 async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWriter) {
     let expected = prepared.expected();
-    // (Stage 4, task 1: the rules' `on_request` belongs here, on what is about to go out —
-    // and `on_response` below, where the response head is recorded.)
+    // The rules, on what is about to go out: the same two questions a client's request is
+    // asked ([`crate::rules::apply`]). There is no client to answer or to hang up on: an
+    // answer of a rule's is the exchange's response, a drop its end.
+    let ruled = match crate::rules::apply::request(shared, &mut record, &prepared.method, &prepared.url, &prepared.sent) {
+        crate::rules::apply::Request::Untouched => None,
+        crate::rules::apply::Request::Forward(ruled) => Some(ruled),
+        crate::rules::apply::Request::Answer(canned) => {
+            let _ = record.request_body(&prepared.body);
+            crate::rules::apply::record_canned(&mut record, &canned, prepared.method.eq_ignore_ascii_case("HEAD"));
+            let _ = record.finish(Outcome::Complete);
+            return;
+        }
+        crate::rules::apply::Request::Drop(why) => {
+            let _ = record.request_body(&prepared.body);
+            let _ = record.finish(Outcome::Failed(why));
+            return;
+        }
+    };
+    let (method, url, headers) = match &ruled {
+        Some(ruled) => (ruled.out.method.clone(), ruled.out.url.clone(), ruled.out.headers.clone()),
+        None => (prepared.method.clone(), prepared.url.clone(), prepared.sent.clone()),
+    };
     let request = UpstreamRequest {
-        method: prepared.method.clone(),
-        url: prepared.url.clone(),
+        method,
+        url,
         version: expected,
-        headers: prepared.sent.clone(),
+        headers,
         body: (!prepared.body.is_empty()).then(|| body_from(prepared.body.clone())),
         allow_local: prepared.allow_local,
         connect_to: None,
@@ -604,7 +627,9 @@ async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWrit
     if let Some(addr) = res.remote_addr.filter(|_| shared.upstream_proxy.is_none()) {
         record.remote_addr(addr);
     }
-    record.response_head(res.status, res.headers.clone());
+    // Nobody is delivered this response: what the rules make of its head is on the record
+    // all the same (`delivered`), as it is for a client's.
+    let _ = crate::rules::apply::response(ruled.as_deref(), &mut record, res.status, &res.headers);
     if let Some(why) = &res.reordered {
         record.note(why);
     }

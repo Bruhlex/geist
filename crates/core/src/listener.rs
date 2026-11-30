@@ -67,6 +67,31 @@ pub(crate) struct Shared {
     pub stopping: tokio::sync::Mutex<()>,
     /// The Data API server of this run, until the proxy stops.
     pub api: Mutex<Option<crate::api::ApiServer>>,
+    /// The rule set in force ([`crate::rules`]). It is replaced whole, never changed: an
+    /// exchange takes it once ([`Shared::rules`]) and finishes under what it took.
+    pub rules: std::sync::RwLock<Arc<crate::rules::Active>>,
+    /// The rule file: what `rules` was read from, and where a new set is written.
+    pub rules_file: std::path::PathBuf,
+    /// Held while rules are being set: the file and the set in force change together.
+    pub rules_setting: Mutex<()>,
+}
+
+impl Shared {
+    /// The rule set in force now.
+    pub fn rules(&self) -> Arc<crate::rules::Active> {
+        self.rules.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replaces the rule set: all of it is checked, then the file is written, then the new
+    /// set is in force. When a rule is wrong or the file cannot be written, nothing has
+    /// changed and the error says what was wrong (a rule by its id).
+    pub fn set_rules(&self, rules: crate::rules::Rules) -> Result<(), String> {
+        let active = crate::rules::Active::compile(rules)?;
+        let _one_at_a_time = self.rules_setting.lock().unwrap_or_else(|e| e.into_inner());
+        active.rules().save(&self.rules_file).map_err(|e| format!("the rules were not set: the rule file could not be written ({e}); the rules in force are the ones from before"))?;
+        *self.rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(active);
+        Ok(())
+    }
 }
 
 /// One client connection.
@@ -641,6 +666,29 @@ async fn answer_magic<W: AsyncWrite + Unpin>(w: &mut W, method: &str, url: &str,
     Next::Close
 }
 
+/// Answers a request with what a rule made the answer ([`crate::rules::apply::request`]):
+/// nothing goes to a site. The connection is kept when the client asked for that and the
+/// request had no body; a body is not read, and the connection ends with the answer.
+async fn answer_canned<W: AsyncWrite + Unpin>(w: &mut W, canned: crate::rules::Canned, head_only: bool, close: bool, mut record: ExchangeWriter) -> Next {
+    crate::rules::apply::record_canned(&mut record, &canned, head_only);
+    let mut headers = canned.headers;
+    if close {
+        headers.push(Header::new("connection", b"close"));
+    }
+    let head = ResponseHead { status: canned.status, reason: reason_phrase(canned.status).to_string(), version: 1, headers };
+    let mut answer = http1::write_response_head(&head);
+    if !head_only {
+        answer.extend_from_slice(&canned.body);
+    }
+    let written = async {
+        w.write_all(&answer).await?;
+        w.flush().await
+    };
+    let delivered = written.await.is_ok();
+    let _ = record.finish(if delivered { Outcome::Complete } else { Outcome::Incomplete });
+    if delivered && !close { Next::KeepAlive } else { Next::Close }
+}
+
 /// One request and its response.
 async fn exchange<R, W>(
     r: &mut BufReader<R>,
@@ -694,11 +742,30 @@ where
     if crate::caserve::is_magic(&url) {
         return answer_magic(w, &head.method, &url, record, shared).await;
     }
+    // The rules, before anything is said to the client or to a site.
+    let ruled = match crate::rules::apply::request(shared, &mut record, &head.method, &url, &head.headers) {
+        crate::rules::apply::Request::Untouched => None,
+        crate::rules::apply::Request::Forward(ruled) => Some(ruled),
+        crate::rules::apply::Request::Answer(canned) => {
+            let head_only = head.method.eq_ignore_ascii_case("HEAD");
+            return answer_canned(w, canned, head_only, !keep_alive || has_body, record).await;
+        }
+        // The connection ends without a byte: that is all a client is told.
+        crate::rules::apply::Request::Drop(why) => {
+            let _ = record.finish(Outcome::Failed(why));
+            return Next::Close;
+        }
+    };
+    // What leaves: the client's request, or what the rules made of it.
+    let (method, url, headers) = match &ruled {
+        Some(ruled) => (ruled.out.method.clone(), ruled.out.url.clone(), ruled.out.headers.clone()),
+        None => (head.method.clone(), url, head.headers.clone()),
+    };
     claim_identity(&mut record, ctx.identity.as_ref(), &url);
     for note in ctx.notes.iter().cloned().chain(http1::spelling_notes(&head)) {
         record.note(&note);
     }
-    if let Some(note) = crate::upstream::not_forwarded_note(&head.headers, HttpVersion::H1) {
+    if let Some(note) = crate::upstream::not_forwarded_note(&headers, HttpVersion::H1) {
         record.note(&note);
     }
     if head.version == 0 {
@@ -733,10 +800,10 @@ where
         record.request_sent();
     }
     let send = shared.upstream.send(UpstreamRequest {
-        method: head.method.clone(),
+        method,
         url,
         version: HttpVersion::H1,
-        headers: head.headers.clone(),
+        headers,
         body,
         allow_local: ctx.local_ok,
         connect_to,
@@ -788,18 +855,22 @@ where
         record.note(&note);
     }
     ctx.site_addr(&mut record, res.remote_addr);
-    record.response_head(res.status, res.headers.clone());
+    // The site's head goes on the record; what the rules make of it is what is delivered.
+    let delivered = crate::rules::apply::response(ruled.as_deref(), &mut record, res.status, &res.headers);
+    let (status, res_headers) = match &delivered {
+        Some(delivered) => (delivered.status, &delivered.headers),
+        None => (res.status, &res.headers),
+    };
     if let Some(why) = &res.reordered {
         record.note(why);
     }
 
     // The head for the client: the site's status and headers, the framing declared anew.
-    let bodiless =
-        head.method.eq_ignore_ascii_case("HEAD") || (100..200).contains(&res.status) || res.status == 204 || res.status == 304;
-    let length = http1::header(&res.headers, "content-length")
+    let bodiless = head.method.eq_ignore_ascii_case("HEAD") || (100..200).contains(&status) || status == 204 || status == 304;
+    let length = http1::header(res_headers, "content-length")
         .and_then(|v| std::str::from_utf8(v).ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
-    let mut headers: Vec<Header> = res.headers.iter().filter(|h| !is_hop_header(&h.name)).cloned().collect();
+    let mut headers: Vec<Header> = res_headers.iter().filter(|h| !is_hop_header(&h.name)).cloned().collect();
     let mut keep_alive = keep_alive;
     let mut chunked = false;
     if !bodiless && length.is_none() {
@@ -815,7 +886,7 @@ where
     if !keep_alive {
         headers.push(Header::new("connection", b"close"));
     }
-    let client_head = ResponseHead { status: res.status, reason: reason_phrase(res.status).to_string(), version: 1, headers };
+    let client_head = ResponseHead { status, reason: reason_phrase(status).to_string(), version: 1, headers };
 
     let mut out = BytesMut::from(&http1::write_response_head(&client_head)[..]);
     let res_trailers = res.trailers;

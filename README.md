@@ -92,6 +92,7 @@ ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your
 | `--probe rustls\|off` | See "The ALPN probe" below. Default `rustls`. |
 | `--system-proxy` | Point this machine's network settings at the proxy while it runs and put them back when it stops. See "The system proxy". |
 | `--api [PORT]` | Serve this run's session over the Data API on `127.0.0.1`, port 7777 unless one is given. Off unless asked for. See "The Data API". |
+| `--rules PATH` | The rule file: read at the start, written when rules are set. Default: `rules.json` in the CA directory. A file that is not there is no rules; one with a rule that cannot be applied stops the start, naming the rule. See "Changing traffic: the rules". |
 | `--session DIR` | Where to record. Default: a new directory under the cache directory (`GEIST_SESSIONS` changes where). A directory that exists must be empty (it is used as it is; its permissions are not changed); one that holds anything is refused. |
 | `--ca-dir DIR`, `--control PATH` | The CA directory; the control socket. At the control path only a stale socket is ever replaced: any other file there is an error and is left alone. |
 
@@ -104,13 +105,14 @@ geist record off      # go on forwarding, record nothing that begins from now on
 geist record on       # record again
 geist repeat 12       # send the request of exchange 12 again, as the client that sent it (see "Repeat and compose")
 geist compose --from 12 --method PUT -H 'X-Try: 2' --data '{}'   # send it changed
+geist rules block add '*.ads.example'   # answer 403 to everything for those hosts (see "Changing traffic: the rules")
 geist stop            # returns when the proxy has stopped: ports closed, exchanges in flight written
 ```
 
 These find the proxy by `--port N` (default 8888) or `--control PATH`. The control socket
 speaks one JSON object per line: `{"cmd":"status"}`, `{"cmd":"stop"}`, `{"cmd":"attach"}`,
-`{"cmd":"record","on":false}` (answered `{"ok":true,"recording":false}`), and `repeat` and
-`compose` (see "Repeat and compose").
+`{"cmd":"record","on":false}` (answered `{"ok":true,"recording":false}`), `repeat` and
+`compose` (see "Repeat and compose"), and `rules` (see "Changing traffic: the rules").
 
 ### Recording off and on
 
@@ -224,6 +226,168 @@ that cannot be requested, `unknown profile …`, a limit exceeded, recording off
 
 A repeat or a composed request whose response never ends (an event stream) stays in
 flight until the proxy stops; there is no command to end one yet.
+
+### Changing traffic: the rules
+
+The proxy can change what passes through it. What it changes is decided by one rule set,
+a JSON file: `rules.json` in the CA directory, or the file `run --rules PATH` names. It
+is read when the proxy starts and replaced, whole, while it runs (`rules …` below, or
+`{"cmd":"rules","op":"set",…}` on the control socket); every replacement is written back
+to the file.
+
+**With no rule switched on the proxy is, byte for byte, the proxy without rules.** A rule
+file that is not there, an empty one, and one whose every rule is `"on": false` are the
+same thing: nothing is looked at, nothing is added to a record.
+
+```
+geist rules show                         # the rule set of the running proxy, as JSON
+geist rules set my-rules.json            # replace it (`-` reads standard input)
+geist rules edit                         # open it in $VISUAL or $EDITOR; what is saved is set
+geist rules block add '*.ads.example'    # answer 403 to every request for those hosts
+geist rules block add 'example.com/track/*' --drop   # close the connection instead
+geist rules block list                   # block#0  on   403   *.ads.example
+geist rules block remove 0               # by the number in the list; the later ones move up
+geist rules no-caching on|off
+geist rules block-cookies on|off
+```
+
+These talk to the running proxy (`--port N` or `--control PATH`): the change is in force
+for the next request and in the proxy's rule file. With `--file PATH` they work on a rule
+file instead, with no proxy involved (a proxy that is running reads its file only when it
+starts). `rules edit` never guesses an editor: without `VISUAL` or `EDITOR` it says so
+and does nothing. When what the editor saved is refused, the edit is kept in a file the
+message names.
+
+**The file.**
+
+```json
+{"version":1,
+ "block":        [{"on":true,"match":M,"action":"403"|"drop"}],
+ "map_local":    [{"on":true,"match":M,"path":"/abs/file-or-directory","status":200,"content_type":null}],
+ "map_remote":   [{"on":true,"match":M,"to":"https://host[:port][/prefix]","keep_host":false}],
+ "rewrite":      [{"on":true,"match":M,"steps":[S]}],
+ "breakpoints":  [{"on":true,"match":M,"request":true,"response":false}],
+ "no_caching":   {"on":false,"match":[M]},
+ "block_cookies":{"on":false,"match":[M]}}
+```
+
+A list that is left out is empty; `on` left out is `true`; a block rule's `action` left
+out is `"403"`. A rule is known by its id, `<list>#<index>`, counted from 0 in the order
+of the file: `block#0`, `map_remote#2`; the two switches are `no_caching` and
+`block_cookies`. The order within a list matters: the first rule that matches is the one
+applied.
+
+`M`, the match: `{"scheme":null|"http"|"https","host":"*.example.com","port":null|443,"path":"/api/*","query":null|"*id=*","method":null|"POST"}`.
+
+- A request matches when every field that is named does. A field that is absent, `null`
+  or `""` matches anything; `{}` matches every request.
+- In `host`, `path`, `query` and `method`, `*` is any run of characters (none too) and `?`
+  exactly one, as in Charles; everything else is itself. `*.example.com` is every name
+  below `example.com` and not `example.com` itself (`*example.com` is both, and
+  `badexample.com` too).
+- The host is compared without regard to case, and so is the method. Path and query are
+  compared as the URL carries them — percent-encoded, case and all — and whole: `/api`
+  does not match `/api/v1`, `/api/*` does.
+- A URL without a path has the path `/`. A URL without a port has its scheme's:
+  `"port":443` matches `https://example.com/`. The query is what follows the `?`; a URL
+  without one has the empty query.
+- **A rule is matched against the request as the client asked for it** — its method and
+  its URL — on the request side and on the response side alike.
+- On the command line a match is one pattern, `[scheme://]host[:port][/path][?query]`:
+  `*.ads.example`, `example.com:8443`, `https://example.com/api/*?debug=*`. The first `?`
+  there begins the query; a rule that needs the one-character wildcard in its host or
+  path is written into the file.
+
+**A broken rule never goes unnoticed, and never takes the old rules with it.** Every rule
+is checked when the rules are set — also one that is switched off. A field the proxy does
+not know (in the file or in a rule), another `version`, a match that cannot match (a port
+inside `host`, a path that does not begin with `/`, a scheme that is neither `http` nor
+`https`), a Map Local path that is not absolute, a Map Remote target that is no URL, a
+rewrite step whose regular expression does not compile or would compile to more than 1 MiB
+(`rules::REGEX_SIZE_LIMIT`): each is refused by the rule's id, `block#1: host
+"a.test:80" has a port in it: the port goes into "port"`. At the start the proxy then
+does not start; a `set` on a running proxy is refused whole, and the rules that were in
+force stay in force and stay in the file. Regular expressions are compiled once, when the
+rules are set; nothing is compiled per request.
+
+**What each kind does** (this build: the block list and the two switches; Map Local, Map
+Remote, rewrite rules and breakpoints are read, checked and kept, and **not applied
+yet**):
+
+- **Block.** The first block rule that matches ends the exchange: nothing is sent to the
+  site, and no other rule touches it. `"403"`: the proxy answers `403 Forbidden` with one
+  line of text naming the rule (a `HEAD` gets the head alone); the client's connection
+  stays usable, unless the request had a body, which is not read. `"drop"`: the client
+  gets no answer. Over HTTP/1 its connection is closed; over HTTP/2 the stream is reset
+  (`CANCEL`) and the connection with its other streams goes on. The exchange is recorded
+  as `failed`, with `dropped by rule block#N: …` as its error.
+- **No Caching**, as Charles does it. From the request `If-Modified-Since` and
+  `If-None-Match` are removed, and `Cache-Control: no-cache` and `Pragma: no-cache` are
+  set. From the response `ETag`, `Last-Modified` and `Expires` are removed, and
+  `cache-control: no-cache` and `expires: 0` are set.
+- **Block Cookies.** `Cookie` is removed from the request, `Set-Cookie` from the response.
+- With an empty `match` list a switch is for every request; otherwise for the requests
+  one of its matches matches.
+- **A changed head is the client's head with the change in it**: the other lines keep
+  their order and spelling. A line that is set is changed where it stands; one that was
+  not there is added at the end, spelled like the rest of the head (`Cache-Control` in a
+  head with capitals, `cache-control` in one without, as HTTP/2's is). A site that
+  fingerprints the order of header lines can therefore tell a request No Caching touched
+  from one it did not.
+- **Repeat and compose go through the rules** that are in force when they are sent: a
+  blocked URL is answered by the rule, and nothing leaves.
+- **WebSocket and other upgrades**: the proxy sends an upgrade itself, as the client wrote
+  it, and of the rules only the block list is applied to it. A rule that would have
+  changed the request is named in a note (`not applied: block_cookies …`).
+
+**Only what is read can be changed.** A tunnel that is passed through unread
+(`--passthrough`, outside `--focus`, not TLS) shows no requests. It can be blocked, and
+only by a block rule that asks for nothing a tunnel hides — host, port and scheme; no
+path, no query, no method: then no connection to the site is made, the client's is closed
+(the `CONNECT` or SOCKS handshake has been answered by then: there is no way left to say
+403), and the tunnel's line says `passthrough; blocked by rule block#0: the tunnel was not
+opened, nothing was sent to the site`. Any other rule that names the tunnel's host is
+named on its line and not applied: `passthrough; not applied: block#1, no_caching (rules
+that name this host; a tunnel that is not read shows no requests to apply them to)`.
+
+**The rules are swapped, not edited.** A `set` puts a whole new rule set in force. A
+request takes the rule set once, when it arrives, and its response is judged by the same
+one: an exchange in flight finishes under the rules it began with.
+
+**A change is never silent.** An exchange a rule touched says which, and its record
+keeps both sides of every change:
+
+- `raw/NNNNNN.json` gains `"rules": ["no_caching", "block_cookies"]` — the ids, in the
+  order the rules acted. Its `method`, `url`, `req_headers`, `status` and `res_headers`
+  stay what the client sent and what the site answered. Beside them, only when they
+  differ: `"sent": {"method","url","headers"}`, the request as it left for the site, and
+  `"delivered": {"status","headers"}`, the response head as the client got it. (A switch
+  that found nothing to take — Block Cookies on a request without cookies — changed
+  nothing and is not named.)
+- `http/NNNNNN.txt` has a line `rules: no_caching, block_cookies` and shows the changed
+  version under its own heading after the original: `>>> REQUEST AS SENT (changed by the
+  rules: …)` after the request, `<<< RESPONSE AS DELIVERED (changed by the rules: …)`
+  after the response.
+- The exchange's line in `index.jsonl` gains `"rules":[…]`, `show` and `run` print
+  `rules: …` at the end of its line, and its Data API entry gains `rules`, `sent` and
+  `delivered`. None of these is there for an exchange no rule touched.
+- An exchange a rule answered (a block) has the rule's answer as its response — status
+  403, the proxy's text as the body — and the note `answered by the proxy: rule block#0
+  answered 403; nothing was sent to the site`. It has no `sent`: nothing was.
+
+On the control socket:
+
+```
+{"cmd":"rules","op":"get"}                 → {"ok":true,"rules":{"version":1,"block":[…],…}}
+{"cmd":"rules","op":"set","rules":{…}}     → {"ok":true}
+                                           → {"ok":false,"error":"rewrite#1: step 0: the regular expression … is too large: …"}
+```
+
+`get` answers with every field of the file written out. `set` takes the whole rule set,
+checks all of it, puts it in force and writes the rule file; when anything is wrong (or
+the file cannot be written) it changes nothing. In the proxy's own process the same is
+`RunningProxy::rules`, `set_rules` and `rules_file`; `Proxy::start_with_rules` names the
+file (`Proxy::start` uses the default one).
 
 ### Opening it to the network
 
@@ -405,7 +569,9 @@ An index line:
 `stream`) with `"err":"…"` when it failed and `"incomplete":true` when it stopped part-way (the
 client left, the proxy was stopped, the site answered before the request body was through).
 `status` is `0` when the site never answered: the `400`, `403`, `408` and `502` the proxy
-sends by itself are not recorded as the site's. A tunnel is
+sends by itself are not recorded as the site's. An exchange a rule touched has
+`"rules":["block#0"]` at the end of its line (see "Changing traffic: the rules"); a rule's
+own answer (a block's 403) is the exchange's status. A tunnel is
 `{"seq":…,"kind":"tunnel","host":"host:port","reason":"passthrough","up_bytes":…,"down_bytes":…,"ms":…}`
 (plus `"conn":N`, its connection's record, and `"via":"http://host:port"` through an
 upstream proxy); its reason is `passthrough`,
@@ -799,6 +965,11 @@ connection endpoints look in the `active` session unless `?session=ID` names ano
 - Ours, not powhttp's: `bodySize`, `connectionId`, `isPush`, `outcome` (`complete`,
   `incomplete`, `failed`, `in flight`), `error`, `identity`, `notes`, `upstream`, and the
   three marks.
+- Only on an exchange a rule touched (see "Changing traffic: the rules"): **`rules`**, the
+  ids of the rules; **`sent`** (`{"method","url","headers"}`), the request as it left
+  where that differs from `request`; **`delivered`** (`{"status","headers"}`), the
+  response head the client got where that differs from `response`. `request` and
+  `response` are always what the client sent and what the site answered.
 - A **tunnel** (a connection that was passed through unread) is a line in `index.jsonl`
   and no entry: it has no request and no response. Asking for its number is a `404` that
   says so.
@@ -1132,4 +1303,6 @@ What follows from mirroring:
   memory.
 - The helpers for trusting the CA are macOS only, and so are naming the client's process
   and the system proxy. The iOS profile is unsigned.
-  No window yet, no rules, no repeat.
+- **Rules**: Map Local, Map Remote, rewrite rules and breakpoints can be written into the
+  rule file and are checked, and are not applied yet. Rules do not reach inside WebSocket messages, and of
+  an upgrade request only the block list is asked.
