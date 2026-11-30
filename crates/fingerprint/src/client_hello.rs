@@ -222,13 +222,31 @@ impl ClientHello {
         crate::ja3::ja3(self)
     }
 
+    /// The hello a connection record holds, made anew from the two things of it that are
+    /// not derived: the handshake message (`raw`) and the version on the record it came in.
+    /// `None` when the message is not a ClientHello.
+    pub fn from_recorded(raw: &[u8], record_version: u16) -> Option<ClientHello> {
+        let mut stream = Vec::with_capacity(raw.len() + 5 * (raw.len() / 16384 + 1));
+        for piece in raw.chunks(16384) {
+            stream.push(22);
+            stream.extend(record_version.to_be_bytes());
+            stream.extend((piece.len() as u16).to_be_bytes());
+            stream.extend(piece);
+        }
+        match client_hello(&stream) {
+            Hello::Complete(hello) if hello.raw == raw => Some(hello),
+            _ => None,
+        }
+    }
+
     /// JA4 and its raw form.
     pub fn ja4(&self) -> Ja4 {
         crate::ja4::ja4(self)
     }
 
     /// The `client_hello` object of a connection record. Numbers are as sent, GREASE
-    /// included; `key_shares` are the groups a key was sent for; an extension without a
+    /// included; `raw` and `record_version` together are all [`ClientHello::from_recorded`]
+    /// needs to make the hello anew; `key_shares` are the groups a key was sent for; an extension without a
     /// known name has `null` for it.
     pub fn to_json(&self) -> serde_json::Value {
         let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -254,6 +272,7 @@ impl ClientHello {
             "ja3_hash": ja3.hash,
             "ja4": ja4.ja4,
             "ja4_r": ja4.ja4_r,
+            "record_version": self.record_version,
         })
     }
 }
@@ -507,9 +526,14 @@ mod tests {
             [
                 "raw", "legacy_version", "cipher_suites", "extensions", "sni", "alpn",
                 "supported_versions", "groups", "signature_algorithms", "key_shares", "ja3",
-                "ja3_hash", "ja4", "ja4_r"
+                "ja3_hash", "ja4", "ja4_r", "record_version"
             ]
         );
+        // With `raw`, all the hello is made anew from.
+        assert_eq!(j["record_version"], 769);
+        assert_eq!(ClientHello::from_recorded(&h.raw, 769), Some(h.clone()));
+        assert_eq!(ClientHello::from_recorded(&h.raw[..h.raw.len() - 1], 769), None);
+        assert_eq!(ClientHello::from_recorded(&[2, 0, 0, 0], 769), None);
         assert_eq!(j["raw"], b64(&SMALL_HELLO[5..]));
         assert_eq!(j["legacy_version"], 771);
         assert_eq!(j["cipher_suites"], serde_json::json!([2570, 4865, 4866, 49199]));

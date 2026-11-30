@@ -607,6 +607,28 @@ pub(crate) fn nearest(hello: &ClientHello, user_agent: Option<&str>, why: String
     let Some(shape) = family_of(hello) else {
         return Built::Plain { why: format!("{why}; and the hello has the shape of no browser family there is a profile for") };
     };
+    nearest_of(shape, user_agent, why)
+}
+
+/// [`nearest`] for a client of which there is no hello to go by (a request the proxy
+/// repeats after its connection's record is gone): the family is the one its User-Agent
+/// claims. No such claim: no emulation at all.
+pub(crate) fn nearest_by_user_agent(user_agent: Option<&str>, why: String) -> Built {
+    let ua = user_agent.unwrap_or_default();
+    let shape = if ua.contains("Firefox/") {
+        "firefox"
+    } else if ["Chrome/", "Chromium/", "Edg/", "OPR/"].iter().any(|marker| ua.contains(marker)) {
+        "chrome"
+    } else if ua.contains("Safari/") && ua.contains("Version/") {
+        "safari"
+    } else {
+        return Built::Plain { why: format!("{why}; and its User-Agent ({ua:?}) names no browser family there is a profile for") };
+    };
+    nearest_of(shape, user_agent, format!("{why}; the profile was chosen by the request's User-Agent alone"))
+}
+
+/// The profile of the family a client has the `shape` of, by its User-Agent's version.
+fn nearest_of(shape: &str, user_agent: Option<&str>, why: String) -> Built {
     let ua = user_agent.unwrap_or_default();
     let (family, wanted) = match shape {
         "chrome" => [("edge", "Edg/"), ("opera", "OPR/"), ("chrome", "Chrome/")]

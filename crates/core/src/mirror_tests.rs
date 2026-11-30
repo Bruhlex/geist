@@ -452,6 +452,31 @@ fn the_nearest_profile_is_of_the_hellos_family_and_not_newer_than_the_client() {
     assert!(plain.starts_with("plain: why; and the hello has the shape of no browser family"), "{plain}");
 }
 
+/// Without a hello to go by (a repeat after its connection's record is gone) the
+/// User-Agent's claim is all there is: its family and version choose, and that is said.
+#[test]
+fn without_a_hello_the_user_agent_chooses_the_profile_and_the_reason_says_so() {
+    let by = |user_agent: Option<&str>| match nearest_by_user_agent(user_agent, "the record is gone".into()) {
+        Built::Nearest { name, why, .. } => {
+            assert_eq!(why, "the record is gone; the profile was chosen by the request's User-Agent alone");
+            name
+        }
+        Built::Plain { why } => format!("plain: {why}"),
+        Built::Mirrored(_) => unreachable!(),
+    };
+    let chromium = |product: &str| format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) {product} Safari/537.36");
+    assert_eq!(by(Some(&chromium("Chrome/120.0.0.0"))), "chrome_120");
+    assert_eq!(by(Some(&chromium("Chrome/131.0.0.0 Edg/131.0.0.0"))), "edge_131");
+    assert_eq!(by(Some("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0")), "firefox_139");
+    assert_eq!(by(Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3.1 Safari/605.1.15")), "safari_18.3.1");
+    assert_eq!(by(Some("Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1")), "safari_ios_17.4.1");
+    // A client that claims no browser gets none.
+    for nobody in [None, Some("curl/8.7.1"), Some("")] {
+        let plain = by(nobody);
+        assert!(plain.starts_with("plain: the record is gone; and its User-Agent") && plain.contains("names no browser family"), "{plain}");
+    }
+}
+
 #[test]
 fn build_mirrors_what_it_can_and_names_the_first_thing_it_cannot() {
     let mirrored = build(&ClientFacts { hello: chrome_hello(), h2: Some(chrome_h2()) }, Some(1), None);

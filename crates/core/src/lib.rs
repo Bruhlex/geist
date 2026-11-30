@@ -12,6 +12,7 @@ pub mod marks;
 mod mirror;
 pub mod process;
 pub mod render;
+pub mod replay;
 pub mod session;
 mod socks5;
 mod tls;
@@ -301,6 +302,21 @@ impl RunningProxy {
     /// The certificate authority clients must trust.
     pub fn ca(&self) -> &Ca {
         &self.shared.ca
+    }
+
+    /// Sends a request of the proxy's own making, as `identity`, and records it as an
+    /// exchange whose `client` is `compose`. Returns the exchange's number once it has
+    /// begun; the answer is in the session when it has come. See [`replay`].
+    pub async fn compose(&self, request: replay::ComposeRequest, identity: replay::ReplayIdentity) -> io::Result<u64> {
+        replay::compose(&self.shared, request, identity, "compose", None).await
+    }
+
+    /// Sends the request of exchange `seq` of this run's session again: `count` times
+    /// (at most [`replay::REPEAT_MAX`]), at most `concurrency` in flight at once (at most
+    /// [`replay::REPEAT_CONCURRENCY_MAX`]), `delay` between one start and the next, each as
+    /// the client that sent it. Returns the new exchanges' numbers once the last has begun.
+    pub async fn repeat(&self, seq: u64, count: u32, concurrency: u32, delay: Duration) -> io::Result<Vec<u64>> {
+        replay::repeat(&self.shared, seq, count, concurrency, delay).await
     }
 
     /// Returns once the proxy has stopped, whoever stopped it (`stop`, or the `stop`

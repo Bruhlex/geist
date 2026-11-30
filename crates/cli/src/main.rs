@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use geist_core::api;
+use geist_core::http1::Header;
 use geist_core::marks::{self, Mark, Marks};
+use geist_core::replay::{self, ComposeRequest};
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
@@ -38,6 +40,29 @@ enum Command {
         #[command(flatten)]
         control: ControlArgs,
     },
+    /// Have a running proxy send a recorded request again, as the client that sent it;
+    /// prints the new exchanges' numbers
+    Repeat {
+        /// The exchange to repeat, by its number in the running proxy's session
+        seq: u64,
+        /// How many times [at most 1000]
+        #[arg(long, value_name = "N", default_value_t = 1)]
+        count: u32,
+        /// How many of them may be in flight at once [at most 32]
+        #[arg(long, value_name = "N", default_value_t = 1)]
+        concurrency: u32,
+        /// Milliseconds between one start and the next
+        #[arg(long, value_name = "MS", default_value_t = 0)]
+        delay: u64,
+        /// Return when they have ended, and print each as `show` lists it
+        #[arg(long)]
+        wait: bool,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
+    /// Have a running proxy send a request of your making: a recorded one with changes, one
+    /// written down in a file, or one made of flags alone; prints the new exchange's number
+    Compose(ComposeArgs),
     /// Bookmark, highlight or strike through exchanges of a session (kept in its marks.json)
     Mark {
         /// A session directory, or `latest` for the one started last
@@ -102,6 +127,46 @@ enum Command {
         #[command(subcommand)]
         command: CaCommand,
     },
+}
+
+#[derive(Args)]
+struct ComposeArgs {
+    /// Start from the request of this exchange of the running proxy's session
+    #[arg(long, value_name = "SEQ", conflicts_with = "request")]
+    from: Option<u64>,
+    /// Start from a request in a file: {"method","url","headers":[["n","v"]],"body_b64","proto"}
+    /// as the control socket takes it, or the record of an exchange of any session
+    /// (raw/NNNNNN.json, what `show --raw` prints; its body is taken from raw/NNNNNN.req beside it)
+    #[arg(long, value_name = "FILE")]
+    request: Option<PathBuf>,
+    /// The method [default: the one started from, else GET]
+    #[arg(long, value_name = "M")]
+    method: Option<String>,
+    /// The absolute URL [default: the one started from]
+    #[arg(long, value_name = "URL")]
+    url: Option<String>,
+    /// Set a header line: one of that name is replaced where it stands (further ones of
+    /// the name go), else the line is added at the end; repeatable
+    #[arg(short = 'H', long = "header", value_name = "NAME: VALUE")]
+    headers: Vec<String>,
+    /// Leave out every header line of this name; repeatable
+    #[arg(long, value_name = "NAME")]
+    remove_header: Vec<String>,
+    /// The body, as text (a content-length line that is there follows it)
+    #[arg(long, value_name = "STR", conflicts_with = "data_file")]
+    data: Option<String>,
+    /// The body, the bytes of a file
+    #[arg(long, value_name = "FILE")]
+    data_file: Option<PathBuf>,
+    /// Who the site is shown: mirror:CONN (a connection of the session, see `show --conns`),
+    /// profile:NAME or plain [default: with --from, the client of that exchange]
+    #[arg(long, value_name = "IDENTITY")]
+    identity: Option<String>,
+    /// Return when the exchange has ended, and print it as `show` lists it
+    #[arg(long)]
+    wait: bool,
+    #[command(flatten)]
+    control: ControlArgs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -305,6 +370,18 @@ fn main() -> ExitCode {
         Some(Command::Stop(args)) => done(stop(&args)),
         Some(Command::Attach(args)) => done(attach(&args)),
         Some(Command::Record { state, control }) => done(record(&control, state == OnOff::On)),
+        Some(Command::Repeat { seq, count, concurrency, delay, wait, control }) => done(repeat(&control, seq, count, concurrency, delay, wait)),
+        Some(Command::Compose(args)) => {
+            if args.from.is_none() && args.request.is_none() && args.url.is_none() {
+                Cli::command()
+                    .error(
+                        clap::error::ErrorKind::MissingRequiredArgument,
+                        "nothing to send: say --from SEQ (a recorded exchange), --request FILE (a request written down), or at least --url URL",
+                    )
+                    .exit();
+            }
+            done(compose(&args))
+        }
         Some(Command::Mark { session, seqs, bookmark, no_bookmark, highlight, no_highlight, strike, no_strike }) => {
             // `Some(true)` sets, `Some(false)` clears, `None` leaves as it is.
             let flag = |set: bool, clear: bool| if set { Some(true) } else if clear { Some(false) } else { None };
@@ -465,6 +542,150 @@ fn record(args: &ControlArgs, on: bool) -> io::Result<()> {
         }
         _ => Err(io::Error::other(format!("the proxy did not switch recording; it answered {reply}"))),
     }
+}
+
+/// What a running proxy answered a command that makes it do something: the reply when it
+/// is `ok`, else its `error` as the error.
+fn asked(path: &Path, command: &serde_json::Value) -> io::Result<serde_json::Value> {
+    let reply = control::request_json(path, command)?;
+    if reply["ok"] == true {
+        return Ok(reply);
+    }
+    Err(io::Error::other(match reply["error"].as_str() {
+        Some(error) => error.to_string(),
+        None => format!("the proxy answered {reply}"),
+    }))
+}
+
+/// The session a running proxy records into.
+fn session_of(path: &Path) -> io::Result<SessionReader> {
+    let status = control::request(path, "status")?;
+    let dir = status["session"].as_str().ok_or_else(|| io::Error::other(format!("the proxy did not say where its session is; it answered {status}")))?;
+    Session::open(Path::new(dir))
+}
+
+/// Prints the exchanges the proxy began: their numbers, or, with `wait`, each as `show`
+/// lists it once it has ended (in the order they began).
+fn print_begun(path: &Path, seqs: &[u64], wait: bool) -> io::Result<()> {
+    if !wait {
+        return print(&seqs.iter().map(|seq| format!("{seq}\n")).collect::<String>());
+    }
+    let reader = session_of(path)?;
+    let mut left = seqs;
+    for round in 0u32.. {
+        let entries = reader.entries()?;
+        while let Some(entry) = left.first().and_then(|seq| entries.iter().find(|entry| entry.seq == *seq && entry.json.get("unfinished").is_none())) {
+            print(&(list_line(entry) + "\n"))?;
+            left = &left[1..];
+        }
+        if left.is_empty() {
+            break;
+        }
+        // An exchange nobody will end is not waited for: once a second, is the proxy there?
+        if round % 20 == 19 && control::request(path, "status").is_err() {
+            return Err(io::Error::other(format!("the proxy stopped before exchange {} had ended", left[0])));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// `repeat`: has the running proxy send a recorded request again.
+fn repeat(args: &ControlArgs, seq: u64, count: u32, concurrency: u32, delay_ms: u64, wait: bool) -> io::Result<()> {
+    let path = args.path();
+    let reply = asked(&path, &serde_json::json!({"cmd": "repeat", "seq": seq, "count": count, "concurrency": concurrency, "delay_ms": delay_ms}))?;
+    let seqs: Vec<u64> = reply["seqs"].as_array().map(|seqs| seqs.iter().filter_map(|seq| seq.as_u64()).collect()).unwrap_or_default();
+    print_begun(&path, &seqs, wait)
+}
+
+/// `NAME: VALUE` of `-H` taken apart: the name as written, the value without the blanks
+/// around it.
+fn header_arg(line: &str) -> io::Result<Header> {
+    match line.split_once(':') {
+        Some((name, value)) if !name.trim().is_empty() => Ok(Header::new(name.trim(), value.trim().as_bytes())),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("-H {line:?} is not a header line: write it as 'NAME: VALUE'"))),
+    }
+}
+
+/// The request `compose` starts from: a recorded exchange of the running proxy's session,
+/// a file, or nothing but a method.
+fn compose_base(args: &ComposeArgs, path: &Path) -> io::Result<ComposeRequest> {
+    if let Some(seq) = args.from {
+        let reader = session_of(path)?;
+        let raw = reader.raw(seq).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => io::Error::new(io::ErrorKind::NotFound, format!("no exchange {seq} in {}", reader.dir().display())),
+            _ => e,
+        })?;
+        let body = match std::fs::read(reader.request_body_path(seq)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            body => body?,
+        };
+        return Ok(replay::from_record(&raw, body));
+    }
+    let Some(file) = &args.request else {
+        return Ok(ComposeRequest { method: "GET".to_string(), url: String::new(), headers: Vec::new(), body: Vec::new(), proto: None });
+    };
+    let named = |e: &dyn std::fmt::Display| io::Error::new(io::ErrorKind::InvalidData, format!("--request {}: {e}", file.display()));
+    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).map_err(|e| io::Error::new(e.kind(), format!("--request {}: {e}", file.display())))?).map_err(|e| named(&e))?;
+    // The record of an exchange: its request, and the body that lies beside it.
+    if json.get("req_headers").is_some() {
+        let raw: session::RawExchange = serde_json::from_value(json).map_err(|e| named(&e))?;
+        let body = match std::fs::read(file.with_extension("req")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            body => body?,
+        };
+        return Ok(replay::from_record(&raw, body));
+    }
+    ComposeRequest::from_json(&json).map_err(|e| named(&e))
+}
+
+/// `compose`: has the running proxy send a request made here.
+fn compose(args: &ComposeArgs) -> io::Result<()> {
+    let path = args.control.path();
+    let mut request = compose_base(args, &path)?;
+    if args.method.is_some() || args.url.is_some() {
+        // Pseudo-headers of a recorded HTTP/2 request say what its method and URL were.
+        request.headers.retain(|h| !h.name.starts_with(':'));
+    }
+    if let Some(method) = &args.method {
+        request.method = method.clone();
+    }
+    if let Some(url) = &args.url {
+        request.url = url.clone();
+    }
+    for name in &args.remove_header {
+        request.headers.retain(|h| !h.name.eq_ignore_ascii_case(name));
+    }
+    for line in &args.headers {
+        let line = header_arg(line)?;
+        match request.headers.iter().position(|h| h.name.eq_ignore_ascii_case(&line.name)) {
+            Some(at) => {
+                let mut nth = 0;
+                request.headers.retain(|h| !h.name.eq_ignore_ascii_case(&line.name) || std::mem::replace(&mut nth, 1) == 0);
+                request.headers[at] = line;
+            }
+            None => request.headers.push(line),
+        }
+    }
+    let body = match (&args.data, &args.data_file) {
+        (Some(text), _) => Some(text.clone().into_bytes()),
+        (None, Some(file)) => Some(std::fs::read(file).map_err(|e| io::Error::new(e.kind(), format!("--data-file {}: {e}", file.display())))?),
+        (None, None) => None,
+    };
+    if let Some(body) = body {
+        // A length that is stated follows the body; one that is not is the proxy's to add.
+        for h in request.headers.iter_mut().filter(|h| h.name.eq_ignore_ascii_case("content-length")) {
+            h.value = body.len().to_string().into_bytes();
+        }
+        request.body = body;
+    }
+    let mut command = serde_json::json!({"cmd": "compose", "request": request.to_json(), "identity": args.identity});
+    if let (Some(seq), None) = (args.from, &args.identity) {
+        command["from"] = seq.into();
+    }
+    let reply = asked(&path, &command)?;
+    let seq = reply["seq"].as_u64().ok_or_else(|| io::Error::other(format!("the proxy did not say which exchange it began; it answered {reply}")))?;
+    print_begun(&path, &[seq], args.wait)
 }
 
 /// `text` with every control character but line feed and tab made visible (`\x1b`): what a

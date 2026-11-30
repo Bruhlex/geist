@@ -100,12 +100,15 @@ geist status          # where it listens, where it records, whether it is record
 geist attach          # print index lines as they are written, until interrupted
 geist record off      # go on forwarding, record nothing that begins from now on
 geist record on       # record again
+geist repeat 12       # send the request of exchange 12 again, as the client that sent it (see "Repeat and compose")
+geist compose --from 12 --method PUT -H 'X-Try: 2' --data '{}'   # send it changed
 geist stop            # returns when the proxy has stopped: ports closed, exchanges in flight written
 ```
 
 These find the proxy by `--port N` (default 8888) or `--control PATH`. The control socket
 speaks one JSON object per line: `{"cmd":"status"}`, `{"cmd":"stop"}`, `{"cmd":"attach"}`,
-`{"cmd":"record","on":false}` (answered `{"ok":true,"recording":false}`).
+`{"cmd":"record","on":false}` (answered `{"ok":true,"recording":false}`), and `repeat` and
+`compose` (see "Repeat and compose").
 
 ### Recording off and on
 
@@ -137,6 +140,88 @@ Whether a thing is recorded is decided **when it begins**, and holds to its end:
   minutes) are recorded **without `conn`**: they name no connection, and there is no
   ClientHello, JA3/JA4 or HTTP/2 log to look up for them. New connections are recorded
   as ever.
+
+### Repeat and compose
+
+A running proxy can make requests itself: **repeat** sends the request of a recorded
+exchange again, **compose** sends one you give it. Both go to the site the way a
+client's request does and are recorded like any other exchange of the session — they
+appear in `show`, on `attach` and in the Data API — with `client` set to `repeat` or
+`compose` where a client's exchange has its address, and, for a repeat, `"repeat_of": 12`
+in `raw/NNNNNN.json` and in both of its index lines. They have no `conn`: no client
+connection brought them. The response is read to its end into the record; nobody else
+gets it.
+
+```
+geist repeat 12                                   # prints the new exchange's number
+geist repeat 12 --count 50 --concurrency 5 --delay 100 --wait
+geist compose --from 12 --url https://example.com/v2/items -H 'Accept: application/json' --remove-header cookie
+geist compose --from 12 --data-file body.json --identity profile:firefox_151 --wait
+geist compose --request request.json              # {"method","url","headers":[["n","v"]],"body_b64","proto"}
+geist compose --request old-session/raw/000007.json   # an exchange of any session; its body is raw/000007.req beside it
+geist compose --url http://127.0.0.1:3000/health  # made of flags alone: GET unless --method says otherwise
+```
+
+- `repeat SEQ` works on the running proxy's own session. `--count N` (at most 1000) sends
+  it N times, `--concurrency N` (at most 32) lets that many be in flight at once, `--delay
+  MS` waits between one start and the next. More than the limits is refused whole. The
+  command returns, with all the new numbers, when the last one has **begun**; `--wait`
+  returns when they have ended and prints each as `show` lists it.
+- `compose` starts from a recorded exchange (`--from SEQ`), a file (`--request FILE`: the
+  request as the control socket takes it, or an exchange's `raw/NNNNNN.json` out of any
+  session), or nothing, and applies the flags: `--method`, `--url`, `-H 'NAME: VALUE'` (a
+  line of that name is replaced where it stands, else added at the end),
+  `--remove-header NAME`, `--data STR` or `--data-file FILE` (a `content-length` line that
+  is there follows the new body).
+- **Sent as given.** The lines of the head go out in the order and spelling given, and
+  nothing is added but what the transport cannot do without. Where what was sent is not
+  what was given, a note on the exchange says so: hop-by-hop lines (`Connection`,
+  `Transfer-Encoding`, …) are not sent, as for every request; lines of one name leave
+  together; a body without a `content-length` gets one after the lines given (not over
+  HTTP/2 when that was asked for; a request that says `Transfer-Encoding` is chunked by
+  the upstream client under its own line, except a GET or HEAD, whose body it sends only
+  by its length); over HTTP/1.1 the upstream client adds `host: …` at the end when no
+  `Host` line was given. A `content-length` that is not the body's length is refused:
+  the upstream client cannot send it. The pseudo-headers of a recorded HTTP/2 request are
+  recorded as given and never sent as lines: method and URL say the same.
+- **Which client the site sees.** A repeat goes out as the client that sent the original:
+  the proxy rebuilds that client from what its connection's record holds
+  (`raw/conn/NNNNNN.json`: the ClientHello's bytes, the HTTP/2 opening) — the connection
+  itself may be long gone — rehearses it like any mirror, and labels the exchange by what
+  the rehearsal found: `mirrored` only if the same hello came out, else `nearest:…`, with
+  the reason in a note. When the connection's record is gone or holds no usable hello,
+  the request's User-Agent chooses the nearest profile (none claimed: `plain`), and the
+  note says that too. A proxy started with `--identity profile` or `plain` sends repeats
+  as it sends everything. `compose --identity` picks: `mirror:CONN` (the client of that
+  connection of the session, rebuilt the same way; an unknown connection is an error),
+  `profile:NAME`, or `plain`; without it `compose --from SEQ` goes out as that exchange's
+  client, and a request from a file or from flags as a request without a client
+  connection does (`plain` under the default `--identity mirror`).
+- **HTTP version.** A repeat speaks the version of the original. A composed request
+  speaks its `proto` (`h2` or `http/1.1`); with none, the site chooses among what the
+  identity offers, and the record's `proto` is what it chose.
+- **With recording off** both are refused: the record is the only place their result
+  could be shown.
+- A target on this machine is allowed as for a client on this machine.
+
+On the control socket:
+
+```
+{"cmd":"repeat","seq":12,"count":1,"concurrency":1,"delay_ms":0}      → {"ok":true,"seqs":[13]}
+{"cmd":"compose","request":{"method":"POST","url":"https://example.com/x","headers":[["Content-Type","text/plain"]],"body_b64":"aGk=","proto":null},"identity":"mirror:3"}
+                                                                      → {"ok":true,"seq":14}
+```
+
+`count`, `concurrency` and `delay_ms` may be left out. `identity` is `null`,
+`"mirror:CONN"`, `"profile:NAME"` or `"plain"`; `"from":SEQ` beside a `null` identity
+sends the request as the client of that recorded exchange. A header value that is not
+text is `{"base64":"…"}`. `compose` answers when the exchange has begun, `repeat` when the
+last of its exchanges has; the answers come into the session. What cannot be done is
+`{"ok":false,"error":"…"}` and nothing is sent: `no exchange 99 in this session`, a URL
+that cannot be requested, `unknown profile …`, a limit exceeded, recording off.
+
+A repeat or a composed request whose response never ends (an event stream) stays in
+flight until the proxy stops; there is no command to end one yet.
 
 ### Opening it to the network
 
@@ -332,7 +417,10 @@ the exchanges) and a record, whether it is then read or passed through:
   client's first flight until its ClientHello is whole — over several TCP segments,
   several TLS records, more than 16 KB if it is that long — before it decides anything.
   `client_hello.raw` in `raw/conn/NNNNNN.json` is the handshake message as sent (base64,
-  without the record headers around it); beside it the same taken apart: cipher suites and
+  without the record headers around it) and `client_hello.record_version` the version
+  those headers carried — the two things a repeat rebuilds the client from, with `h2` and
+  `h2_first_stream` (the id of an HTTP/2 client's first stream) for its HTTP/2 opening;
+  beside it the same taken apart: cipher suites and
   extensions in the client's order with GREASE as sent, SNI, ALPN, versions, groups,
   signature algorithms, the groups a key share was sent for, and **JA3** (string and MD5)
   and **JA4** (`ja4` and its raw form `ja4_r`). The TLS library is then given exactly
