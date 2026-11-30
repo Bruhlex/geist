@@ -1,0 +1,1016 @@
+//! The binary, run as a user would run it. Nothing here touches the keychain: `ca install`
+//! and `ca uninstall` are never run.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn geist(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_geist")).args(args).output().unwrap()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+fn ca_init(dir: &Path) -> Output {
+    geist(&["ca", "init", "--ca-dir", dir.to_str().unwrap()])
+}
+
+#[test]
+fn ca_init_creates_and_reports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ca");
+    let out = ca_init(&dir);
+    assert!(out.status.success(), "{out:?}");
+    let pem_path = dir.join("ca.pem");
+    assert!(stdout(&out).contains(pem_path.to_str().unwrap()), "{}", stdout(&out));
+    assert!(stdout(&out).contains("Geist CA ("), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("already exists"));
+    let pem = std::fs::read(&pem_path).unwrap();
+    let key = std::fs::read(dir.join("ca.key")).unwrap();
+
+    let again = ca_init(&dir);
+    assert!(again.status.success(), "{again:?}");
+    assert!(stdout(&again).contains("already exists"), "{}", stdout(&again));
+    assert!(stdout(&again).contains(pem_path.to_str().unwrap()));
+    assert_eq!(std::fs::read(&pem_path).unwrap(), pem);
+    assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), key);
+    for out in [&out, &again] {
+        assert!(!stdout(out).contains("PRIVATE KEY"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("PRIVATE KEY"));
+    }
+}
+
+#[test]
+fn a_ca_directory_others_can_read_is_warned_about() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ca");
+    let first = ca_init(&dir);
+    assert!(first.status.success() && first.stderr.is_empty(), "{first:?}");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let again = ca_init(&dir);
+    assert!(again.status.success(), "{again:?}");
+    let said = String::from_utf8_lossy(&again.stderr).into_owned();
+    assert!(said.contains("warning") && said.contains("chmod 700"), "{said}");
+}
+
+#[test]
+fn ca_export_writes_pem_and_no_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ca");
+    assert!(ca_init(&dir).status.success());
+
+    let out = geist(&["ca", "export", "--ca-dir", dir.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).starts_with("-----BEGIN CERTIFICATE-----"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("PRIVATE KEY"));
+    assert_eq!(stdout(&out), std::fs::read_to_string(dir.join("ca.pem")).unwrap());
+
+    let file = tmp.path().join("out.pem");
+    let out = geist(&["ca", "export", "--ca-dir", dir.to_str().unwrap(), "--out", file.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.starts_with("-----BEGIN CERTIFICATE-----"));
+    assert!(!written.contains("PRIVATE KEY"));
+    assert!(!stdout(&out).contains("BEGIN"));
+}
+
+#[test]
+fn ca_export_without_a_ca_fails_and_creates_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ca");
+    let out = geist(&["ca", "export", "--ca-dir", dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ca init"));
+    assert!(!dir.exists());
+}
+
+/// A site: answers every request on 127.0.0.1 with `200 ok`.
+fn origin() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    // One request head (the tests send no bodies), one answer.
+                    let mut seen = false;
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) if line == "\r\n" && seen => break,
+                            Ok(_) => seen = true,
+                        }
+                    }
+                    if stream.write_all(b"HTTP/1.1 200 OK\r\nX-Site-Header: from-site\r\nContent-Length: 2\r\n\r\nok").is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// One GET through the proxy; the whole answer as text.
+fn get_through(proxy: &str, url: &str, extra_header: &str) -> String {
+    let mut stream = TcpStream::connect(proxy).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let host = url.trim_start_matches("http://").split('/').next().unwrap();
+    stream.write_all(format!("GET {url} HTTP/1.1\r\nHost: {host}\r\n{extra_header}Connection: close\r\n\r\n").as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+/// `geist run` as a child process, everything it touches inside `dir`.
+struct Run {
+    child: Child,
+    /// What it printed so far.
+    printed: Arc<Mutex<Vec<String>>>,
+    /// `127.0.0.1:port` of the HTTP proxy port, as printed.
+    http: String,
+    session: PathBuf,
+    control: PathBuf,
+}
+
+impl Run {
+    fn start(dir: &Path, session: &str, extra: &[&str]) -> Run {
+        let (session, control) = (dir.join(session), dir.join("c.sock"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_geist"))
+            .args(["run", "--listen", "127.0.0.1:0", "--no-socks"])
+            .args(["--ca-dir", dir.join("ca").to_str().unwrap()])
+            .args(["--session", session.to_str().unwrap()])
+            .args(["--control", control.to_str().unwrap()])
+            .args(extra)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let printed: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (sink, out) = (printed.clone(), child.stdout.take().unwrap());
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                sink.lock().unwrap().push(line);
+            }
+        });
+        let mut run = Run { child, printed, http: String::new(), session, control };
+        let line = run.wait_for_line("http proxy");
+        run.http = line.split_whitespace().last().unwrap().to_string();
+        run
+    }
+
+    fn printed(&self) -> Vec<String> {
+        self.printed.lock().unwrap().clone()
+    }
+
+    /// The first printed line containing `what`. Panics after twenty seconds.
+    fn wait_for_line(&mut self, what: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(line) = self.printed().into_iter().find(|l| l.contains(what)) {
+                return line;
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                let mut stderr = String::new();
+                let _ = self.child.stderr.take().unwrap().read_to_string(&mut stderr);
+                panic!("`run` exited ({status}) before printing {what:?}: {stderr}");
+            }
+            assert!(Instant::now() < deadline, "`run` never printed {what:?}; so far: {:?}", self.printed());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "`run` did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The index lines of what has ended: without the `begin` line each exchange gets
+    /// when it starts.
+    fn index(&self) -> Vec<String> {
+        std::fs::read_to_string(self.session.join("index.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.contains("\"kind\":\"begin\""))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn wait_index(&self, n: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.index().len() < n {
+            assert!(Instant::now() < deadline, "the session has {} lines, expected {n}", self.index().len());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.index()
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn run_says_which_identity_sites_are_shown() {
+    for (flags, line) in [
+        (&[][..], "upstream     mirror (nearest profile when a client cannot be mirrored)"),
+        (&["--identity", "plain"][..], "upstream     plain"),
+        (&["--profile", "firefox_151"][..], "upstream     profile:firefox_151"),
+        (&["--identity", "profile"][..], "upstream     profile:chrome_149"),
+        (&["--identity", "mirror", "--upstream-proxy", "http://user:secret@127.0.0.1:9"][..], "upstream     mirror (nearest profile when a client cannot be mirrored) via http://127.0.0.1:9"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut run = Run::start(tmp.path(), "session", flags);
+        let printed = run.printed();
+        assert!(printed.iter().any(|l| l == line), "{flags:?}: {printed:#?}");
+        let control = run.control.to_str().unwrap().to_string();
+        assert!(geist(&["stop", "--control", &control]).status.success());
+        assert_eq!(run.wait_exit().code(), Some(0));
+    }
+}
+
+#[test]
+fn run_prints_where_it_listens_and_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = origin();
+    let mut run = Run::start(tmp.path(), "session", &[]);
+    assert!(run.http.starts_with("127.0.0.1:") && !run.http.ends_with(":0"), "{}", run.http);
+    let printed = run.printed().join("\n");
+    assert!(printed.contains(run.session.to_str().unwrap()), "{printed}");
+    assert!(printed.contains(run.control.to_str().unwrap()), "{printed}");
+    assert!(!printed.contains("PRIVATE KEY"));
+    // It made the CA, since there was none.
+    assert!(tmp.path().join("ca/ca.pem").is_file());
+
+    let url = format!("http://{site}/hello?a=1");
+    let answer = get_through(&run.http, &url, "");
+    assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.ends_with("ok"), "{answer}");
+    // One line per exchange on stdout.
+    let line = run.wait_for_line(&url);
+    assert!(line.contains("200") && line.contains("GET"), "{line}");
+
+    let control = run.control.to_str().unwrap().to_string();
+    let status = geist(&["status", "--control", &control]);
+    assert!(status.status.success(), "{status:?}");
+    let reply: serde_json::Value = serde_json::from_str(stdout(&status).trim()).unwrap();
+    assert_eq!(reply["http"], run.http.as_str());
+    assert_eq!(reply["exchanges"], 1);
+    assert_eq!(reply["session"], run.session.to_str().unwrap());
+
+    let stop = geist(&["stop", "--control", &control]);
+    assert!(stop.status.success(), "{stop:?}");
+    assert_eq!(run.wait_exit().code(), Some(0));
+    assert!(!run.control.exists(), "the control socket was left behind");
+    assert!(TcpStream::connect(&run.http).is_err());
+
+    let index = run.index();
+    assert_eq!(index.len(), 1, "{index:?}");
+    let entry: serde_json::Value = serde_json::from_str(&index[0]).unwrap();
+    assert_eq!((entry["url"].as_str(), entry["status"].as_u64()), (Some(url.as_str()), Some(200)));
+
+    // Nobody is there any more.
+    let status = geist(&["status", "--control", &control]);
+    assert_eq!(status.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&status.stderr).contains("no proxy answers"), "{status:?}");
+}
+
+#[test]
+fn attach_prints_index_lines_of_a_running_proxy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = origin();
+    let run = Run::start(tmp.path(), "session", &[]);
+    let mut attached = Command::new(env!("CARGO_BIN_EXE_geist"))
+        .args(["attach", "--control", run.control.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(attached.stdout.take().unwrap()).lines();
+    // Attached once it has said so on stderr; simplest is to ask again until a line comes.
+    std::thread::sleep(Duration::from_millis(500));
+    get_through(&run.http, &format!("http://{site}/attached"), "");
+    // The line for the exchange's beginning, then the one for its end.
+    let begin = lines.next().unwrap().unwrap();
+    assert!(begin.contains("\"kind\":\"begin\"") && begin.contains("/attached"), "{begin}");
+    let line = lines.next().unwrap().unwrap();
+    assert_eq!(line, run.wait_index(1)[0]);
+    let _ = attached.kill();
+    let _ = attached.wait();
+}
+
+#[test]
+fn session_is_readable_after_kill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = origin();
+    let mut run = Run::start(tmp.path(), "session", &[]);
+    get_through(&run.http, &format!("http://{site}/one"), "");
+    get_through(&run.http, &format!("http://{site}/two"), "");
+    run.wait_index(2);
+
+    // kill -9: no chance to tidy up.
+    run.child.kill().unwrap();
+    run.child.wait().unwrap();
+    assert!(run.control.exists(), "a killed proxy leaves its socket file behind");
+
+    let index = run.index();
+    assert_eq!(index.len(), 2);
+    for (line, path) in index.iter().zip(["/one", "/two"]) {
+        let entry: serde_json::Value = serde_json::from_str(line).expect("a whole JSON line");
+        assert!(entry["url"].as_str().unwrap().ends_with(path), "{line}");
+        for file in [entry["file"].as_str().unwrap(), entry["raw"].as_str().unwrap()] {
+            assert!(run.session.join(file).is_file(), "{file} is missing");
+        }
+    }
+
+    // And `show` reads what the dead proxy left.
+    let listing = geist(&["show", run.session.to_str().unwrap()]);
+    assert!(listing.status.success(), "{listing:?}");
+    assert_eq!(stdout(&listing).lines().count(), 2, "{}", stdout(&listing));
+    let detail = geist(&["show", run.session.to_str().unwrap(), "2"]);
+    assert!(detail.status.success(), "{detail:?}");
+    assert!(stdout(&detail).contains("/two") && stdout(&detail).contains("x-site-header: from-site"), "{}", stdout(&detail));
+
+    // The next start on the same control socket replaces the dead one's.
+    let mut next = Run::start(tmp.path(), "session-2", &[]);
+    let status = geist(&["status", "--control", next.control.to_str().unwrap()]);
+    assert!(status.status.success(), "{status:?}");
+    assert!(stdout(&status).contains(&next.http), "{}", stdout(&status));
+    assert!(geist(&["stop", "--control", next.control.to_str().unwrap()]).status.success());
+    assert_eq!(next.wait_exit().code(), Some(0));
+}
+
+/// A site that sends a response head promising 100 bytes, seven of them, and then nothing.
+fn stalling_origin() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nX-Site-Header: from-site\r\nContent-Length: 100\r\n\r\npartial");
+                std::thread::sleep(Duration::from_secs(600));
+            });
+        }
+    });
+    addr
+}
+
+#[test]
+fn an_exchange_in_flight_survives_a_kill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = stalling_origin();
+    let mut run = Run::start(tmp.path(), "session", &[]);
+    let mut client = TcpStream::connect(&run.http).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    client.write_all(format!("GET http://{site}/stalled HTTP/1.1\r\nHost: {site}\r\nX-Sent: by-client\r\n\r\n").as_bytes()).unwrap();
+    // Wait until the part of the body the site did send has come through the proxy.
+    let mut got = Vec::new();
+    while !got.ends_with(b"partial") {
+        let mut byte = [0u8; 1];
+        client.read_exact(&mut byte).unwrap();
+        got.push(byte[0]);
+    }
+
+    // kill -9 with the response in flight.
+    run.child.kill().unwrap();
+    run.child.wait().unwrap();
+
+    let session = run.session.to_str().unwrap();
+    let listing = geist(&["show", session]);
+    assert!(listing.status.success(), "{listing:?}");
+    let listed = lines(&listing);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].contains("/stalled") && listed[0].contains("200") && listed[0].contains("unfinished"), "{}", listed[0]);
+
+    let detail = geist(&["show", session, "1"]);
+    assert!(detail.status.success(), "{detail:?}");
+    let text = stdout(&detail);
+    assert!(text.contains("\nunfinished: "), "{text}");
+    assert!(text.contains("X-Sent: by-client\n"), "the request head: {text}");
+    assert!(text.contains("x-site-header: from-site\n"), "the response head: {text}");
+    assert!(text.ends_with("\npartial\n"), "what had arrived of the body: {text}");
+
+    let raw = geist(&["show", session, "1", "--raw"]);
+    assert!(raw.status.success(), "{raw:?}");
+    let raw: serde_json::Value = serde_json::from_str(&stdout(&raw)).unwrap();
+    assert_eq!((raw["outcome"].as_str(), raw["status"].as_u64()), (Some("in flight"), Some(200)));
+    // And it can be found.
+    let found = geist(&["grep", session, "by-client"]);
+    assert_eq!(found.status.code(), Some(0), "{found:?}");
+}
+
+/// Something that answers on a control socket the way no proxy does: `{"ok":false,…}`.
+#[test]
+fn stop_fails_when_the_answer_is_not_ok() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("c.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut line = String::new();
+            let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+            let _ = stream.write_all(b"{\"ok\":false,\"error\":\"not today\"}\n");
+        }
+    });
+    let out = geist(&["stop", "--control", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!stdout(&out).contains("stopped"), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not today"), "{out:?}");
+}
+
+#[test]
+fn interrupt_stops_like_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut run = Run::start(tmp.path(), "session", &[]);
+    assert!(Command::new("kill").args(["-INT", &run.child.id().to_string()]).status().unwrap().success());
+    assert_eq!(run.wait_exit().code(), Some(0));
+    assert!(!run.control.exists());
+}
+
+#[test]
+fn lan_flag_is_required_for_a_public_bind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = |name: &str| tmp.path().join(name).to_str().unwrap().to_string();
+    let out = geist(&[
+        "run", "--listen", "0.0.0.0:0", "--no-socks", "--ca-dir", &dir("ca"), "--session", &dir("session"), "--control", &dir("c.sock"),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--lan"), "{out:?}");
+    // Refused before anything was made.
+    assert!(!tmp.path().join("session").exists() && !tmp.path().join("ca").exists());
+
+    // The SOCKS port is held to the same rule.
+    let out = geist(&[
+        "run", "--listen", "127.0.0.1:0", "--socks", "0.0.0.0:0", "--ca-dir", &dir("ca"), "--session", &dir("session"), "--control", &dir("c.sock"),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--lan"), "{out:?}");
+}
+
+/// Never run against the old behaviour, on purpose: before the fix this very command line
+/// bound 0.0.0.0, which no test may do. What it replaced is pinned as a pure function in
+/// `only_lan_opens_the_listeners_to_the_network`.
+#[test]
+fn lan_keeps_an_address_that_was_given() {
+    let tmp = tempfile::tempdir().unwrap();
+    // `Run::start` passes `--listen 127.0.0.1:0 --no-socks`.
+    let mut run = Run::start(tmp.path(), "session", &["--lan", "--allow-local-targets"]);
+    assert!(run.http.starts_with("127.0.0.1:"), "--lan moved a given address: {}", run.http);
+    assert!(geist(&["stop", "--control", run.control.to_str().unwrap()]).status.success());
+    assert_eq!(run.wait_exit().code(), Some(0));
+    // Nothing is open to the network, so there is nothing to warn about.
+    let mut stderr = String::new();
+    run.child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    assert!(!stderr.contains("warning"), "{stderr}");
+}
+
+/// `--profile` names the profile of `--identity profile`. Beside another identity it would
+/// be dropped without a word, and a name that does not exist with it.
+#[test]
+fn run_refuses_a_profile_beside_an_identity_that_has_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = |name: &str| tmp.path().join(name).to_str().unwrap().to_string();
+    for (identity, profile) in [("mirror", "firefox_151"), ("plain", "firefox_151"), ("mirror", "netscape_4")] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_geist"))
+            .args(["run", "--listen", "127.0.0.1:0", "--no-socks", "--identity", identity, "--profile", profile])
+            .args(["--ca-dir", &dir("ca"), "--session", &dir("s"), "--control", &dir("c.sock")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It must not start: a proxy that does runs until it is stopped.
+        let mut code = None;
+        for _ in 0..100 {
+            code = child.try_wait().unwrap();
+            if code.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if code.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("--identity {identity} --profile {profile}: the proxy started, and the profile was dropped without a word");
+        }
+        let mut stderr = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+        assert_eq!(code.and_then(|status| status.code()), Some(2), "--identity {identity} --profile {profile}: {stderr}");
+        assert!(stderr.contains("--profile") && stderr.contains("--identity"), "{stderr}");
+        assert!(!tmp.path().join("s").exists(), "a session was begun");
+    }
+}
+
+#[test]
+fn run_refuses_an_unknown_profile_and_a_second_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = |name: &str| tmp.path().join(name).to_str().unwrap().to_string();
+    let out = geist(&[
+        "run", "--listen", "127.0.0.1:0", "--no-socks", "--profile", "netscape_4", "--ca-dir", &dir("ca"), "--session", &dir("s"), "--control", &dir("c.sock"),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("chrome_149"), "{out:?}");
+
+    let run = Run::start(tmp.path(), "session", &[]);
+    let out = geist(&[
+        "run", "--listen", "127.0.0.1:0", "--no-socks", "--ca-dir", &dir("ca"), "--session", &dir("other"), "--control", run.control.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already running"), "{out:?}");
+}
+
+/// A session as the proxy writes one, made through the library: a POST with a gzip JSON
+/// answer, a 404, and a tunnel.
+fn fixture_session(dir: &Path) -> Vec<u8> {
+    use geist_core::http1::Header;
+    use geist_core::session::{ExchangeMeta, Outcome, Session, TunnelRecord};
+    let session = Session::create(dir).unwrap();
+    let meta = |host: &str, method: &str, url: &str, headers: Vec<Header>| ExchangeMeta {
+        client: "127.0.0.1:50000".to_string(),
+        host: host.to_string(),
+        method: method.to_string(),
+        url: url.to_string(),
+        proto: "HTTP/1.1".to_string(),
+        upstream: "profile:chrome_149".to_string(),
+        req_headers: headers,
+        req_headers_normalised: false,
+        req_head_raw: None,
+        conn: None,
+        stream: None,
+    };
+
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(br#"{"item":"needle-in-json"}"#).unwrap();
+    let compressed = gz.finish().unwrap();
+
+    let headers = vec![Header::new("Host", b"shop.test"), Header::new("X-Token", b"secret-abc")];
+    let mut first = session.begin(meta("shop.test", "POST", "https://shop.test/api/cart?x=1", headers)).unwrap();
+    first.request_body(br#"{"a":1}"#).unwrap();
+    first.response_head(200, vec![Header::new("content-type", b"application/json"), Header::new("content-encoding", b"gzip")]);
+    first.response_body(&compressed).unwrap();
+    first.finish(Outcome::Complete).unwrap();
+
+    let mut second = session.begin(meta("other.test", "GET", "http://other.test/page", vec![Header::new("Host", b"other.test")])).unwrap();
+    second.response_head(404, vec![Header::new("content-type", b"text/plain")]);
+    second.response_body(b"nope").unwrap();
+    second.finish(Outcome::Complete).unwrap();
+
+    session
+        .tunnel(TunnelRecord {
+            client: "127.0.0.1:50001".to_string(),
+            host: "pinned.test:443".to_string(),
+            reason: "passthrough".to_string(),
+            via: None,
+            conn: None,
+            up_bytes: 10,
+            down_bytes: 20,
+            ms: 5,
+        })
+        .unwrap();
+    compressed
+}
+
+fn lines(out: &Output) -> Vec<String> {
+    stdout(out).lines().map(str::to_string).collect()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn show_lists_then_prints_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    fixture_session(&dir);
+    let dir_arg = dir.to_str().unwrap();
+
+    let out = geist(&["show", dir_arg]);
+    assert!(out.status.success(), "{out:?}");
+    let listing = lines(&out);
+    assert_eq!(listing.len(), 3, "{listing:#?}");
+    // seq  time  status  method  host  path  ms  bytes  proto
+    let first: Vec<&str> = listing[0].split_whitespace().collect();
+    assert_eq!(first[0], "1");
+    assert!(first[1].len() == 12 && first[1].as_bytes()[2] == b':' && first[1].as_bytes()[8] == b'.', "time of day, to the millisecond: {}", first[1]);
+    assert_eq!(first[2..6], ["200", "POST", "shop.test", "/api/cart?x=1"]);
+    assert!(listing[0].ends_with("HTTP/1.1"), "{}", listing[0]);
+    let second: Vec<&str> = listing[1].split_whitespace().collect();
+    assert_eq!(second[2..6], ["404", "GET", "other.test", "/page"]);
+    assert!(listing[1].contains(" 4 B"), "the response's size: {}", listing[1]);
+    // seq  time  tunnel  host  reason
+    let third: Vec<&str> = listing[2].split_whitespace().collect();
+    assert_eq!((third[0], &third[2..5]), ("3", &["tunnel", "pinned.test:443", "passthrough"][..]));
+
+    let out = geist(&["show", dir_arg, "1"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), std::fs::read_to_string(dir.join("http/000001.txt")).unwrap());
+    assert!(stdout(&out).contains("POST https://shop.test/api/cart?x=1") && stdout(&out).contains("needle-in-json"));
+
+    // A tunnel has no detail file: its index line is all there is.
+    let out = geist(&["show", dir_arg, "3"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("\"kind\":\"tunnel\""), "{}", stdout(&out));
+}
+
+/// Two connections as the proxy records them, written here by hand in the format the files
+/// have: an HTTP/2 one that was read, and a tunnel that was not.
+fn fixture_connections(dir: &Path) {
+    let h2 = serde_json::json!({
+        "conn": 1, "start": "2026-11-29T10:00:00.000Z", "end": null, "client": "127.0.0.1:50000", "target": "10.0.0.7:443",
+        "via": "socks5", "intercepted": true, "alpn": "h2",
+        "client_hello": {"sni": "shop.test", "ja3": "771,4865,0,,", "ja3_hash": "aaaa", "ja4": "t13d0101h2_aaaaaaaaaaaa_bbbbbbbbbbbb", "ja4_r": "r"},
+        "server": null,
+        "h2": {"fingerprint": "1:65536;2:0|15663105|0|m,a,s,p"},
+        "identity": {"kind": "nearest", "profile": "chrome_149", "why": "no key share"},
+    });
+    let tunnel = serde_json::json!({
+        "conn": 2, "start": "2026-11-29T10:00:01.000Z", "end": "2026-11-29T10:00:02.000Z", "client": "127.0.0.1:50001",
+        "target": "pinned.test:443", "via": "connect", "intercepted": false, "alpn": null,
+        "client_hello": {"sni": null, "ja3": "771,,,,", "ja3_hash": "cccc", "ja4": "t12i000000_000000000000_000000000000", "ja4_r": "r"},
+        "server": null, "h2": null, "identity": null,
+    });
+    let plain = serde_json::json!({
+        "conn": 3, "start": "2026-11-29T10:00:03.000Z", "end": null, "client": "127.0.0.1:50002", "target": null, "via": "plain",
+        "intercepted": true, "alpn": null, "client_hello": null, "server": null, "h2": null, "identity": null,
+    });
+    for (id, record) in [(1, h2), (2, tunnel), (3, plain)] {
+        std::fs::write(dir.join(format!("raw/conn/{id:06}.json")), serde_json::to_string_pretty(&record).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("tls/{id:06}.txt")), format!("conn {id}  the text of connection {id}\n\x1b[2J\n")).unwrap();
+    }
+    // What else is in that directory is not a connection.
+    std::fs::write(dir.join("raw/conn/000001.events.jsonl"), "{}\n").unwrap();
+    std::fs::write(dir.join("raw/conn/000009.json.tmp"), "{").unwrap();
+}
+
+#[test]
+fn show_lists_connections_and_prints_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    fixture_session(&dir);
+    let dir_arg = dir.to_str().unwrap();
+
+    // A session without connections on record (as an earlier build wrote them) has none.
+    let out = geist(&["show", dir_arg, "--conns"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), "");
+    std::fs::remove_dir_all(dir.join("raw/conn")).unwrap();
+    let out = geist(&["show", dir_arg, "--conns"]);
+    assert!(out.status.success() && stdout(&out).is_empty(), "{out:?}");
+    std::fs::create_dir(dir.join("raw/conn")).unwrap();
+
+    fixture_connections(&dir);
+    // id  client  host  ja4  http/2 fingerprint  identity
+    let out = geist(&["show", dir_arg, "--conns"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        lines(&out),
+        [
+            "     1  127.0.0.1:50000  shop.test  t13d0101h2_aaaaaaaaaaaa_bbbbbbbbbbbb  1:65536;2:0|15663105|0|m,a,s,p  nearest:chrome_149",
+            "     2  127.0.0.1:50001  pinned.test:443  t12i000000_000000000000_000000000000  -  -  not read",
+            "     3  127.0.0.1:50002  -  -  -  -  not TLS",
+        ]
+    );
+
+    // Into a pipe the text is exact.
+    let out = geist(&["show", dir_arg, "--conn", "2"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), std::fs::read_to_string(dir.join("tls/000002.txt")).unwrap());
+
+    let out = geist(&["show", dir_arg, "--conn", "9"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(stderr(&out).contains("no connection 9") && stderr(&out).contains("it has 3"), "{out:?}");
+    assert!(stdout(&out).is_empty());
+
+    // One thing at a time.
+    for both in [&["--conns", "--conn", "1"][..], &["1", "--conns"], &["1", "--conn", "1"], &["--conn", "1", "--raw"]] {
+        let out = geist(&[&["show", dir_arg], both].concat());
+        assert_eq!(out.status.code(), Some(2), "{both:?}: {out:?}");
+    }
+}
+
+#[test]
+fn show_of_an_exchange_names_its_connection_and_stream() {
+    use geist_core::session::{ExchangeMeta, Outcome, Session};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    let session = Session::create(&dir).unwrap();
+    let meta = ExchangeMeta {
+        client: "127.0.0.1:50000".to_string(),
+        host: "shop.test".to_string(),
+        method: "GET".to_string(),
+        url: "https://shop.test/".to_string(),
+        proto: "HTTP/2.0".to_string(),
+        upstream: "profile:chrome_149".to_string(),
+        req_headers: Vec::new(),
+        req_headers_normalised: false,
+        req_head_raw: None,
+        conn: Some(4),
+        stream: Some(7),
+    };
+    session.begin(meta).unwrap().finish(Outcome::Complete).unwrap();
+    let out = geist(&["show", dir.to_str().unwrap(), "1"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("\nconn 4  stream 7  (tls/000004.txt)\n"), "{}", stdout(&out));
+}
+
+#[test]
+fn show_unknown_seq_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    fixture_session(&dir);
+    let out = geist(&["show", dir.to_str().unwrap(), "99"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(stderr(&out).contains("99"), "{out:?}");
+    assert!(stdout(&out).is_empty());
+
+    let out = geist(&["show", tmp.path().join("nothing-here").to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("not a session"), "{out:?}");
+}
+
+#[test]
+fn show_raw_prints_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    fixture_session(&dir);
+    let out = geist(&["show", dir.to_str().unwrap(), "1", "--raw"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), std::fs::read_to_string(dir.join("raw/000001.json")).unwrap());
+    let raw: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(raw["req_headers"][1], serde_json::json!(["X-Token", "secret-abc"]));
+}
+
+#[test]
+fn grep_finds_by_url_and_by_header_value() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    fixture_session(&dir);
+    let dir_arg = dir.to_str().unwrap();
+    let listing = lines(&geist(&["show", dir_arg]));
+
+    // By URL (the index line), as a regular expression.
+    let out = geist(&["grep", dir_arg, r"cart\?x=\d"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(lines(&out), [listing[0].clone()]);
+    // By a request header's value (the detail text).
+    let out = geist(&["grep", dir_arg, "secret-abc"]);
+    assert_eq!(lines(&out), [listing[0].clone()]);
+    // Several exchanges, and tunnels too.
+    let out = geist(&["grep", dir_arg, r"\.test"]);
+    assert_eq!(lines(&out), listing);
+    let out = geist(&["grep", dir_arg, "passthrough"]);
+    assert_eq!(lines(&out), [listing[2].clone()]);
+}
+
+#[test]
+fn grep_body_searches_raw_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    let compressed = fixture_session(&dir);
+    assert!(!compressed.windows(6).any(|w| w == b"needle"));
+    let dir_arg = dir.to_str().unwrap();
+    let listing = lines(&geist(&["show", dir_arg]));
+
+    // Text that exists only once the body is decoded: the readable layer has it.
+    let out = geist(&["grep", dir_arg, "needle-in-json"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(lines(&out), [listing[0].clone()]);
+
+    // Bytes that exist only in the body as it was sent (the gzip header): raw layer only.
+    let magic = r"\x1f\x8b\x08";
+    let out = geist(&["grep", dir_arg, magic]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let out = geist(&["grep", dir_arg, magic, "--body"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(lines(&out), [listing[0].clone()]);
+    // A request body is searched as well.
+    let out = geist(&["grep", dir_arg, r#"^\{"a":1\}$"#, "--body"]);
+    assert_eq!(lines(&out), [listing[0].clone()]);
+}
+
+#[test]
+fn grep_no_match_exits_1() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    fixture_session(&dir);
+    let out = geist(&["grep", dir.to_str().unwrap(), "no-such-thing-anywhere", "--body"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(stdout(&out).is_empty() && stderr(&out).is_empty(), "{out:?}");
+    // A pattern that is not a regular expression is an error, not "no match".
+    let out = geist(&["grep", dir.to_str().unwrap(), "("]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(!stderr(&out).is_empty());
+}
+
+#[test]
+fn latest_resolves_to_the_newest_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions = tmp.path().join("sessions");
+    let with_env = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_geist")).args(args).env("GEIST_SESSIONS", &sessions).output().unwrap()
+    };
+    // None yet.
+    let out = with_env(&["show", "latest"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(stderr(&out).contains(sessions.to_str().unwrap()), "{out:?}");
+
+    // The names sort the other way round: it is the time that counts.
+    fixture_session(&sessions.join("zzz-older"));
+    std::thread::sleep(Duration::from_millis(1100));
+    let newer = sessions.join("aaa-newer");
+    {
+        use geist_core::session::{Session, TunnelRecord};
+        let session = Session::create(&newer).unwrap();
+        let record = TunnelRecord { client: "c".into(), host: "newest.test:443".into(), reason: "passthrough".into(), via: None, conn: None, up_bytes: 1, down_bytes: 1, ms: 1 };
+        session.tunnel(record).unwrap();
+    }
+    std::fs::write(sessions.join("stray-file"), "not a session").unwrap();
+    std::fs::create_dir(sessions.join("zzzz-not-a-session")).unwrap();
+
+    let out = with_env(&["show", "latest"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(lines(&out).len(), 1);
+    assert!(stdout(&out).contains("newest.test:443"), "{}", stdout(&out));
+    let out = with_env(&["grep", "latest", "newest"]);
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// `show` with its output on a terminal (a pty made by script(1)).
+fn on_a_terminal(args: &[&str]) -> Option<Vec<u8>> {
+    if !Path::new("/usr/bin/script").exists() {
+        return None;
+    }
+    let out = Command::new("/usr/bin/script")
+        .args(["-q", "/dev/null", env!("CARGO_BIN_EXE_geist")])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+#[test]
+fn show_does_not_let_a_site_drive_the_terminal() {
+    use geist_core::http1::Header;
+    use geist_core::session::{ExchangeMeta, Outcome, Session};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("session");
+    let session = Session::create(&dir).unwrap();
+    let mut x = session
+        .begin(ExchangeMeta {
+            client: "127.0.0.1:50000".to_string(),
+            host: "evil.test".to_string(),
+            method: "GET".to_string(),
+            url: "http://evil.test/\u{1b}]0;owned\u{7}".to_string(),
+            proto: "HTTP/1.1".to_string(),
+            upstream: "profile:chrome_149".to_string(),
+            req_headers: vec![Header::new("Host", b"evil.test")],
+            req_headers_normalised: false,
+            req_head_raw: None,
+            conn: None,
+            stream: None,
+        })
+        .unwrap();
+    x.response_head(200, vec![Header::new("content-type", b"text/plain"), Header::new("x-esc", b"\x1b[2J")]);
+    x.response_body(b"line one\n\x1b[31mred\x1b[0m\ttab\rback\n").unwrap();
+    x.finish(Outcome::Complete).unwrap();
+    drop(session);
+    let dir = dir.to_str().unwrap();
+
+    // Into a pipe or a file the text is exact: that is what scripts and `grep` read.
+    let piped = geist(&["show", dir, "1"]);
+    assert!(piped.stdout.windows(5).any(|w| w == b"\x1b[31m"), "{:?}", stdout(&piped));
+
+    let Some(shown) = on_a_terminal(&["show", dir, "1"]) else {
+        eprintln!("skipped: no /usr/bin/script to make a terminal with");
+        return;
+    };
+    let text = String::from_utf8_lossy(&shown);
+    assert!(!shown.contains(&0x1b) && !shown.contains(&0x07), "an escape sequence reached the terminal: {text:?}");
+    assert!(text.contains("\\x1b[31mred\\x1b[0m\ttab\\x0dback"), "{text:?}");
+    assert!(text.contains("x-esc: \\x1b[2J"), "{text:?}");
+    assert!(text.contains("line one"), "{text:?}");
+    // The listing carries the URL, which the client chose.
+    let listed = on_a_terminal(&["show", dir]).unwrap();
+    assert!(!listed.contains(&0x1b) && !listed.contains(&0x07), "{:?}", String::from_utf8_lossy(&listed));
+    // --raw is the lossless record: JSON, which has no raw control characters to begin with.
+    let raw = on_a_terminal(&["show", dir, "1", "--raw"]).unwrap();
+    assert!(!raw.contains(&0x1b) && String::from_utf8_lossy(&raw).contains("\\u001b[2J"), "{:?}", String::from_utf8_lossy(&raw));
+}
+
+#[test]
+fn mark_sets_and_clears_marks_and_show_lists_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    fixture_session(&dir);
+    let dir_arg = dir.to_str().unwrap();
+    let unmarked = lines(&geist(&["show", dir_arg]));
+    let marks = || std::fs::read_to_string(dir.join("marks.json")).unwrap();
+
+    // Several exchanges at once, several marks at once.
+    let out = geist(&["mark", dir_arg, "1", "2", "--bookmark", "--highlight", "red"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(marks().trim_end(), r#"{"version":1,"entries":{"1":{"bookmark":true,"highlight":"red","strike":false},"2":{"bookmark":true,"highlight":"red","strike":false}},"selection":[]}"#);
+    // It says what the exchanges it marked now look like: their lines as `show` has them.
+    assert_eq!(lines(&out), [format!("{}  ★  red", unmarked[0]), format!("{}  ★  red", unmarked[1])]);
+    // A mark that is not named stays as it is.
+    assert!(geist(&["mark", dir_arg, "2", "--strike", "--no-bookmark", "--highlight", "gray"]).status.success());
+    assert!(geist(&["mark", dir_arg, "3", "--strike"]).status.success(), "a tunnel is a line of the list like any other");
+    let listing = lines(&geist(&["show", dir_arg]));
+    assert_eq!(listing, [format!("{}  ★  red", unmarked[0]), format!("{}  gray  ~struck~", unmarked[1]), format!("{}  ~struck~", unmarked[2])]);
+
+    // Taking everything off takes the entry out of the file, and the line is as it was.
+    assert!(geist(&["mark", dir_arg, "1", "3", "--no-bookmark", "--no-highlight", "--no-strike"]).status.success());
+    assert_eq!(marks().trim_end(), r#"{"version":1,"entries":{"2":{"bookmark":false,"highlight":"gray","strike":true}},"selection":[]}"#);
+    assert_eq!(lines(&geist(&["show", dir_arg]))[0], unmarked[0]);
+
+    // What cannot be done is refused whole, and says why.
+    let before = marks();
+    for (args, why) in [
+        (&["mark", dir_arg, "2", "--highlight", "teal"][..], "teal"),
+        (&["mark", dir_arg, "2"][..], "--bookmark"),
+        (&["mark", dir_arg, "1", "9", "--bookmark"][..], "no exchange 9"),
+        (&["mark", dir_arg, "--bookmark"][..], "SEQ"),
+        (&["mark", dir_arg, "1", "--bookmark", "--no-bookmark"][..], "cannot be used with"),
+        (&["mark", dir_arg, "1", "--highlight", "red", "--no-highlight"][..], "cannot be used with"),
+        (&["mark", dir_arg, "1", "--strike", "--no-strike"][..], "cannot be used with"),
+        (&["mark", tmp.path().join("nothing").to_str().unwrap(), "1", "--bookmark"][..], "not a session"),
+    ] {
+        let out = geist(args);
+        assert!(!out.status.success(), "{args:?} was accepted");
+        assert!(stderr(&out).contains(why), "{args:?}: {}", stderr(&out));
+        assert_eq!(marks(), before, "{args:?} changed the marks");
+    }
+
+    // Marks that cannot be read do not keep a session from being shown; they are set aside.
+    std::fs::write(dir.join("marks.json"), "{\"version\":1,\"entri").unwrap();
+    let out = geist(&["show", dir_arg]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(lines(&out), unmarked);
+    assert_eq!(std::fs::read_to_string(dir.join("marks.json.broken")).unwrap(), "{\"version\":1,\"entri");
+}
+
+#[test]
+fn record_switches_recording_of_a_running_proxy_off_and_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = origin();
+    let mut run = Run::start(tmp.path(), "s", &[]);
+    let control = run.control.to_str().unwrap().to_string();
+    let status = || serde_json::from_str::<serde_json::Value>(&stdout(&geist(&["status", "--control", &control]))).unwrap();
+    assert_eq!(status()["recording"], true);
+    assert!(get_through(&run.http, &format!("http://{site}/one"), "").starts_with("HTTP/1.1 200"));
+    assert_eq!(run.wait_index(1).len(), 1);
+
+    let out = geist(&["record", "off", "--control", &control]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), "recording off\n");
+    assert_eq!(status()["recording"], false);
+    // Forwarded and answered as before; nothing of it in the session.
+    assert!(get_through(&run.http, &format!("http://{site}/unseen"), "").starts_with("HTTP/1.1 200"));
+    assert_eq!(stdout(&geist(&["record", "off", "--control", &control])), "recording off\n");
+    let out = geist(&["record", "on", "--control", &control]);
+    assert_eq!((out.status.success(), stdout(&out).as_str()), (true, "recording on\n"));
+    assert!(get_through(&run.http, &format!("http://{site}/two"), "").starts_with("HTTP/1.1 200"));
+    let index = run.wait_index(4);
+    assert_eq!(index[1..3], [r#"{"kind":"recording","on":false}"#, r#"{"kind":"recording","on":true}"#]);
+    assert!(index[0].contains("\"seq\":1,") && index[0].contains("/one"), "{}", index[0]);
+    assert!(index[3].contains("\"seq\":2,") && index[3].contains("/two"), "{}", index[3]);
+    assert!(!std::fs::read_to_string(run.session.join("index.jsonl")).unwrap().contains("unseen"));
+    // `run` says on its terminal when recording stopped and when it went on.
+    run.wait_for_line("/two");
+    let printed = run.printed();
+    let at = |what: &str| printed.iter().position(|line| line.contains(what)).unwrap_or_else(|| panic!("`run` never printed {what:?}: {printed:#?}"));
+    assert!(at("/one") < at("recording off") && at("recording off") < at("recording on") && at("recording on") < at("/two"), "{printed:#?}");
+    assert!(!printed.iter().any(|line| line.contains("unseen")), "{printed:#?}");
+    // The list has what was recorded, and no trace of the switch.
+    assert_eq!(lines(&geist(&["show", run.session.to_str().unwrap()])).len(), 2);
+
+    // Neither on nor off, and nobody to tell.
+    assert!(!geist(&["record", "--control", &control]).status.success());
+    assert!(!geist(&["record", "maybe", "--control", &control]).status.success());
+    let out = geist(&["record", "off", "--control", tmp.path().join("nobody.sock").to_str().unwrap()]);
+    assert!(!out.status.success() && stderr(&out).contains("no proxy answers"), "{out:?}");
+}

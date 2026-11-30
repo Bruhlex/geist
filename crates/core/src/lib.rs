@@ -1,0 +1,334 @@
+//! The core of Geist: everything but the interface.
+
+pub mod api;
+pub mod ca;
+mod connstore;
+pub mod control;
+mod h2_inbound;
+mod h2srv;
+pub mod http1;
+mod listener;
+pub mod marks;
+mod mirror;
+pub mod process;
+pub mod render;
+pub mod session;
+mod socks5;
+mod tls;
+pub mod trust;
+pub mod upstream;
+pub mod ws;
+
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use ca::{Ca, default_config_dir};
+
+use listener::{Shared, Tasks};
+use session::Session;
+use upstream::{Upstream, UpstreamConfig};
+
+/// How the proxy learns which HTTP versions a site speaks before it answers the client's
+/// TLS handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// One TLS handshake of the proxy's own to the site, once per host and run. The site
+    /// sees a ClientHello that is not a browser's.
+    Rustls,
+    /// No probe: the client is offered what it asked for and the site is spoken to in the
+    /// version the client then uses. A site that does not speak it is a recorded error.
+    Off,
+}
+
+/// Where the control socket goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Control {
+    /// No control socket.
+    Off,
+    /// `/tmp/geist-<http port>.sock`, the port being the one actually bound.
+    PerPort,
+    At(PathBuf),
+}
+
+/// How long an idle client connection is kept: before its first request and between
+/// requests; on HTTP/2, while it has no open stream (then it is closed with GOAWAY).
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a client may take to finish a request head once it has started one; on HTTP/2,
+/// a header block (HEADERS and its CONTINUATIONs).
+pub const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a handshake may take: the client's SOCKS5 handshake and HTTP/2 preface, and,
+/// towards a site, the TLS handshake and the response head of an upgrade (WebSocket).
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many client connections are served at once, both ports together. Further ones wait
+/// in the listen queue until one ends.
+pub const MAX_CONNECTIONS: usize = 512;
+/// How many streams one HTTP/2 client connection may have open at once.
+pub const MAX_H2_STREAMS: u32 = 256;
+
+/// What a client may take of the proxy's time and attention. The defaults are the
+/// constants above; tests shorten them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub idle: Duration,
+    pub head: Duration,
+    pub handshake: Duration,
+    pub max_connections: usize,
+    pub max_h2_streams: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            idle: IDLE_TIMEOUT,
+            head: HEAD_TIMEOUT,
+            handshake: HANDSHAKE_TIMEOUT,
+            max_connections: MAX_CONNECTIONS,
+            max_h2_streams: MAX_H2_STREAMS,
+        }
+    }
+}
+
+/// Whether clients may be taken to this machine's own services: targets on loopback,
+/// link-local and unspecified addresses (after name resolution).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocalTargets {
+    /// Only for clients that are on this machine themselves. A client that arrives over
+    /// the network (`--lan`) is refused such targets: the proxy must not be its way into
+    /// what listens on 127.0.0.1 here.
+    #[default]
+    FromLoopbackOnly,
+    /// For every client (`--allow-local-targets`).
+    Always,
+    /// For no client.
+    Never,
+}
+
+pub struct Config {
+    /// The HTTP proxy port.
+    pub listen: SocketAddr,
+    pub socks: Option<SocketAddr>,
+    pub ca_dir: PathBuf,
+    /// Must not hold a session yet.
+    pub session_dir: PathBuf,
+    pub upstream: UpstreamConfig,
+    /// Hosts never intercepted: exact names or `*.suffix`.
+    pub passthrough: Vec<String>,
+    /// When not empty, only these hosts are intercepted.
+    pub focus: Vec<String>,
+    pub probe: Probe,
+    pub control: Control,
+    pub limits: Limits,
+    pub local_targets: LocalTargets,
+    /// The Data API: a read-only HTTP interface to this run's session, see [`api`]. `None`
+    /// for none. The address must be a loopback one; any other is refused at start.
+    pub api: Option<SocketAddr>,
+}
+
+pub struct Proxy;
+
+impl Proxy {
+    /// Binds the listeners, opens the session and starts serving. Must be called from
+    /// inside a tokio runtime.
+    pub async fn start(cfg: Config) -> io::Result<RunningProxy> {
+        // Everything that can be wrong with the configuration first: a start that fails
+        // leaves no empty session behind.
+        // The proxy dials through the upstream proxy itself as well (ALPN probe, tunnels,
+        // upgrades), and can only do that through these two kinds: better refused now than
+        // found out one failed tunnel at a time.
+        if let Some(addr) = cfg.api {
+            api::check_loopback(addr)?;
+        }
+        if let Some(url) = &cfg.upstream.proxy {
+            tls::check_upstream_proxy(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        }
+        let upstream = Upstream::new(&cfg.upstream).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        // A CA that is there is loaded now (one that cannot be used is a reason not to
+        // start); one that is not is made last, when nothing else can fail any more: a start
+        // that fails leaves no CA behind for a proxy that never ran.
+        let found = if Ca::exists(&cfg.ca_dir) || cfg.ca_dir.join("ca.pem").is_file() { Some(Ca::load_or_create(&cfg.ca_dir)?) } else { None };
+        let http = listener::bind(cfg.listen).await?;
+        let http_addr = http.local_addr()?;
+        let socks = match cfg.socks {
+            Some(addr) => Some(listener::bind(addr).await?),
+            None => None,
+        };
+        let socks_addr = socks.as_ref().map(|l| l.local_addr()).transpose()?;
+        let api = cfg.api.map(api::bind).transpose()?;
+        let control = match &cfg.control {
+            Control::Off => None,
+            Control::PerPort => Some(control::default_control_path(http_addr.port())),
+            Control::At(path) => Some(path.clone()),
+        };
+        let control_listener = control.as_deref().map(control::bind).transpose()?;
+        let undo_control = || {
+            if let Some(path) = &control {
+                let _ = std::fs::remove_file(path);
+            }
+        };
+        let existed = cfg.session_dir.exists();
+        let session = match Session::create(&cfg.session_dir) {
+            Ok(session) => session,
+            Err(e) => {
+                undo_control();
+                return Err(e);
+            }
+        };
+        let ca = match found.map_or_else(|| Ca::load_or_create(&cfg.ca_dir), Ok) {
+            Ok(ca) => ca,
+            Err(e) => {
+                undo_control();
+                // The session that was just begun holds nothing.
+                let dir = session.dir().to_path_buf();
+                drop(session);
+                let _ = std::fs::remove_file(dir.join("index.jsonl"));
+                let _ = std::fs::remove_dir(dir.join(connstore::CONN_DIR));
+                let _ = std::fs::remove_dir(dir.join(connstore::TEXT_DIR));
+                let _ = std::fs::remove_dir(dir.join("raw"));
+                let _ = std::fs::remove_dir(dir.join("http"));
+                if !existed {
+                    let _ = std::fs::remove_dir(&dir);
+                }
+                return Err(e);
+            }
+        };
+
+        let alpn = upstream.alpn();
+        let shared = Arc::new(Shared {
+            session,
+            upstream,
+            ca,
+            passthrough: cfg.passthrough,
+            focus: cfg.focus,
+            probe: cfg.probe,
+            alpn,
+            upstream_proxy: cfg.upstream.proxy.clone(),
+            extra_roots_pem: cfg.upstream.extra_roots_pem.clone(),
+            connect_timeout: cfg.upstream.connect_timeout,
+            limits: cfg.limits,
+            local_targets: cfg.local_targets,
+            connections: Arc::new(tokio::sync::Semaphore::new(cfg.limits.max_connections.max(1))),
+            tasks: Tasks::new(),
+            http_addr,
+            socks_addr,
+            control,
+            stopped: tokio::sync::watch::channel(false).0,
+            stopping: tokio::sync::Mutex::new(()),
+            api: std::sync::Mutex::new(None),
+        });
+        // Last, when the session is there to be read: it serves that one directory.
+        let api_addr = match api {
+            Some(bound) => {
+                let options = api::Options { head_timeout: cfg.limits.head.min(api::HEAD_TIMEOUT), ..api::Options::default() };
+                let server = bound.serve(vec![shared.session.dir().to_path_buf()], options)?;
+                let addr = server.addr();
+                *shared.api.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
+                Some(addr)
+            }
+            None => None,
+        };
+        listener::spawn_listeners(http, socks, shared.clone());
+        if let Some(listener) = control_listener {
+            control::spawn(listener, shared.clone());
+        }
+        Ok(RunningProxy { shared, api_addr })
+    }
+}
+
+/// Stops a proxy: the listeners are closed, every connection is ended (an exchange in
+/// flight is thereby written as incomplete), the control socket is removed. Whoever calls
+/// second waits for the first to be done.
+pub(crate) async fn shutdown(shared: &Arc<Shared>) {
+    shutdown_then(shared, async {}).await;
+}
+
+/// [`shutdown`], with `last` run once everything has stopped and before anybody waiting
+/// for the stop is told: the `stop` command answers there, so that its answer means
+/// "stopped" and is on its way before a `run` that waits for the stop lets the process end.
+pub(crate) async fn shutdown_then(shared: &Arc<Shared>, last: impl Future<Output = ()>) {
+    let _one_at_a_time = shared.stopping.lock().await;
+    if *shared.stopped.borrow() {
+        return last.await;
+    }
+    shared.tasks.shutdown().await;
+    let api = shared.api.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(api) = api {
+        api.stop().await;
+    }
+    if let Some(path) = &shared.control {
+        let _ = std::fs::remove_file(path);
+    }
+    last.await;
+    shared.stopped.send_replace(true);
+}
+
+/// A proxy that is serving.
+pub struct RunningProxy {
+    shared: Arc<Shared>,
+    api_addr: Option<SocketAddr>,
+}
+
+impl RunningProxy {
+    pub fn http_addr(&self) -> SocketAddr {
+        self.shared.http_addr
+    }
+
+    pub fn socks_addr(&self) -> Option<SocketAddr> {
+        self.shared.socks_addr
+    }
+
+    /// Where the Data API listens, when it was asked for.
+    pub fn api_addr(&self) -> Option<SocketAddr> {
+        self.api_addr
+    }
+
+    pub fn session(&self) -> &Arc<Session> {
+        &self.shared.session
+    }
+
+    /// Where the control socket is, when there is one.
+    pub fn control_path(&self) -> Option<&Path> {
+        self.shared.control.as_deref()
+    }
+
+    /// Which identity requests to sites get, e.g. `profile:chrome_149`.
+    pub fn upstream_label(&self) -> &str {
+        self.shared.upstream.label()
+    }
+
+    /// The certificate authority clients must trust.
+    pub fn ca(&self) -> &Ca {
+        &self.shared.ca
+    }
+
+    /// Returns once the proxy has stopped, whoever stopped it (`stop`, or the `stop`
+    /// command on the control socket).
+    pub async fn stopped(&self) {
+        control::until_stopped(&mut self.shared.stopped.subscribe()).await;
+    }
+
+    /// Closes the listeners and ends every connection; exchanges in flight are written as
+    /// incomplete; the control socket is removed.
+    pub async fn stop(self) {
+        shutdown(&self.shared).await;
+    }
+}
+
+impl Drop for RunningProxy {
+    /// A proxy let go of without `stop` still closes its listeners and ends its
+    /// connections; it just cannot wait for them.
+    fn drop(&mut self) {
+        if *self.shared.stopped.borrow() {
+            return;
+        }
+        self.shared.tasks.abort();
+        // Dropping the server ends it.
+        self.shared.api.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(path) = &self.shared.control {
+            let _ = std::fs::remove_file(path);
+        }
+        self.shared.stopped.send_replace(true);
+    }
+}

@@ -1,0 +1,6 @@
+# Build output (about 1.4 GB with BoringSSL).
+/target/
+# The repository ignores *.toml; these manifests are source.
+!Cargo.toml
+# Working notes of agent runs, never committed.
+/.superpowers/

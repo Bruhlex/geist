@@ -1,0 +1,42 @@
+[package]
+name = "geist-core"
+description = "Geist: the UI-free core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "geist_core"
+
+[dependencies]
+rcgen.workspace = true
+x509-parser.workspace = true
+rustls.workspace = true
+time.workspace = true
+gethostname.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+httparse.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+flate2.workspace = true
+brotli.workspace = true
+zstd.workspace = true
+wreq.workspace = true
+wreq-util.workspace = true
+webpki-root-certs.workspace = true
+futures-util.workspace = true
+tokio-rustls.workspace = true
+http.workspace = true
+http-body.workspace = true
+geist-fingerprint = { path = "../fingerprint" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+# The test client and test origin for HTTP/2; the proxy's own side is `h2srv`.
+h2.workspace = true

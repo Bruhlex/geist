@@ -1,0 +1,30 @@
+[package]
+name = "geist"
+description = "Geist: intercepts other programs' HTTP and HTTPS and records it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "geist"
+path = "src/main.rs"
+
+[dependencies]
+geist-core = { path = "../core" }
+clap.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+flate2.workspace = true
+# What the core's test origins (crates/core/tests/common) are built from; tests/curl.rs uses them.
+bytes.workspace = true
+h2.workspace = true
+http.workspace = true
+httparse.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true
+wreq.workspace = true

@@ -1,0 +1,190 @@
+//! The control socket: a Unix socket (mode 0600) on which a running proxy answers one JSON
+//! object per line.
+//!
+//! - `{"cmd":"status"}` → `{"ok":true,"pid":…,"http":"…","socks":"…"|null,"session":"…","exchanges":N,"upstream":"…","recording":true|false,"api":"http://127.0.0.1:7777"|null}`
+//! - `{"cmd":"record","on":true|false}` → recording is switched on or off
+//!   ([`crate::session::Session::set_recording`]), then `{"ok":true,"recording":true|false}`;
+//!   without an `on` that is `true` or `false`, `{"ok":false,"error":"…"}` and nothing changes
+//! - `{"cmd":"stop"}` → the proxy shuts down and the socket is removed, then `{"ok":true}`
+//! - `{"cmd":"attach"}` → `{"ok":true}`, then every index line as it is written (exchanges
+//!   beginning and ending, tunnels, connections, recording switched off or on), until the
+//!   client disconnects (`{"kind":"lagged","missed":N}` when it read too slowly to get all)
+//! - anything else → `{"ok":false,"error":"unknown command"}`
+//!
+//! The other half of the file is the client side, blocking, for the command line.
+
+use std::io::{self, BufRead, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::listener::Shared;
+
+/// `/tmp/geist-<http port>.sock`. Short on purpose: the path of a Unix socket is
+/// limited to about a hundred bytes.
+pub fn default_control_path(port: u16) -> PathBuf {
+    PathBuf::from(format!("/tmp/geist-{port}.sock"))
+}
+
+/// Binds the control socket. A socket file nobody answers on (a proxy that was killed) is
+/// replaced; one that answers means a proxy is running there; anything that is not a socket
+/// is an error and stays.
+pub(crate) fn bind(path: &Path) -> io::Result<UnixListener> {
+    if let Ok(found) = std::fs::symlink_metadata(path) {
+        // Only a socket is ever replaced: the path comes from the command line, and
+        // whatever else is there is somebody's file.
+        if !found.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("control socket {}: something that is not a socket is already there; it is left alone", path.display()),
+            ));
+        }
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("a proxy is already running on this port: its control socket {} answers", path.display()),
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener =
+        UnixListener::bind(path).map_err(|e| io::Error::new(e.kind(), format!("control socket {}: {e}", path.display())))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Answers control connections until the proxy has stopped. These tasks are not among the
+/// ones a stop ends: one of them is doing the stopping.
+pub(crate) fn spawn(listener: UnixListener, shared: Arc<Shared>) {
+    tokio::spawn(async move {
+        let mut stopped = shared.stopped.subscribe();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        tokio::spawn(serve(stream, shared.clone()));
+                    }
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                },
+                _ = until_stopped(&mut stopped) => return,
+            }
+        }
+    });
+}
+
+/// Returns once the proxy has stopped.
+pub(crate) async fn until_stopped(stopped: &mut tokio::sync::watch::Receiver<bool>) {
+    // The guard `wait_for` hands back is dropped here, before anyone awaits again.
+    let _ = stopped.wait_for(|stopped| *stopped).await;
+}
+
+async fn serve(stream: UnixStream, shared: Arc<Shared>) {
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let mut stopped = shared.stopped.subscribe();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let asked = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+        let command = asked.get("cmd").and_then(|cmd| cmd.as_str());
+        let reply = match command {
+            Some("status") => json!({
+                "ok": true,
+                "pid": std::process::id(),
+                "http": shared.http_addr.to_string(),
+                "socks": shared.socks_addr.map(|addr| addr.to_string()),
+                "session": shared.session.dir().to_string_lossy(),
+                "exchanges": shared.session.count(),
+                "upstream": shared.upstream.label(),
+                "recording": shared.session.recording(),
+                "api": shared.api.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|api| format!("http://{}", api.addr())),
+            }),
+            // Answered once the proxy has stopped: listeners closed, connections ended,
+            // exchanges in flight written, the socket file gone.
+            Some("record") => match asked.get("on").and_then(|on| on.as_bool()) {
+                Some(on) => {
+                    shared.session.set_recording(on);
+                    json!({"ok": true, "recording": shared.session.recording()})
+                }
+                None => json!({"ok": false, "error": "record: \"on\" must be true or false"}),
+            },
+            Some("stop") => {
+                crate::shutdown_then(&shared, async {
+                    let _ = write.write_all(b"{\"ok\":true}\n").await;
+                    let _ = write.flush().await;
+                })
+                .await;
+                return;
+            }
+            Some("attach") => {
+                // Subscribed before the answer: whoever has read `ok` misses no line.
+                let mut index = shared.session.subscribe();
+                if write.write_all(b"{\"ok\":true}\n").await.is_err() {
+                    return;
+                }
+                loop {
+                    let line = tokio::select! {
+                        line = index.recv() => match line {
+                            Ok(line) => line,
+                            Err(RecvError::Lagged(missed)) => json!({"kind": "lagged", "missed": missed}).to_string(),
+                            Err(RecvError::Closed) => return,
+                        },
+                        // Attached clients only listen: anything from them is the end.
+                        _ = lines.next_line() => return,
+                        _ = until_stopped(&mut stopped) => return,
+                    };
+                    if write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            _ => json!({"ok": false, "error": "unknown command"}),
+        };
+        if write.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+            return;
+        }
+    }
+}
+
+fn connect(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
+    std::os::unix::net::UnixStream::connect(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("no proxy answers on the control socket {}: {e}", path.display())))
+}
+
+/// Sends one command to a running proxy and returns its reply. Blocking.
+pub fn request(path: &Path, command: &str) -> io::Result<Value> {
+    request_json(path, &json!({"cmd": command}))
+}
+
+/// Sends one command with what it needs beside its name (`{"cmd":"record","on":false}`)
+/// to a running proxy and returns its reply. Blocking.
+pub fn request_json(path: &Path, command: &Value) -> io::Result<Value> {
+    let mut stream = connect(path)?;
+    stream.write_all(format!("{command}\n").as_bytes())?;
+    let mut reply = String::new();
+    io::BufReader::new(stream).read_line(&mut reply)?;
+    serde_json::from_str(&reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("control socket reply {reply:?}: {e}")))
+}
+
+/// Attaches to a running proxy and hands `on_line` every index line as it is written,
+/// until the proxy stops or `on_line` returns false. Blocking.
+pub fn attach(path: &Path, mut on_line: impl FnMut(&str) -> bool) -> io::Result<()> {
+    let mut stream = connect(path)?;
+    stream.write_all(b"{\"cmd\":\"attach\"}\n")?;
+    let mut lines = io::BufReader::new(stream).lines();
+    match lines.next() {
+        Some(Ok(first)) if first.contains("\"ok\":true") => {}
+        Some(Ok(first)) => return Err(io::Error::other(format!("the proxy refused to attach: {first}"))),
+        Some(Err(e)) => return Err(e),
+        None => return Err(io::Error::other("the proxy closed the control socket")),
+    }
+    for line in lines {
+        if !on_line(&line?) {
+            break;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,58 @@
+# Geist: its own repository, sharing no code with the sibling app or its Go engine.
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/cli", "crates/fingerprint"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[workspace.dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
+# Server side TLS. The ring provider on purpose: wreq links BoringSSL, and rustls' default
+# aws-lc-rs exports overlapping C symbols.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
+# The version rcgen uses; here only to read the common name back out of a stored CA.
+x509-parser = "0.18"
+httparse = "1.10.1"
+h2 = "0.4.21"
+http = "1"
+# Only for the trait through which wreq hands over a response frame by frame (trailers).
+http-body = "1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# The site-facing client. Pinned exactly: its version numbering changed recently. No gzip /
+# brotli / zstd / deflate / cookies features: nothing is decompressed, no cookie jar.
+wreq = { version = "=0.16.1", default-features = false, features = ["tokio-rt", "webpki-roots", "stream", "socks"] }
+wreq-util = { version = "=0.2.0", default-features = false, features = ["emulation", "emulation-serde", "tokio-rt"] }
+# The roots wreq trusts by default; named here to add --upstream-ca to them.
+webpki-root-certs = "1.0.7"
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+time = { version = "0.3", features = ["formatting", "parsing", "local-offset", "macros"] }
+regex = "1"
+base64 = "0.22"
+gethostname = "1"
+# Rendering only: bodies are decoded for the readable .txt, never for forwarding.
+flate2 = "1"
+brotli = "8"
+zstd = "0.13"
+tempfile = "3"
+# macOS only: libproc, to name the process that owns a client connection.
+libc = "0.2"
+# Fingerprints only: JA4 is a truncated SHA-256, JA3 an MD5.
+sha2 = "0.10"
+md-5 = "0.10"
+
+# Disk is tight on the team's machines and BoringSSL is a large build: no debug info for
+# dependencies, line tables only for our own code (enough for backtraces).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

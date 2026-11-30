@@ -1,0 +1,312 @@
+//! HTTP/2 from the client, served by the proxy's own frame-level server (`h2srv`). Each
+//! stream is one exchange, sent to the site over HTTP/2 as well.
+//!
+//! A request's fields are recorded exactly as they were on the wire: the pseudo-headers
+//! first, in the client's order, then the others in the client's order, a name as often as
+//! it was sent. They go to the upstream client in that order, without the pseudo-headers.
+
+use std::io;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use futures_util::StreamExt;
+use tokio::sync::mpsc;
+
+use crate::h2srv::{Connection, FrameLog, RecvBody, Request, Respond, code, field_ok};
+use crate::http1::Header;
+use crate::listener::{ConnCtx, Io, channel_body, claim_identity, host_of, identify, is_hop_header, note_request_trailers, take_trailers};
+use crate::session::{ExchangeMeta, ExchangeWriter, Outcome};
+use crate::upstream::{ClientIdentity, HttpVersion, UpstreamError, UpstreamRequest};
+
+/// Serves one HTTP/2 connection until the client ends it. `authority` is the tunnel's
+/// target, used for a request that names none itself.
+pub(crate) async fn serve_h2<IO: Io>(io: IO, authority: &str, ctx: &ConnCtx) {
+    let limits = ctx.shared.limits;
+    // A client that agreed on HTTP/2 and then does not speak it is let go of.
+    // Every frame in and out goes to the connection's record.
+    let log = ctx.conn.clone().map(|conn| conn as Arc<dyn FrameLog>);
+    let handshake = Connection::handshake(io, limits.max_h2_streams, log);
+    let Ok(Ok(mut connection)) = tokio::time::timeout(limits.handshake, handshake).await else { return };
+    connection.timeouts(limits.idle, limits.head);
+    // Accepting is also what moves every stream's bytes; the streams run beside it. An
+    // error is the connection's end (it has said GOAWAY): its streams end with it.
+    let mut described = false;
+    let mut identity = ctx.identity.clone();
+    while let Some(Ok(request)) = connection.accept().await {
+        // With its first request the client has said all that makes its fingerprint, and
+        // all that its identity towards sites is made from. The identity first: the line
+        // the record then writes into the index names it.
+        if let (false, Some(conn)) = (described, &ctx.conn) {
+            let user_agent = request.headers.iter().find(|h| h.name.eq_ignore_ascii_case("user-agent")).map(|h| String::from_utf8_lossy(&h.value).into_owned());
+            // The connection is kept moving while that is worked out (it can take a handshake):
+            // what the client sends meanwhile is read and answered, its next requests kept.
+            // The host this first request goes to: the one it names, else the tunnel's.
+            let named = request.headers.iter().find(|h| h.name == ":authority" && !h.value.is_empty()).map(|h| String::from_utf8_lossy(&h.value).into_owned());
+            let host = host_of(named.as_deref().unwrap_or(authority));
+            let deciding = identify(&ctx.shared, conn, Some((&request.client, request.stream)), user_agent.as_deref(), &host);
+            identity = Some(connection.while_driving(deciding).await);
+            conn.h2(&request.client);
+            described = true;
+        }
+        let (ctx, authority, identity) = (ctx.clone(), authority.to_string(), identity.clone());
+        let tasks = ctx.shared.clone();
+        tasks.tasks.spawn(async move { stream(request, &authority, &ctx, identity).await });
+    }
+}
+
+/// The request body on its way from the client's stream to the upstream client and into
+/// the session. Taking a piece off the stream is what gives the client window for more:
+/// one piece waits here, a few in the channel, the rest with the client.
+struct Upload {
+    recv: RecvBody,
+    tx: Option<mpsc::Sender<io::Result<Bytes>>>,
+    pending: Option<io::Result<Bytes>>,
+    /// The client's stream failed (or was reset) while its body was being read.
+    broken: bool,
+}
+
+impl Upload {
+    fn active(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// One step: read a piece, or hand the piece read on. Dropping the future loses nothing.
+    async fn step(&mut self, record: &mut ExchangeWriter) {
+        let Some(tx) = self.tx.clone() else { return std::future::pending().await };
+        if self.pending.is_some() {
+            match tx.reserve().await {
+                Ok(permit) => {
+                    if let Some(piece) = self.pending.take() {
+                        if piece.is_err() {
+                            self.tx = None;
+                        }
+                        permit.send(piece);
+                    }
+                }
+                Err(_) => self.tx = None,
+            }
+            return;
+        }
+        match self.recv.data().await {
+            Some(Ok(piece)) => {
+                let _ = record.request_body(&piece);
+                self.pending = Some(Ok(piece));
+            }
+            // The end of the body, and after it the trailers when there are any.
+            None => {
+                self.tx = None;
+                record.request_sent();
+                note_request_trailers(record, self.recv.trailers());
+            }
+            Some(Err(e)) => {
+                self.broken = true;
+                self.pending = Some(Err(e));
+            }
+        }
+    }
+}
+
+/// The fields of `headers` that can go to an HTTP/2 client. A name or value HTTP/2 cannot
+/// carry stays in the record and is left out here.
+fn for_client(headers: &[Header]) -> Vec<Header> {
+    headers
+        .iter()
+        .filter(|h| !is_hop_header(&h.name) && !h.name.starts_with(':'))
+        .map(|h| Header { name: h.name.to_ascii_lowercase(), value: h.value.clone() })
+        .filter(|h| field_ok(h.name.as_bytes(), &h.value))
+        .collect()
+}
+
+/// A short answer of the proxy's own. The stream ends with it.
+fn text_response(out: &mut Respond, status: u16, text: &str) {
+    let body = Bytes::from(format!("geist: {text}\n"));
+    let headers = vec![Header::new("content-type", b"text/plain; charset=utf-8"), Header::new("content-length", body.len().to_string().as_bytes())];
+    if out.send_head(status, headers, false).is_ok() {
+        let _ = out.send_data(body, true);
+    }
+}
+
+/// One stream: one request and its response.
+async fn stream(request: Request, authority: &str, ctx: &ConnCtx, identity: Option<Arc<ClientIdentity>>) {
+    let shared = &ctx.shared;
+    let Request { stream, headers: req_headers, body: recv, respond: mut out, .. } = request;
+    let pseudo = |name: &str| req_headers.iter().find(|h| h.name == name).map(|h| String::from_utf8_lossy(&h.value).into_owned());
+    let method = pseudo(":method").unwrap_or_default();
+    let scheme = pseudo(":scheme").unwrap_or_else(|| "https".to_string());
+    let named = pseudo(":authority").filter(|a| !a.is_empty());
+    let path = pseudo(":path").unwrap_or_else(|| "/".to_string());
+    let url = format!("{scheme}://{}{path}", named.as_deref().unwrap_or(authority));
+
+    let meta = ExchangeMeta {
+        client: ctx.client.clone(),
+        host: host_of(&url),
+        method: method.clone(),
+        url: url.clone(),
+        proto: HttpVersion::H2.as_str().to_string(),
+        upstream: shared.upstream.label().to_string(),
+        req_headers: req_headers.clone(),
+        req_headers_normalised: false,
+        req_head_raw: None,
+        conn: ctx.conn.as_ref().and_then(|conn| conn.number()),
+        stream: Some(stream),
+    };
+    let Ok(mut record) = shared.session.begin(meta) else {
+        out.reset(code::INTERNAL_ERROR);
+        return;
+    };
+
+    claim_identity(&mut record, identity.as_ref(), &url);
+    for note in ctx.notes.iter() {
+        record.note(note);
+    }
+    if let Some(note) = crate::upstream::not_forwarded_note(&req_headers, HttpVersion::H2) {
+        record.note(&note);
+    }
+
+    let (tx, body) = if recv.is_end_stream() {
+        (None, None)
+    } else {
+        let (tx, rx) = mpsc::channel(4);
+        (Some(tx), Some(channel_body(rx)))
+    };
+    let mut upload = Upload { recv, tx, pending: None, broken: false };
+    let connect_to = ctx.chosen_for(&url);
+    let url_for_note = connect_to.map(|_| url.clone());
+    record.upstream_called();
+    if !upload.active() {
+        record.request_sent();
+    }
+    let send = shared.upstream.send(UpstreamRequest {
+        method,
+        url,
+        version: HttpVersion::H2,
+        // The pseudo-headers are left out by the upstream client's side, not here.
+        headers: req_headers,
+        body,
+        allow_local: ctx.local_ok,
+        connect_to,
+        identity,
+    });
+    tokio::pin!(send);
+
+    let answer = loop {
+        tokio::select! {
+            answer = &mut send => break Some(answer),
+            _ = upload.step(&mut record), if upload.active() => {}
+            _ = out.cancelled() => break None,
+        }
+    };
+    let res = match answer {
+        Some(Ok(res)) => res,
+        // The client took the stream back, or its body broke off.
+        None => {
+            let _ = record.finish(Outcome::Incomplete);
+            return;
+        }
+        Some(Err(_)) if upload.broken => {
+            let _ = record.finish(Outcome::Incomplete);
+            return;
+        }
+        Some(Err(UpstreamError::LocalTarget(why))) => {
+            record.note("the proxy answered 403 Forbidden: the request was not sent anywhere");
+            text_response(&mut out, 403, &why);
+            let _ = record.finish(Outcome::Failed(why));
+            return;
+        }
+        Some(Err(e)) => {
+            let error = e.to_string();
+            record.note("the proxy answered 502 Bad Gateway: there is no response from the site");
+            text_response(&mut out, 502, &error);
+            let _ = record.finish(Outcome::Failed(error));
+            return;
+        }
+    };
+
+    if let Some(note) = url_for_note.and_then(|url| ctx.chosen_note(&url, res.remote_addr)) {
+        record.note(&note);
+    }
+    ctx.site_addr(&mut record, res.remote_addr);
+    record.response_head(res.status, res.headers.clone());
+    if let Some(why) = &res.reordered {
+        record.note(why);
+    }
+    if out.send_head(res.status, for_client(&res.headers), false).is_err() {
+        let _ = record.finish(Outcome::Incomplete);
+        return;
+    }
+
+    let res_trailers = res.trailers;
+    let mut body = res.body;
+    // `sending`: something is queued that the client's windows have not let out yet.
+    let (mut sending, mut body_done, mut ended) = (true, false, false);
+    let outcome = loop {
+        if !sending && ended {
+            break Outcome::Complete;
+        }
+        if !sending && body_done {
+            // The stream ends with the site's trailers when it sent some (gRPC's status).
+            let trailers = take_trailers(&res_trailers);
+            let fields = for_client(&trailers);
+            let queued = if fields.is_empty() { out.send_data(Bytes::new(), true) } else { out.send_trailers(fields) };
+            record.response_trailers(trailers);
+            if queued.is_err() {
+                break Outcome::Incomplete;
+            }
+            (sending, ended) = (true, true);
+        }
+        tokio::select! {
+            // As much as the client's windows allow, the rest when they open further.
+            written = out.sent(), if sending => match written {
+                Ok(()) => sending = false,
+                // The client reset the stream or its connection is gone.
+                Err(_) => break Outcome::Incomplete,
+            },
+            _ = out.cancelled(), if !sending => break Outcome::Incomplete,
+            // One piece at a time: a slow client slows the site down instead of filling memory.
+            piece = body.next(), if !sending && !body_done => match piece {
+                Some(Ok(piece)) => {
+                    let _ = record.response_body(&piece);
+                    if !piece.is_empty() {
+                        if out.send_data(piece, false).is_err() {
+                            break Outcome::Incomplete;
+                        }
+                        sending = true;
+                    }
+                }
+                Some(Err(e)) => {
+                    out.reset(code::INTERNAL_ERROR);
+                    break Outcome::Failed(format!("the response body broke off: {e}"));
+                }
+                None => {
+                    body_done = true;
+                    record.response_done();
+                }
+            },
+            _ = upload.step(&mut record), if upload.active() => {}
+        }
+    };
+    // A response that is whole does not make the exchange whole: the request may not be.
+    let mut outcome = outcome;
+    if outcome == Outcome::Complete && !upload.recv.is_end_stream() && upload.recv.is_received() {
+        // The client had sent all of it and the site answered without taking it all: what
+        // was still held here belongs in the record like the rest. Nothing is waited for.
+        while let Some(Ok(piece)) = upload.recv.data().await {
+            let _ = record.request_body(&piece);
+        }
+        if upload.recv.is_end_stream() {
+            note_request_trailers(&mut record, upload.recv.trailers());
+            record.note(
+                "the response ended before the request body had been passed on to the site in full: the site answered without waiting for it. \
+                 The request body recorded is all the client sent, which is more than the site took",
+            );
+        }
+    }
+    if outcome == Outcome::Complete && !upload.recv.is_end_stream() {
+        record.note(
+            "the response ended before the request body had been sent in full: the site answered without waiting for it. \
+             What is recorded of the request body is what had passed until then",
+        );
+        outcome = Outcome::Incomplete;
+    }
+    let _ = record.finish(outcome);
+}

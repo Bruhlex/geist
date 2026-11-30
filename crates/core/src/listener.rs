@@ -1,0 +1,876 @@
+//! The accept loops and HTTP/1 as a client speaks it to the proxy: absolute-form requests on
+//! the proxy port, and (after `CONNECT` or SOCKS5) origin-form requests inside a tunnel.
+//!
+//! One exchange is one loop that moves four things at once without holding any of them in
+//! memory: the request body from the client to the upstream client, the response head, the
+//! response body to the client, and both bodies into the session as they pass.
+
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::{Buf, Bytes, BytesMut};
+use futures_util::StreamExt;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+use crate::Probe;
+use crate::ca::Ca;
+use crate::connstore::{Closing, ConnRecord};
+use crate::http1::{self, BodyReader, Framing, HeadError, Header, RequestHead, ResponseHead};
+use crate::process::Process;
+use crate::session::{ExchangeMeta, ExchangeWriter, Outcome, Session};
+use crate::tls::AlpnCache;
+use crate::connstore::ClientFacts;
+use crate::h2srv::ClientH2;
+use crate::upstream::{BodyStream, ClientIdentity, HttpVersion, Upstream, UpstreamError, UpstreamRequest};
+
+/// A connection as the proxy handles it: any byte stream that can move between tasks.
+pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Io for T {}
+
+/// What every connection of a running proxy shares.
+pub(crate) struct Shared {
+    pub session: Arc<Session>,
+    pub upstream: Upstream,
+    pub ca: Ca,
+    pub passthrough: Vec<String>,
+    pub focus: Vec<String>,
+    pub probe: Probe,
+    /// The upstream side's own: it learns there what sites choose for mirrored hellos.
+    pub alpn: Arc<AlpnCache>,
+    /// The upstream proxy, for what the proxy dials itself: the ALPN probe and tunnels.
+    pub upstream_proxy: Option<String>,
+    /// Extra roots for what the proxy dials itself (an upgrade to a TLS site).
+    pub extra_roots_pem: Option<String>,
+    pub connect_timeout: Duration,
+    pub limits: crate::Limits,
+    pub local_targets: crate::LocalTargets,
+    /// One permit per client connection being served.
+    pub connections: Arc<tokio::sync::Semaphore>,
+    pub tasks: Tasks,
+    pub http_addr: SocketAddr,
+    pub socks_addr: Option<SocketAddr>,
+    pub control: Option<std::path::PathBuf>,
+    /// True once the proxy has stopped.
+    pub stopped: tokio::sync::watch::Sender<bool>,
+    pub stopping: tokio::sync::Mutex<()>,
+    /// The Data API server of this run, until the proxy stops.
+    pub api: Mutex<Option<crate::api::ApiServer>>,
+}
+
+/// One client connection.
+#[derive(Clone)]
+pub(crate) struct ConnCtx {
+    pub shared: Arc<Shared>,
+    /// The peer, `ip:port`.
+    pub client: String,
+    /// Who the peer is, asked at most once however many records the connection gets.
+    pub owner: Arc<Owner>,
+    /// Whether this client may be taken to loopback, link-local and unspecified addresses.
+    pub local_ok: bool,
+    /// Set inside a tunnel that was asked for by address while the ClientHello named the
+    /// site: the name, and the address the client chose for it.
+    pub chosen: Option<Arc<(String, SocketAddr)>>,
+    /// What every exchange on this connection must say about it (a failed ALPN probe).
+    pub notes: Arc<Vec<String>>,
+    /// The connection's record, once it has one: from the moment a tunnel's first bytes are
+    /// there, or the first request on the proxy port.
+    pub conn: Option<Arc<ConnRecord>>,
+    /// The identity this connection's requests go to sites with, once it is decided: for a
+    /// TLS client that speaks HTTP/1, when its handshake is done. (An HTTP/2 client's is
+    /// decided at its first request and kept by what serves it.)
+    pub identity: Option<Arc<ClientIdentity>>,
+}
+
+/// The two addresses of an accepted connection, and the process that has its other end
+/// ([`crate::process`]) once somebody has asked.
+pub(crate) struct Owner {
+    peer: SocketAddr,
+    /// The proxy's own address on this connection: what the client connected to. `None`
+    /// when the system would not say; then nobody is looked for.
+    local: Option<SocketAddr>,
+    found: tokio::sync::OnceCell<Option<Process>>,
+}
+
+impl Owner {
+    pub fn new(peer: SocketAddr, local: Option<SocketAddr>) -> Owner {
+        Owner { peer, local, found: tokio::sync::OnceCell::new() }
+    }
+}
+
+/// Decides the identity of a TLS client's connection from what its record holds — the
+/// ClientHello and, for HTTP/2, `h2` (what the client opened with, and its first stream's
+/// id) and its first request's User-Agent — and puts it on the record. `host` is the host
+/// the connection's requests go to (on HTTP/2: its first request's): a mirror is the
+/// client's hello only for the site that hello names.
+pub(crate) async fn identify(shared: &Shared, conn: &ConnRecord, h2: Option<(&ClientH2, u32)>, user_agent: Option<&str>, host: &str) -> Arc<ClientIdentity> {
+    let facts = conn.client_facts().map(|facts| match h2 {
+        Some((h2, _)) => ClientFacts { hello: facts.hello.clone(), h2: Some(h2.clone()) },
+        None => ClientFacts::clone(&facts),
+    });
+    let identity = shared.upstream.identity_for(facts.as_ref(), h2.map(|(_, stream)| stream), user_agent, host).await;
+    conn.identity(identity.kind(), identity.profile(), identity.why());
+    identity
+}
+
+/// Puts on an exchange's record what its request goes out as: only a request that goes out
+/// over TLS has an identity to speak of. It is the connection's, unless that is the mirror
+/// of a hello that names another site than `url` is for: then what stands in, and a note.
+pub(crate) fn claim_identity(record: &mut ExchangeWriter, identity: Option<&Arc<ClientIdentity>>, url: &str) {
+    let Some(identity) = identity.filter(|_| url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:"))) else { return };
+    record.identity(identity.for_url(url).label());
+    if let Some(note) = identity.elsewhere_note(url) {
+        record.note(&note);
+    }
+}
+
+impl ConnCtx {
+    /// Begins this connection's record ([`Session::connection`]) and has the client's
+    /// process looked for, beside the connection: the lookup runs on a thread for blocking
+    /// work, nothing here waits for it, and the record is told when the answer is there —
+    /// also when the connection has ended by then. A connection is looked up once: a second
+    /// record of it (requests on the proxy port, then a `CONNECT`) gets the same answer.
+    pub fn begin_record(&self, target: &str, via: &str) -> Arc<ConnRecord> {
+        let conn = self.shared.session.connection(&self.client, target, via);
+        let owner = self.owner.clone();
+        // A connection that is not recorded has nowhere to put the answer.
+        if let Some(local) = owner.local.filter(|_| conn.number().is_some() && crate::process::can_know(owner.peer)) {
+            conn.process_awaited();
+            let record = conn.clone();
+            // Among the proxy's tasks: a stop ends the waiting, and the record is then
+            // written without an answer instead of after the session has been let go of.
+            self.shared.tasks.spawn(async move {
+                let peer = owner.peer;
+                let lookup = || async move { tokio::task::spawn_blocking(move || crate::process::of_local_peer(peer, local)).await.ok().flatten() };
+                match owner.found.get_or_init(lookup).await {
+                    Some(process) => record.process(process),
+                    None => record.process_unknown(),
+                }
+            });
+        }
+        conn
+    }
+
+    /// The address the client chose for the host of `url`, when it chose one: requests for
+    /// that name and port go there, not to wherever the proxy would resolve the name.
+    pub fn chosen_for(&self, url: &str) -> Option<SocketAddr> {
+        let (name, addr) = &**self.chosen.as_ref()?;
+        let https = url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:"));
+        let (host, port) = crate::tls::url_target(url, if https { "https" } else { "http" })?;
+        (host.eq_ignore_ascii_case(name) && port == addr.port()).then_some(*addr)
+    }
+
+    /// Puts on an exchange's record where its request went: the address the upstream
+    /// connection leads to. Through an upstream proxy that is the proxy's, and where the
+    /// site is nobody here knows: nothing is recorded.
+    pub fn site_addr(&self, record: &mut ExchangeWriter, went_to: Option<SocketAddr>) {
+        if let Some(addr) = went_to.filter(|_| self.shared.upstream_proxy.is_none()) {
+            record.remote_addr(addr);
+        }
+    }
+
+    /// What the record must say when the client chose an address and the request did not
+    /// go there (`went_to` is where the upstream connection leads).
+    pub fn chosen_note(&self, url: &str, went_to: Option<SocketAddr>) -> Option<String> {
+        let chosen = self.chosen_for(url)?;
+        if went_to == Some(chosen) {
+            return None;
+        }
+        let name = &self.chosen.as_ref()?.0;
+        Some(match (&self.shared.upstream_proxy, went_to) {
+            (Some(_), _) => format!(
+                "client connected to {chosen} for {name}; the request went through the upstream proxy, which resolved \
+                 {name} itself: it may have reached another address"
+            ),
+            (None, Some(other)) => format!("client connected to {chosen} for {name}; the request went to {other}"),
+            (None, None) => format!("client connected to {chosen} for {name}; where the request went is not known"),
+        })
+    }
+}
+
+/// Every task of the proxy that serves clients, so that stopping can end them all. A task
+/// that is ended drops what it holds: an exchange in flight is thereby written incomplete.
+pub(crate) struct Tasks {
+    set: Mutex<JoinSet<()>>,
+    closed: AtomicBool,
+}
+
+impl Tasks {
+    pub fn new() -> Tasks {
+        Tasks { set: Mutex::new(JoinSet::new()), closed: AtomicBool::new(false) }
+    }
+
+    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut set = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        // Forget the ones that are done.
+        while set.try_join_next().is_some() {}
+        set.spawn(task);
+    }
+
+    /// Ends every task without waiting for them to be gone, for when nobody can wait.
+    pub fn abort(&self) {
+        let mut set = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        self.closed.store(true, Ordering::SeqCst);
+        set.abort_all();
+    }
+
+    /// Ends every task and waits until they are gone. Nothing can be spawned afterwards.
+    pub async fn shutdown(&self) {
+        let mut set = {
+            let mut guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+            self.closed.store(true, Ordering::SeqCst);
+            std::mem::take(&mut *guard)
+        };
+        set.shutdown().await;
+    }
+}
+
+/// A stream with bytes put back in front of it: what was read while deciding what the
+/// connection is, or past the end of a `CONNECT` head.
+pub(crate) struct Rewind<IO> {
+    prefix: Bytes,
+    io: IO,
+}
+
+impl<IO> Rewind<IO> {
+    pub fn new(io: IO, prefix: Bytes) -> Rewind<IO> {
+        Rewind { prefix, io }
+    }
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for Rewind<IO> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let n = self.prefix.len().min(buf.remaining());
+            buf.put_slice(&self.prefix.split_to(n));
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for Rewind<IO> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// Accepts clients of both ports until the task is ended. One task for the two, so that
+/// the cap on connections is one count: a place among the connections served is taken
+/// first, and beyond the cap a client waits in the listen queue instead of being accepted
+/// and then left alone.
+pub(crate) fn spawn_listeners(http: TcpListener, socks: Option<TcpListener>, shared: Arc<Shared>) {
+    let accept = shared.clone();
+    shared.tasks.spawn(async move {
+        loop {
+            let Ok(place) = accept.connections.clone().acquire_owned().await else { return };
+            let accepted = tokio::select! {
+                accepted = http.accept() => accepted.map(|(tcp, peer)| (tcp, peer, false)),
+                accepted = async {
+                    match &socks {
+                        Some(socks) => socks.accept().await,
+                        None => std::future::pending().await,
+                    }
+                } => accepted.map(|(tcp, peer)| (tcp, peer, true)),
+            };
+            let (mut tcp, peer, is_socks) = match accepted {
+                Ok(accepted) => accepted,
+                // Out of file descriptors, most likely: wait for some to come back.
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let _ = tcp.set_nodelay(true);
+            let ctx = ConnCtx {
+                shared: accept.clone(),
+                client: peer.to_string(),
+                owner: Arc::new(Owner::new(peer, tcp.local_addr().ok())),
+                local_ok: crate::tls::local_targets_allowed(accept.local_targets, peer.ip()),
+                chosen: None,
+                notes: Arc::default(),
+                conn: None,
+                identity: None,
+            };
+            accept.tasks.spawn(async move {
+                let _place = place;
+                if is_socks {
+                    // A client that stops in the middle of the handshake is let go of.
+                    let handshake = tokio::time::timeout(ctx.shared.limits.handshake, crate::socks5::handshake(&mut tcp)).await;
+                    if let Ok(Ok((host, port))) = handshake {
+                        crate::tls::after_connect(tcp, &host, port, "socks5", &ctx).await;
+                    }
+                } else if let Some(connect) = serve_http1(tcp, "http", None, &ctx).await {
+                    proxy_connect(connect, &ctx).await;
+                }
+            });
+        }
+    });
+}
+
+/// Answers a `CONNECT` and hands the tunnel on.
+async fn proxy_connect<IO: Io>(connect: ConnectRequest<IO>, ctx: &ConnCtx) {
+    let ConnectRequest { head, mut io } = connect;
+    let Some((host, port)) = split_host_port(&head.target) else {
+        let reason = format!("CONNECT target {:?} is not host:port", head.target);
+        record_rejected(ctx, &head.method, &head.target, head.headers, &head.raw, &reason);
+        let _ = io.write_all(&simple_response(400, "Bad Request", &reason, true)).await;
+        let _ = io.shutdown().await;
+        return;
+    };
+    if io.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.is_err() || io.flush().await.is_err() {
+        return;
+    }
+    crate::tls::after_connect(io, &host, port, "connect", ctx).await;
+}
+
+/// `host:port` or `[v6]:port` taken apart; the host without brackets.
+pub(crate) fn split_host_port(target: &str) -> Option<(String, u16)> {
+    let (host, port) = target.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    (!host.is_empty() && !host.contains(['/', '@', ' '])).then(|| (host.to_string(), port))
+}
+
+/// The authority of a URL for `host` and `port`: brackets around IPv6, the scheme's own
+/// port left out.
+pub(crate) fn authority_for(scheme: &str, host: &str, port: u16) -> String {
+    let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
+    let default = if scheme == "https" { 443 } else { 80 };
+    if port == default { host } else { format!("{host}:{port}") }
+}
+
+/// The host of an absolute URL, without user, brackets and port.
+pub(crate) fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or_default().to_string();
+    }
+    authority.split(':').next().unwrap_or_default().to_string()
+}
+
+/// A short answer of the proxy's own.
+pub(crate) fn simple_response(status: u16, reason: &str, text: &str, close: bool) -> Vec<u8> {
+    let body = format!("geist: {text}\n");
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\n",
+        body.len()
+    );
+    if close {
+        head.push_str("connection: close\r\n");
+    }
+    head.push_str("\r\n");
+    head.push_str(&body);
+    head.into_bytes()
+}
+
+/// Records a request the proxy refused itself, as a failed exchange.
+pub(crate) fn record_rejected(ctx: &ConnCtx, method: &str, url: &str, headers: Vec<Header>, head_raw: &[u8], error: &str) {
+    let meta = ExchangeMeta {
+        client: ctx.client.clone(),
+        host: host_of(url),
+        method: method.to_string(),
+        url: url.to_string(),
+        proto: "HTTP/1.1".to_string(),
+        upstream: ctx.shared.upstream.label().to_string(),
+        req_headers: headers,
+        req_headers_normalised: false,
+        req_head_raw: Some(head_raw.to_vec()),
+        conn: ctx.conn.as_ref().and_then(|conn| conn.number()),
+        stream: None,
+    };
+    if let Ok(writer) = ctx.shared.session.begin(meta) {
+        let _ = writer.finish(Outcome::Failed(error.to_string()));
+    }
+}
+
+/// A `CONNECT` read on the proxy port, with the connection it came on.
+pub(crate) struct ConnectRequest<IO> {
+    pub head: RequestHead,
+    pub io: Rewind<IO>,
+}
+
+enum Next {
+    KeepAlive,
+    Close,
+}
+
+/// The context with the connection's record in it. A tunnel has its record before anything
+/// is served in it. On the proxy port the record begins here, with the first request that
+/// is not a `CONNECT` (a connection that only asks for a tunnel is that tunnel's record,
+/// and one that never says anything is none): `own` keeps it, and ends it when the serving
+/// ends.
+fn recorded<'a>(ctx: &'a ConnCtx, own: &'a mut Option<(ConnCtx, Closing)>) -> &'a ConnCtx {
+    if ctx.conn.is_some() {
+        return ctx;
+    }
+    let (ctx, _) = own.get_or_insert_with(|| {
+        let conn = ctx.begin_record("", "plain");
+        let closing = conn.closing();
+        (ConnCtx { conn: Some(conn), ..ctx.clone() }, closing)
+    });
+    ctx
+}
+
+/// Serves HTTP/1 requests one after another until the client closes or a message ends the
+/// connection. `authority` is the tunnel's target (`host[:port]`, as a URL carries it) when
+/// the requests are in origin form; without one, on the proxy port, they must be in
+/// absolute form. A `CONNECT` on the proxy port is returned to the caller unanswered.
+pub(crate) async fn serve_http1<IO: Io>(io: IO, scheme: &str, authority: Option<&str>, ctx: &ConnCtx) -> Option<ConnectRequest<IO>> {
+    let (r, mut w) = tokio::io::split(io);
+    let mut r = BufReader::new(r);
+    // What was read of a head that is then refused: the only record of what came.
+    let mut seen = Vec::new();
+    let limits = ctx.shared.limits;
+    let mut own = None;
+    loop {
+        // Idle: before the first request and between requests. Nothing is taken from the
+        // connection here, so nothing is lost when the wait is given up.
+        match tokio::time::timeout(limits.idle, r.fill_buf()).await {
+            Ok(Ok(buf)) if !buf.is_empty() => {}
+            // Closed, failed, or silent for too long: not an exchange.
+            _ => break,
+        }
+        let head = match tokio::time::timeout(limits.head, http1::read_request_head_keeping(&mut r, &mut seen)).await {
+            Ok(Ok(head)) => head,
+            Ok(Err(HeadError::Closed)) => break,
+            // A head that was begun and not finished in time.
+            Err(_) => {
+                seen.truncate(http1::MAX_HEAD);
+                let reason = format!("the request head was not complete after {} s", limits.head.as_secs_f32());
+                record_rejected(recorded(ctx, &mut own), "-", "-", Vec::new(), &seen, &format!("{reason}; the proxy answered 408"));
+                let _ = w.write_all(&simple_response(408, "Request Timeout", &reason, true)).await;
+                break;
+            }
+            Ok(Err(e)) => {
+                let reason = e.to_string();
+                record_rejected(recorded(ctx, &mut own), "-", "-", Vec::new(), &seen, &format!("{reason}; the proxy answered 400"));
+                let _ = w.write_all(&simple_response(400, "Bad Request", &reason, true)).await;
+                break;
+            }
+        };
+        if authority.is_none() && head.method.eq_ignore_ascii_case("CONNECT") {
+            let buffered = Bytes::copy_from_slice(r.buffer());
+            let io = r.into_inner().unsplit(w);
+            return Some(ConnectRequest { head, io: Rewind::new(io, buffered) });
+        }
+        let ctx = recorded(ctx, &mut own);
+        if crate::tls::is_upgrade(&head) {
+            let buffered = Bytes::copy_from_slice(r.buffer());
+            let io = Rewind::new(r.into_inner().unsplit(w), buffered);
+            crate::tls::tunnel_upgrade(io, head, scheme, authority, ctx).await;
+            return None;
+        }
+        match exchange(&mut r, &mut w, head, scheme, authority, ctx).await {
+            Next::KeepAlive => {}
+            Next::Close => break,
+        }
+    }
+    let _ = w.shutdown().await;
+    None
+}
+
+/// The absolute URL a request is for, or why it cannot be served here.
+pub(crate) fn request_url(head: &RequestHead, scheme: &str, authority: Option<&str>) -> Result<String, String> {
+    let target = head.target.as_str();
+    let lower = target.get(..8).unwrap_or(target).to_ascii_lowercase();
+    match authority {
+        None if lower.starts_with("http://") => Ok(target.to_string()),
+        None if target.starts_with('/') => {
+            Err("origin-form request on the proxy port: this is a proxy, ask it for an absolute URL".to_string())
+        }
+        None => Err(format!("request target {target:?} is not an http:// URL")),
+        Some(_) if lower.starts_with("http://") || lower.starts_with("https://") => Ok(target.to_string()),
+        Some(authority) if target.starts_with('/') => Ok(format!("{scheme}://{authority}{target}")),
+        Some(_) => Err(format!("request target {target:?} is neither a path nor a URL")),
+    }
+}
+
+/// Whether `name`'s values, read as a comma separated list, contain `token`.
+pub(crate) fn has_token(headers: &[Header], name: &str, token: &str) -> bool {
+    headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case(name))
+        .flat_map(|h| h.value.split(|b| *b == b','))
+        .any(|t| t.trim_ascii().eq_ignore_ascii_case(token.as_bytes()))
+}
+
+/// The request body on its way from the client's connection into the channel the upstream
+/// client reads from, and into the session.
+struct Upload<R> {
+    body: BodyReader<R>,
+    tx: Option<mpsc::Sender<io::Result<Bytes>>>,
+    pending: Option<io::Result<Bytes>>,
+    /// The client's side failed while its body was being read.
+    broken: bool,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> Upload<R> {
+    fn active(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// One step: read a piece, or hand the piece read on; once the body is through, watch
+    /// the connection instead. Returns true when the client has gone away while nothing
+    /// more was expected of it. Dropping the future loses nothing.
+    async fn step(&mut self, record: &mut ExchangeWriter) -> bool {
+        // A handle of its own, so that `self.tx` can be let go of below.
+        let Some(tx) = self.tx.clone() else {
+            self.body.peer_closed().await;
+            return true;
+        };
+        self.forward(tx, record).await;
+        false
+    }
+
+    async fn forward(&mut self, tx: mpsc::Sender<io::Result<Bytes>>, record: &mut ExchangeWriter) {
+        if self.pending.is_some() {
+            match tx.reserve().await {
+                Ok(permit) => {
+                    if let Some(piece) = self.pending.take() {
+                        let last = piece.is_err();
+                        permit.send(piece);
+                        if last {
+                            self.tx = None;
+                        }
+                    }
+                }
+                // The upstream client let go of the body: it answered early, or failed.
+                Err(_) => self.tx = None,
+            }
+            return;
+        }
+        match self.body.chunk().await {
+            Ok(Some(piece)) => {
+                let _ = record.request_body(&piece);
+                self.pending = Some(Ok(piece));
+            }
+            // Dropping the sender is the end of the stream.
+            Ok(None) => {
+                self.tx = None;
+                record.request_sent();
+                note_request_trailers(record, self.body.take_trailers());
+            }
+            Err(e) => {
+                self.broken = true;
+                self.pending = Some(Err(e));
+            }
+        }
+    }
+}
+
+/// Puts a request's trailers on record, and that they went no further: the upstream client
+/// is handed the body as a stream of bytes, which has no place for them.
+pub(crate) fn note_request_trailers(record: &mut ExchangeWriter, trailers: Vec<Header>) {
+    if trailers.is_empty() {
+        return;
+    }
+    let names: Vec<&str> = trailers.iter().map(|h| h.name.as_str()).collect();
+    record.note(&format!("the request trailers ({}) are recorded but were not sent on to the site", names.join(", ")));
+    record.request_trailers(trailers);
+}
+
+/// The fields a response ended with, taken out of the slot the upstream client filled.
+pub(crate) fn take_trailers(slot: &crate::upstream::Trailers) -> Vec<Header> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()
+}
+
+/// A channel's receiving end as the body stream the upstream client reads.
+pub(crate) fn channel_body(rx: mpsc::Receiver<io::Result<Bytes>>) -> BodyStream {
+    Box::pin(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|piece| (piece, rx)) }))
+}
+
+/// Response headers that belong to the hop between the site and the upstream client.
+pub(crate) fn is_hop_header(name: &str) -> bool {
+    ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"].iter().any(|hop| name.eq_ignore_ascii_case(hop))
+}
+
+pub(crate) fn reason_phrase(status: u16) -> &'static str {
+    http::StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason()).unwrap_or("Unknown")
+}
+
+/// One request and its response.
+async fn exchange<R, W>(
+    r: &mut BufReader<R>,
+    w: &mut W,
+    head: RequestHead,
+    scheme: &str,
+    authority: Option<&str>,
+    ctx: &ConnCtx,
+) -> Next
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let url = match request_url(&head, scheme, authority) {
+        Ok(url) => url,
+        Err(reason) => {
+            record_rejected(ctx, &head.method, &head.target, head.headers, &head.raw, &format!("{reason}; the proxy answered 400"));
+            let _ = w.write_all(&simple_response(400, "Bad Request", &reason, true)).await;
+            return Next::Close;
+        }
+    };
+    let shared = &ctx.shared;
+    let framing = http1::request_framing(&head);
+    let has_body = !matches!(framing, Framing::None | Framing::Length(0));
+    let keep_alive = if head.version == 0 {
+        has_token(&head.headers, "connection", "keep-alive") || has_token(&head.headers, "proxy-connection", "keep-alive")
+    } else {
+        !has_token(&head.headers, "connection", "close") && !has_token(&head.headers, "proxy-connection", "close")
+    };
+
+    let meta = ExchangeMeta {
+        client: ctx.client.clone(),
+        host: host_of(&url),
+        method: head.method.clone(),
+        url: url.clone(),
+        proto: format!("HTTP/1.{}", head.version),
+        upstream: shared.upstream.label().to_string(),
+        req_headers: head.headers.clone(),
+        req_headers_normalised: false,
+        req_head_raw: Some(head.raw.clone()),
+        conn: ctx.conn.as_ref().and_then(|conn| conn.number()),
+        stream: None,
+    };
+    let mut record = match shared.session.begin(meta) {
+        Ok(record) => record,
+        Err(e) => {
+            let _ = w.write_all(&simple_response(500, "Internal Server Error", &format!("session: {e}"), true)).await;
+            return Next::Close;
+        }
+    };
+    claim_identity(&mut record, ctx.identity.as_ref(), &url);
+    for note in ctx.notes.iter().cloned().chain(http1::spelling_notes(&head)) {
+        record.note(&note);
+    }
+    if let Some(note) = crate::upstream::not_forwarded_note(&head.headers, HttpVersion::H1) {
+        record.note(&note);
+    }
+    if head.version == 0 {
+        record.note("the client spoke HTTP/1.0; the request went to the site as HTTP/1.1, which is all the upstream client speaks of HTTP/1");
+    }
+
+    if has_body && has_token(&head.headers, "expect", "100-continue") {
+        record.note("the proxy answered `Expect: 100-continue` itself with `100 Continue`; the header was forwarded as sent");
+        if w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() || w.flush().await.is_err() {
+            let _ = record.finish(Outcome::Incomplete);
+            return Next::Close;
+        }
+    }
+    if matches!(framing, Framing::Chunked) {
+        record.note(
+            "the request body arrived chunked; the upstream client sent it on with its own `transfer-encoding: chunked` \
+             line (lower case, after the client's headers)",
+        );
+    }
+
+    let (tx, body) = if has_body {
+        let (tx, rx) = mpsc::channel(4);
+        (Some(tx), Some(channel_body(rx)))
+    } else {
+        (None, None)
+    };
+    let connect_to = ctx.chosen_for(&url);
+    let url_for_note = connect_to.map(|_| url.clone());
+    let mut upload = Upload { body: BodyReader::new(&mut *r, framing), tx, pending: None, broken: false };
+    record.upstream_called();
+    if !has_body {
+        record.request_sent();
+    }
+    let send = shared.upstream.send(UpstreamRequest {
+        method: head.method.clone(),
+        url,
+        version: HttpVersion::H1,
+        headers: head.headers.clone(),
+        body,
+        allow_local: ctx.local_ok,
+        connect_to,
+        identity: ctx.identity.clone(),
+    });
+    tokio::pin!(send);
+
+    // Nobody else reads the client's connection while the site is awaited: without the
+    // watch in `step` a client that gave up on a silent site would never be let go of.
+    let answer = loop {
+        tokio::select! {
+            answer = &mut send => break Some(answer),
+            gone = upload.step(&mut record) => if gone { break None },
+        }
+    };
+    let res = match answer {
+        Some(Ok(res)) => res,
+        // The client hung up before the site answered. Dropping `send` ends the request to
+        // the site as well.
+        None => {
+            record.note("the client closed its connection before the site answered; the request to the site was dropped");
+            let _ = record.finish(Outcome::Incomplete);
+            return Next::Close;
+        }
+        // The client went away in the middle of its own request.
+        Some(Err(_)) if upload.broken => {
+            let _ = record.finish(Outcome::Incomplete);
+            return Next::Close;
+        }
+        // Not a failure of the site: the proxy will not take this client there.
+        Some(Err(UpstreamError::LocalTarget(why))) => {
+            record.note("the proxy answered 403 Forbidden: the request was not sent anywhere");
+            let _ = w.write_all(&simple_response(403, "Forbidden", &why, true)).await;
+            let _ = w.flush().await;
+            let _ = record.finish(Outcome::Failed(why));
+            return Next::Close;
+        }
+        Some(Err(e)) => {
+            let error = e.to_string();
+            record.note("the proxy answered 502 Bad Gateway: there is no response from the site");
+            let _ = w.write_all(&simple_response(502, "Bad Gateway", &error, true)).await;
+            let _ = w.flush().await;
+            let _ = record.finish(Outcome::Failed(error));
+            return Next::Close;
+        }
+    };
+
+    if let Some(note) = url_for_note.and_then(|url| ctx.chosen_note(&url, res.remote_addr)) {
+        record.note(&note);
+    }
+    ctx.site_addr(&mut record, res.remote_addr);
+    record.response_head(res.status, res.headers.clone());
+    if let Some(why) = &res.reordered {
+        record.note(why);
+    }
+
+    // The head for the client: the site's status and headers, the framing declared anew.
+    let bodiless =
+        head.method.eq_ignore_ascii_case("HEAD") || (100..200).contains(&res.status) || res.status == 204 || res.status == 304;
+    let length = http1::header(&res.headers, "content-length")
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let mut headers: Vec<Header> = res.headers.iter().filter(|h| !is_hop_header(&h.name)).cloned().collect();
+    let mut keep_alive = keep_alive;
+    let mut chunked = false;
+    if !bodiless && length.is_none() {
+        headers.retain(|h| !h.name.eq_ignore_ascii_case("content-length"));
+        if head.version >= 1 {
+            chunked = true;
+            headers.push(Header::new("transfer-encoding", b"chunked"));
+        } else {
+            // HTTP/1.0 knows no chunks: the body ends where the connection does.
+            keep_alive = false;
+        }
+    }
+    if !keep_alive {
+        headers.push(Header::new("connection", b"close"));
+    }
+    let client_head = ResponseHead { status: res.status, reason: reason_phrase(res.status).to_string(), version: 1, headers };
+
+    let mut out = BytesMut::from(&http1::write_response_head(&client_head)[..]);
+    let res_trailers = res.trailers;
+    let mut body = res.body;
+    let mut body_done = bodiless;
+    if bodiless {
+        record.response_done();
+    }
+    let mut need_flush = false;
+    let mut received: u64 = 0;
+    let outcome = loop {
+        if out.is_empty() && body_done && !need_flush {
+            break Outcome::Complete;
+        }
+        tokio::select! {
+            // Write what is waiting; once it is all out, flush.
+            written = async {
+                if out.is_empty() { w.flush().await.map(|()| None) } else { w.write(&out).await.map(Some) }
+            }, if !out.is_empty() || need_flush => match written {
+                Ok(Some(n)) if n > 0 => {
+                    out.advance(n);
+                    need_flush = true;
+                }
+                Ok(None) => need_flush = false,
+                // The client is gone. What was recorded is what the site sent so far.
+                _ => break Outcome::Incomplete,
+            },
+            // One piece at a time: a slow client slows the site down instead of filling memory.
+            piece = body.next(), if out.is_empty() && !body_done => match piece {
+                Some(Ok(piece)) => {
+                    let _ = record.response_body(&piece);
+                    received += piece.len() as u64;
+                    if chunked {
+                        out.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+                        out.extend_from_slice(&piece);
+                        out.extend_from_slice(b"\r\n");
+                    } else {
+                        out.extend_from_slice(&piece);
+                    }
+                }
+                Some(Err(e)) => break Outcome::Failed(format!("the response body broke off after {received} bytes: {e}")),
+                None => {
+                    body_done = true;
+                    record.response_done();
+                    let trailers = take_trailers(&res_trailers);
+                    if chunked {
+                        // The last chunk, then the trailers, then the blank line.
+                        out.extend_from_slice(b"0\r\n");
+                        for h in &trailers {
+                            out.extend_from_slice(h.name.as_bytes());
+                            out.extend_from_slice(b": ");
+                            out.extend_from_slice(&h.value);
+                            out.extend_from_slice(b"\r\n");
+                        }
+                        out.extend_from_slice(b"\r\n");
+                    } else if !trailers.is_empty() {
+                        record.note(
+                            "the response trailers are recorded but could not be sent to the client: its response was not \
+                             chunked, and only a chunked HTTP/1 message can end with trailers",
+                        );
+                    }
+                    record.response_trailers(trailers);
+                    if !chunked && let Some(length) = length && received != length {
+                        break Outcome::Failed(format!("the response body ended after {received} of {length} bytes"));
+                    }
+                }
+            },
+            // Gone while the site is slow with the body: the write above would only notice
+            // with the next piece.
+            gone = upload.step(&mut record) => if gone { break Outcome::Incomplete },
+        }
+    };
+
+    // A response that is whole does not make the exchange whole: the request may not be.
+    let mut outcome = outcome;
+    if outcome == Outcome::Complete && !upload.body.is_done() {
+        record.note(
+            "the response ended before the request body had been sent in full: the site answered without waiting for it. \
+             What is recorded of the request body is what had passed until then",
+        );
+        outcome = Outcome::Incomplete;
+    }
+    // A request body the site never finished reading is still on the connection.
+    let reusable = keep_alive && outcome == Outcome::Complete && !upload.active() && upload.body.is_done();
+    let _ = record.finish(outcome);
+    if reusable { Next::KeepAlive } else { Next::Close }
+}
+
+/// Binds a listener, saying which address failed when it does.
+pub(crate) async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
+    TcpListener::bind(addr).await.map_err(|e| io::Error::new(e.kind(), format!("cannot listen on {addr}: {e}")))
+}
