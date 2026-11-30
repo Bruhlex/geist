@@ -204,6 +204,57 @@ the Request and Response tabs.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Scenes `proxy-rules-bar`, `proxy-block-list`, `proxy-rewrite-editor`, `proxy-breakpoint`, `proxy-compose`, `proxy-original-changed` rendered and looked at; workspace tests green, build 0 warnings.
 
+### Task 7: The Compose tab (a request workbench in the window)
+
+Asked for by the user on 2026-11-30: "so eine Art Postman/Insomnia … ein Tab wo man
+Requests replayen kann oder selbst aufbauen kann … direkt replayen von der Aufnahme".
+**Order:** Task 5 (repeat and compose in the core) and this task are built first, before
+Tasks 1–4 and 6; `compose_goes_through_the_rules` moves to Task 1. The compose editor of
+Task 6 is this tab; Task 6 keeps only "Repeat…" options and the rule and breakpoint parts.
+
+**Files:**
+- Create: `crates/window/src/compose/{mod,draft,store,curl,view}.rs`, tests beside them
+- Modify: `crates/window/src/{window,list,detail,menu,demo}.rs`, `crates/core/src/control.rs` only if a reply field is missing, `README.md`
+
+**Interfaces (produced, no Rune types in `draft`, `store`, `curl`):**
+- `pub struct Draft { pub id: u64, pub name: String, pub method: String, pub url: String, pub params: Vec<Field>, pub headers: Vec<Field>, pub body: Body, pub proto: Option<String>, pub identity: Identity, pub from_seq: Option<u64> }`, `pub struct Field { pub on: bool, pub name: String, pub value: String }`, `pub enum Body { None, Text(String), Form(Vec<Field>), File(PathBuf), Bytes(Vec<u8>) }`, `pub enum Identity { AsRecorded, MirrorOf(u64), Profile(String), Plain }`.
+- `Draft::from_entry(raw: &RawExchange, body: &[u8]) -> Draft` — method, URL, every header in the recorded order and casing (pseudo-headers folded into method/URL/authority), body as text when it is text, else bytes; `identity: AsRecorded`.
+- `Draft::to_request(&self) -> Result<ComposeRequest, String>` — params written back into the URL in order, switched-off fields left out, `content-length` set from the body unless the user typed one, nothing else added or reordered.
+- `curl::parse(command: &str) -> Result<Draft, String>` (`-X`, `-H`, `-d/--data*`, `--data-urlencode`, `-u`, `-b`, `-A`, `-e`, `--compressed`, `--http1.1/--http2`, `-k` ignored, quoting as a POSIX shell) and `curl::render(d: &Draft) -> String`.
+- `store::Saved { pub folders: Vec<Folder> }`, `Folder { pub name: String, pub drafts: Vec<Draft> }`, kept in `<config dir>/compose.json` (`load`, `save` by temp file and rename; a corrupt file is set aside as `compose.json.broken`); `store::History` — the last 200 sent drafts with the seq and session directory of the exchange they made, in `<config dir>/compose-history.json`.
+
+**The tab.** The window gets two top-level tabs, `Traffic` and `Compose`. Compose has
+three columns: left, saved requests in folders and the history (search field, rename,
+duplicate, delete, drag into a folder is not needed — a "Move to…" menu); middle, the
+editor: method picker and URL in one line with **Send** (`mod+enter`), then
+`Params | Headers | Body | Identity` — params and headers as ordered rows with a
+checkbox, name and value (rows can be moved up and down; order is what is sent), body as
+`None | Text | JSON | Form | File` with a "Format JSON" button, identity as
+`As recorded | Mirror of connection N | Profile … | Plain` and the HTTP version; right,
+the answer of the last send: status, time, size, the identity that really went out, and
+the same Request/Response/Cookies/Timing viewers the Traffic detail pane uses (the code is
+shared, not copied). Every send is an ordinary recorded exchange (`client: "compose"`,
+or `"repeat"` with `repeat_of`), so it also appears in Traffic; "Show in Traffic" jumps
+there. Several drafts can be open as sub-tabs; an unsaved draft survives a restart.
+
+**From the recording:** in Traffic, a row's context menu, the detail pane's toolbar and
+keys offer **Repeat** (`mod+r`: sends it again at once, exactly as recorded, selects the
+new entry), **Edit in Compose** (`mod+e`: opens a draft made by `Draft::from_entry`),
+**Repeat…** (count, concurrency, delay). In Compose, "Paste cURL" makes a draft from the
+clipboard and "Copy as cURL" renders one. With several rows selected, Repeat sends them
+in their recorded order.
+
+Without a running proxy (a closed session opened read-only) Send starts the window's own
+proxy first, as the plan for stage 3 lets the window do, and says so.
+
+- [ ] **Step 1: Failing tests**: `a_draft_from_an_entry_sends_back_the_same_head` (`from_entry` then `to_request` equals the recorded request: method, URL, headers in order and casing, body bytes), `switched_off_fields_are_left_out_and_order_is_kept`, `params_and_url_stay_in_step` (editing either updates the other; duplicates and empty values survive; an unparsable URL keeps the text), `content_length_follows_the_body_unless_typed`, `curl_parse_handles_quoting_and_the_common_flags` (table), `curl_render_then_parse_round_trips`, `a_binary_body_survives_untouched`, `saved_requests_round_trip_and_a_corrupt_file_is_set_aside`, `history_keeps_the_last_200`; with a test proxy and a local site: `send_makes_a_recorded_exchange_and_the_tab_shows_its_answer`, `repeat_from_traffic_selects_the_new_entry`, `repeat_of_several_rows_keeps_their_order`, `a_send_that_fails_shows_the_proxys_error_in_the_answer_pane`.
+- [ ] **Step 2:** Run — Expected: FAIL.
+- [ ] **Step 3:** Implement the model parts, then the view.
+- [ ] **Step 4:** Scenes `proxy-compose-empty`, `proxy-compose-draft`, `proxy-compose-headers`, `proxy-compose-body-json`, `proxy-compose-answer`, `proxy-compose-saved`, `proxy-traffic-repeat-menu` rendered and looked at; workspace tests green, build 0 warnings; README section "Compose".
+
+Not in this task: environments and `{{variables}}`, pre-request scripts, OAuth helpers,
+collection import from Postman or Insomnia files.
+
 ## Not in this stage
 
 Throttling and DNS spoofing (stage 7); rules for WebSocket messages; scripting.
