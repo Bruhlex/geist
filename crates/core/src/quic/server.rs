@@ -214,6 +214,7 @@ async fn serve(side: Arc<QuicSide>, shared: Arc<Shared>, incoming: quinn::Incomi
         peer,
         asked,
         throttle: Arc::default(),
+        reverse: None,
     };
     let authority = crate::listener::authority_for("https", &site, if tunnel { local.port() } else { 443 });
     let stopped = Stopped::default();
@@ -285,7 +286,7 @@ async fn request(resolver: h3::server::RequestResolver<Conn, Bytes>, ctx: &ConnC
             let user_agent = head.headers().get("user-agent").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
             let named = head.uri().authority().map(|a| a.as_str().to_string()).unwrap_or_else(|| authority.to_string());
             let host = host_of(&format!("https://{named}/"));
-            let identity = identify(&ctx.shared, record, None, user_agent.as_deref(), &host).await;
+            let identity = identify(&ctx, record, None, user_agent.as_deref(), &host).await;
             record.described();
             Some(identity)
         })

@@ -90,6 +90,8 @@ fn with_own_proxy(tmp: &tempfile::TempDir) -> (WinState, PathBuf) {
             quic: geist_core::QuicConfig::default(),
             auto_save: Default::default(),
             mirror: None,
+            reverse: Vec::new(),
+            forward: Vec::new(),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;

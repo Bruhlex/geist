@@ -24,6 +24,7 @@ pub mod quic;
 pub mod render;
 pub mod replay;
 pub mod replica;
+pub mod reverse;
 pub mod rules;
 pub mod session;
 mod socks5;
@@ -170,6 +171,12 @@ pub struct Config {
     /// `--mirror DIR`: every file of the session written into `DIR/<session name>` as well
     /// ([`replica`]). `None` for none.
     pub mirror: Option<replica::Mirror>,
+    /// Reverse proxies (`--reverse LISTEN=TARGET`): listeners whose every request goes to one
+    /// target ([`reverse`]).
+    pub reverse: Vec<reverse::Reverse>,
+    /// Port forwards (`--forward LISTEN=HOST:PORT`): listeners whose connections are passed
+    /// through to one destination, unread ([`reverse`]).
+    pub forward: Vec<reverse::Forward>,
 }
 
 /// Where the proxy reads QUIC, and how the HTTP/3 requests it reads there go on.
@@ -270,6 +277,9 @@ impl Proxy {
             }
         }
         let upstream = Upstream::new(&cfg.upstream).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        // The `dns` rules, for every path that resolves a name: from the start, so that what
+        // the reverse proxies and forwards are sent to is judged by them as well.
+        upstream.resolver().set(active.dns().to_vec());
         // A CA that is there is loaded now (one that cannot be used is a reason not to
         // start); one that is not is made last, when nothing else can fail any more: a start
         // that fails leaves no CA behind for a proxy that never ran.
@@ -281,6 +291,17 @@ impl Proxy {
             None => None,
         };
         let socks_addr = socks.as_ref().map(|l| l.local_addr()).transpose()?;
+        // The reverse proxies and port forwards, each on its own port.
+        let mut reverse_listeners = Vec::new();
+        for spec in &cfg.reverse {
+            let listener = listener::bind(spec.listen).await?;
+            reverse_listeners.push((Arc::new(reverse::Listening { addr: listener.local_addr()?, spec: spec.clone() }), listener));
+        }
+        let mut forward_listeners = Vec::new();
+        for spec in &cfg.forward {
+            let listener = listener::bind(spec.listen).await?;
+            forward_listeners.push((Arc::new(reverse::Forwarding { addr: listener.local_addr()?, spec: spec.clone() }), listener));
+        }
         let api = cfg.api.map(api::bind).transpose()?;
         let h3 = match cfg.quic.listen {
             Some(addr) => Some(std::net::UdpSocket::bind(addr).map_err(|e| io::Error::new(e.kind(), format!("cannot listen on {addr} (UDP, --h3): {e}")))?),
@@ -298,6 +319,28 @@ impl Proxy {
             None => None,
         };
         let (bridge_listener, bridge) = bridge.unzip();
+        // None of them is sent to the proxy itself: a target at one of its own ports on this
+        // machine (by address, by `localhost`, by what its name resolves to) would send every
+        // request round and round.
+        let ports: Vec<u16> = [Some(http_addr), socks_addr, api.as_ref().map(|api| api.addr()), bridge.as_ref().map(|bridge| bridge.addr())]
+            .into_iter()
+            .flatten()
+            .chain(reverse_listeners.iter().map(|(listening, _)| listening.addr))
+            .chain(forward_listeners.iter().map(|(forwarding, _)| forwarding.addr))
+            .map(|addr| addr.port())
+            .collect();
+        let targets = reverse_listeners
+            .iter()
+            .map(|(listening, _)| (format!("--reverse {}={}", listening.addr, listening.spec.target.url()), listening.spec.target.host.clone(), listening.spec.target.port))
+            .chain(forward_listeners.iter().map(|(forwarding, _)| (format!("--forward {}={}", forwarding.addr, forwarding.spec.target()), forwarding.spec.host.clone(), forwarding.spec.port)));
+        for (said, host, port) in targets.collect::<Vec<_>>() {
+            if reverse::is_own_listener(upstream.resolver(), &host, port, &ports, cfg.upstream.connect_timeout).await {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{said}: the target is the proxy itself (one of its own listeners, port {port}, on this machine): every request would come back to it"),
+                ));
+            }
+        }
         let control = match &cfg.control {
             Control::Off => None,
             Control::PerPort => {
@@ -382,8 +425,6 @@ impl Proxy {
         // From here on every file written into the session is copied as well.
         let replica = cfg.mirror.as_ref().map(|mirror| replica::start(&session, mirror));
 
-        // The `dns` rules, for every path that resolves a name.
-        upstream.resolver().set(active.dns().to_vec());
         let alpn = upstream.alpn();
         let holds = rules::Holds::new(session.clone(), cfg.breakpoint_timeout.unwrap_or(rules::BREAKPOINT_TIMEOUT));
         let shared = Arc::new(Shared {
@@ -427,6 +468,8 @@ impl Proxy {
             auto_save_marker: marker,
             auto_saved: std::sync::Mutex::new(autosave::Tally::of(&removed_at_start)),
             replica,
+            reverse: reverse_listeners.iter().map(|(listening, _)| listening.clone()).collect(),
+            forward: forward_listeners.iter().map(|(forwarding, _)| forwarding.clone()).collect(),
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {
@@ -440,6 +483,12 @@ impl Proxy {
             None => None,
         };
         listener::spawn_listeners(http, socks, shared.clone());
+        for (listening, bound) in reverse_listeners {
+            listener::spawn_accepting(bound, shared.clone(), move |tcp, peer, shared| reverse::serve_reverse(tcp, peer, listening.clone(), shared));
+        }
+        for (forwarding, bound) in forward_listeners {
+            listener::spawn_accepting(bound, shared.clone(), move |tcp, peer, shared| reverse::serve_forward(tcp, peer, forwarding.clone(), shared));
+        }
         if let Some(socket) = h3 {
             quic::QuicSide::of(&shared).ok_or_else(|| io::Error::other("the QUIC side could not be started"))?.listen(socket)?;
         }
@@ -572,6 +621,16 @@ impl RunningProxy {
     /// first ([`autosave`]). Those removed later are said in the index.
     pub fn removed_at_start(&self) -> &[autosave::Removed] {
         &self.removed_at_start
+    }
+
+    /// Where the reverse proxies listen, in the order they were given ([`Config::reverse`]).
+    pub fn reverse_addrs(&self) -> Vec<SocketAddr> {
+        self.shared.reverse.iter().map(|listening| listening.addr).collect()
+    }
+
+    /// Where the port forwards listen, in the order they were given ([`Config::forward`]).
+    pub fn forward_addrs(&self) -> Vec<SocketAddr> {
+        self.shared.forward.iter().map(|forwarding| forwarding.addr).collect()
     }
 
     /// Where the session is mirrored to (`--mirror`), when it is ([`replica`]).

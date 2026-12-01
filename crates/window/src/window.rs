@@ -162,6 +162,13 @@ pub struct Status {
     pub auto_save: Option<AutoSaveStatus>,
     /// Where the proxy copies its session to, when it does, and whether that works.
     pub mirror: Option<MirrorStatus>,
+    /// Where the proxy reads HTTP/3 (`--h3`), when it does.
+    pub h3: Option<String>,
+    /// Its reverse proxies: where each listens, where it sends, whether the client's Host
+    /// goes along.
+    pub reverse: Vec<(String, String, bool)>,
+    /// Its port forwards: where each listens, where it passes connections to.
+    pub forward: Vec<(String, String)>,
     /// Whether the system's proxy settings point at the proxy: what the proxy's `status`
     /// says, or the state saved in the window's own config directory.
     pub system_proxy: bool,
@@ -431,6 +438,8 @@ pub struct WinState {
     pub(crate) content_types: RefCell<std::collections::HashMap<u64, String>>,
     /// The sheet of "Export HAR…", when it is open.
     pub har_export: Option<HarExport>,
+    /// "Listeners…" is open.
+    pub listeners: bool,
     /// A HAR is being written or read, on a worker.
     pub har_busy: bool,
     /// Where "Open HAR…" puts the sessions it reads. `None`: beside the recorded ones
@@ -485,6 +494,7 @@ impl Default for WinState {
             columns_menu: None,
             content_types: RefCell::new(std::collections::HashMap::new()),
             har_export: None,
+            listeners: false,
             har_busy: false,
             imports_dir: None,
         }
@@ -611,11 +621,19 @@ impl WinState {
                 self.status.wireguard = WgStatus::of(&said["wireguard"]);
                 self.status.auto_save = AutoSaveStatus::of(&said["auto_save"]);
                 self.status.mirror = MirrorStatus::of(&said["mirror"]);
+                self.status.h3 = said["quic"]["h3"].as_str().map(str::to_string);
+                let list = |key: &str| said[key].as_array().cloned().unwrap_or_default();
+                self.status.reverse = list("reverse")
+                    .iter()
+                    .map(|reverse| (reverse["listen"].as_str().unwrap_or_default().to_string(), reverse["target"].as_str().unwrap_or_default().to_string(), reverse["keep_host"] == true))
+                    .collect();
+                self.status.forward = list("forward").iter().map(|forward| (forward["listen"].as_str().unwrap_or_default().to_string(), forward["target"].as_str().unwrap_or_default().to_string())).collect();
             }
             // Without a proxy to ask there is no bridge either, and no WireGuard.
             None if self.proxy().is_none() => {
                 (self.status.bridge, self.status.wireguard) = (None, None);
-                (self.status.auto_save, self.status.mirror) = (None, None);
+                (self.status.auto_save, self.status.mirror, self.status.h3) = (None, None, None);
+                (self.status.reverse, self.status.forward) = (Vec::new(), Vec::new());
             }
             // A proxy that is being asked on a worker: what it said last stands until it
             // has answered ([`WinState::refresh_status_soon`]).
@@ -1479,6 +1497,9 @@ pub fn view(s: &WinState, cx: &mut Cx<WinState>) -> El {
     if let Some(sheet) = &s.har_export {
         layer.push(crate::har_ui::export_sheet(s, &ui, sheet));
     }
+    if s.listeners {
+        layer.push(crate::listeners_ui::panel(s, &ui));
+    }
     // What the window holds lands at once: a page, a tab's body, another exchange or draft
     // takes the place of what was there in the same frame. Left to itself the toolkit fades
     // every element in and out on a press and moves what it takes for the same element, so
@@ -1699,6 +1720,12 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
     };
     let dns = menu_item(ui, "DNS…", &dns, true).key("menu-dns").on_press(|s: &mut WinState| s.open_dns());
     let browser = menu_item(ui, "Open a browser through the proxy…", if s.browser.started { "running" } else { "HTTP/3" }, true).key("menu-browser").on_press(|s: &mut WinState| s.open_browser());
+    // Every port the proxy listens on, and what each is for.
+    let listening = crate::listeners_ui::listeners_of(&s.status);
+    let listeners = menu_item(ui, "Listeners…", &match listening.len() {
+        0 => String::new(),
+        n => n.to_string(),
+    }, true).key("menu-listeners").on_press(|s: &mut WinState| s.open_listeners());
     // HAR: what the list holds written out, and a file read in as a session of its own.
     let export = menu_item(ui, "Export HAR…", if s.har_busy { "busy" } else { "" }, s.model.len() > 0 && !s.har_busy).key("menu-export-har").on_press(|s: &mut WinState| s.ask_export_har());
     let open_har = menu_item(ui, "Open HAR…", "", !s.har_busy).key("menu-open-har").on_press_tx(|s: &mut WinState, tx: &mut Tx| {
@@ -1739,6 +1766,7 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         .child(extension)
         .child(devices)
         .child(dns)
+        .child(listeners)
         .child(browser)
         .child(rule())
         .child(placement)

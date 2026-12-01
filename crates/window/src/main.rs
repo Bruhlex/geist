@@ -40,6 +40,9 @@ mod har_ui;
 mod find_tests;
 mod layout;
 mod layout_ui;
+mod listeners_ui;
+#[cfg(test)]
+mod listeners_tests;
 #[cfg(test)]
 mod layout_tests;
 mod list;
@@ -161,6 +164,8 @@ fn start_proxy(args: &Args) -> io::Result<(geist_core::RunningProxy, tokio::runt
         // one of the proxy's own. The window sets no limits.
         auto_save: geist_core::autosave::AutoSave { dir: session::default_sessions_dir(), own: true, ..Default::default() },
         mirror: None,
+        reverse: Vec::new(),
+        forward: Vec::new(),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let running = match runtime.block_on(Proxy::start(cfg(true))) {

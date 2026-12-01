@@ -852,6 +852,13 @@ impl Upstream {
         }))
     }
 
+    /// The nearest profile of the family of the client that sent `hello`, or no emulation
+    /// when it is of no family: for a client whose hello is not to be shown to the site it
+    /// goes to. `why` says why.
+    pub(crate) fn nearest_for(&self, hello: &geist_fingerprint::ClientHello, user_agent: Option<&str>, why: String) -> Arc<ClientIdentity> {
+        Arc::new(ClientIdentity::stand_in(mirror::nearest(hello, user_agent, why)))
+    }
+
     /// What stands in for a client of which no ClientHello is to be had any more (its
     /// connection's record is gone): the nearest profile its User-Agent names a family
     /// for, no emulation when it names none. `why` says what became of the hello.

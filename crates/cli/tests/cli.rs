@@ -384,6 +384,53 @@ fn run_keeps_to_the_auto_save_limits_and_mirrors_its_session() {
 }
 
 #[test]
+fn run_takes_reverse_proxies_and_forwards_and_refuses_one_to_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = origin();
+    let mut run = Run::start(tmp.path(), "session", &["--reverse", &format!("127.0.0.1:0=http://{site}"), "--forward", &format!("127.0.0.1:0={site}")]);
+    let reverse = run.wait_for_line("reverse      ");
+    assert!(reverse.contains(&format!("→ http://{site}")), "{reverse}");
+    let reverse_addr = reverse.split_whitespace().nth(1).unwrap().to_string();
+    assert!(reverse_addr.starts_with("127.0.0.1:") && !reverse_addr.ends_with(":0"), "{reverse}");
+    let forward = run.wait_for_line("forward      ");
+    assert!(forward.contains(&format!("→ {site}")), "{forward}");
+    let forward_addr = forward.split_whitespace().nth(1).unwrap().to_string();
+
+    // A client that knows nothing of a proxy, at the reverse proxy: its path, to the site.
+    let mut tcp = TcpStream::connect(&reverse_addr).unwrap();
+    tcp.write_all(format!("GET /through-reverse HTTP/1.1\r\nHost: {reverse_addr}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+    let mut answer = String::new();
+    tcp.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 OK") && answer.ends_with("ok"), "{answer}");
+    let line = run.wait_for_line("/through-reverse");
+    assert!(line.contains(&format!("http://{site}/through-reverse")), "{line}");
+    // The same bytes through the forward, unread: a tunnel line.
+    let mut tcp = TcpStream::connect(&forward_addr).unwrap();
+    tcp.write_all(b"GET /forwarded HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut head = [0u8; 15];
+    tcp.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 200 OK");
+    drop(tcp);
+    let line = run.wait_for_line("tunnel");
+    assert!(line.contains(&format!("forward {forward_addr}")), "{line}");
+    let control = run.control.to_str().unwrap().to_string();
+    let status: serde_json::Value = serde_json::from_str(stdout(&geist(&["status", "--control", &control])).trim()).unwrap();
+    assert_eq!(status["reverse"][0]["listen"], reverse_addr.as_str(), "{status}");
+    assert_eq!(status["forward"][0]["target"], site.to_string().as_str(), "{status}");
+    assert!(geist(&["stop", "--control", &control]).status.success());
+    assert_eq!(run.wait_exit().code(), Some(0));
+
+    // One to the proxy's own port is refused at start; a spec that is not one, by clap.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let dir = tmp.path().join("loop");
+    let out = geist(&["run", "--listen", &format!("127.0.0.1:{port}"), "--no-socks", "--ca-dir", dir.join("ca").to_str().unwrap(), "--session", dir.join("s").to_str().unwrap(), "--forward", &format!("127.0.0.1:0=localhost:{port}")]);
+    assert!(!out.status.success() && stderr(&out).contains("the proxy itself"), "{out:?}");
+    assert!(!dir.join("s").exists());
+    let out = geist(&["run", "--reverse", "8443=api.shop.example"]);
+    assert!(!out.status.success() && stderr(&out).contains("http:// or https://"), "{out:?}");
+}
+
+#[test]
 fn attach_prints_index_lines_of_a_running_proxy() {
     let tmp = tempfile::tempdir().unwrap();
     let site = origin();

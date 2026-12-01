@@ -14,7 +14,10 @@
 //!   `"auto_save":{"dir":"…","keep":N|null,"max_bytes":N|null,"own":true|false,"removed":N,"removed_bytes":N,"error":null|"…"}|null`
 //!   (the limits on the proxy's old sessions, [`crate::autosave`]; `null` without any) and
 //!   `"mirror":{"to":"…","ok":true|false,"error":null|"…","pending":N,"copied":N}|null` (the
-//!   copy of the session, [`crate::replica`])
+//!   copy of the session, [`crate::replica`]), and
+//!   `"reverse":[{"listen":"127.0.0.1:8443","target":"https://api.shop.example","keep_host":false,"name":"api.shop.example"}]`
+//!   and `"forward":[{"listen":"127.0.0.1:5433","target":"db.internal:5432"}]` (the reverse
+//!   proxies and port forwards, [`crate::reverse`]; empty without any)
 //! - `{"cmd":"record","on":true|false}` → recording is switched on or off
 //!   ([`crate::session::Session::set_recording`]), then `{"ok":true,"recording":true|false}`;
 //!   without an `on` that is `true` or `false`, `{"ok":false,"error":"…"}` and nothing changes
@@ -289,6 +292,14 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
                 "auto_save": crate::autosave::status(&shared),
                 // Where the session is copied to, and whether that works (`--mirror`).
                 "mirror": shared.replica.as_ref().map(|replica| replica.status()),
+                // The reverse proxies and port forwards: where they listen, where they send.
+                "reverse": shared.reverse.iter().map(|listening| json!({
+                    "listen": listening.addr.to_string(),
+                    "target": listening.spec.target.url(),
+                    "keep_host": listening.spec.keep_host,
+                    "name": listening.spec.leaf_name(),
+                })).collect::<Vec<_>>(),
+                "forward": shared.forward.iter().map(|forwarding| json!({"listen": forwarding.addr.to_string(), "target": forwarding.spec.target()})).collect::<Vec<_>>(),
             }),
             // Answered once the proxy has stopped: listeners closed, connections ended,
             // exchanges in flight written, the socket file gone.

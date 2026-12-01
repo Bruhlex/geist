@@ -982,6 +982,16 @@ struct RunArgs {
     /// tried again; recording never waits for it
     #[arg(long, value_name = "DIR")]
     mirror: Option<PathBuf>,
+    /// A reverse proxy: every request that comes to LISTEN (plain HTTP or TLS; a port alone
+    /// is 127.0.0.1) goes to TARGET (http:// or https://, a host, a port), on the proxy's
+    /// paths and recorded. `,keep-host` sends the client's Host, `,name=NAME` names the
+    /// certificate shown [default: the target's host]. Repeatable
+    #[arg(long, value_name = "LISTEN=TARGET", value_parser = geist_core::reverse::Reverse::parse)]
+    reverse: Vec<geist_core::reverse::Reverse>,
+    /// Port forwarding: every TCP connection to LISTEN (a port alone is 127.0.0.1) is passed
+    /// through to HOST:PORT unread, recorded as a tunnel with its byte counts. Repeatable
+    #[arg(long, value_name = "LISTEN=HOST:PORT", value_parser = geist_core::reverse::Forward::parse)]
+    forward: Vec<geist_core::reverse::Forward>,
 }
 
 /// `--auto-save-max-gb`: a number of gigabytes greater than nothing.
@@ -2706,6 +2716,21 @@ fn network_warning(open: &[String], allow_local_targets: bool) -> Option<String>
     Some(text)
 }
 
+/// What `run` says on stderr of each reverse proxy and port forward that listens on an
+/// address others can reach: they were given that address explicitly, and are told what it
+/// opens.
+fn exposed_warnings(reverse: &[geist_core::reverse::Reverse], forward: &[geist_core::reverse::Forward]) -> Vec<String> {
+    let said = |what: &str, listen: SocketAddr, to: &str| {
+        format!(
+            "warning: the {what} on {listen} is open to the network without authentication: anyone who can reach that address can reach {to} \
+             through this machine, as this machine, and what they send is recorded here in clear text."
+        )
+    };
+    let reverse = reverse.iter().filter(|spec| !spec.listen.ip().is_loopback()).map(|spec| said("reverse proxy", spec.listen, &spec.target.url()));
+    let forward = forward.iter().filter(|spec| !spec.listen.ip().is_loopback()).map(|spec| said("port forward", spec.listen, &spec.target()));
+    reverse.chain(forward).collect()
+}
+
 /// One index line as `run` prints it: `seq  status  method  url  ms`; for a switch of the
 /// recording, that it was thrown.
 fn exchange_line(index_line: &str) -> Option<String> {
@@ -2833,11 +2858,16 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
             every: autosave::EVERY,
         },
         mirror: args.mirror.clone().map(replica::Mirror::to),
+        reverse: args.reverse.clone(),
+        forward: args.forward.clone(),
     };
     if let Some(warning) = network_warning(&network, args.allow_local_targets) {
         eprintln!("{warning}");
     }
     if let Some(warning) = args.wireguard.and_then(|listen| wg::network_warning(listen, args.allow_local_targets)) {
+        eprintln!("{warning}");
+    }
+    for warning in exposed_warnings(&args.reverse, &args.forward) {
         eprintln!("{warning}");
     }
     // What a run that was killed left changed is put back before anything else is done:
@@ -2875,6 +2905,13 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         }
         if let Some(to) = running.mirror_to() {
             say!("mirror       {}", to.display());
+        }
+        for (addr, spec) in running.reverse_addrs().into_iter().zip(&args.reverse) {
+            let host = if spec.keep_host { "; the client's Host goes along" } else { "" };
+            say!("reverse      {addr} → {} (plain HTTP, or TLS as {}{host})", spec.target.url(), spec.leaf_name());
+        }
+        for (addr, spec) in running.forward_addrs().into_iter().zip(&args.forward) {
+            say!("forward      {addr} → {} (TCP, passed through unread)", spec.target());
         }
         if let Some(control) = running.control_path() {
             say!("control      {}", control.display());
@@ -3287,6 +3324,18 @@ mod tests {
         assert!(warning.contains("loopback, link-local and this machine's own addresses (its LAN address included) are refused") && warning.contains("--allow-local-targets"), "{warning}");
         let lifted = network_warning(&["192.168.1.5:9999".to_string()], true).unwrap();
         assert!(lifted.contains("they also reach what listens on this machine's loopback"), "{lifted}");
+    }
+
+    #[test]
+    fn a_reverse_proxy_or_forward_open_to_the_network_is_warned_about() {
+        let reverse = |spec: &str| geist_core::reverse::Reverse::parse(spec).unwrap();
+        let forward = |spec: &str| geist_core::reverse::Forward::parse(spec).unwrap();
+        // On loopback: nothing to say.
+        assert_eq!(exposed_warnings(&[reverse("8443=https://api.shop.example")], &[forward("5433=db.internal:5432")]), Vec::<String>::new());
+        let said = exposed_warnings(&[reverse("0.0.0.0:8443=https://api.shop.example"), reverse("127.0.0.1:8080=http://localhost:3000")], &[forward("192.168.1.5:5433=db.internal:5432")]);
+        assert_eq!(said.len(), 2, "{said:#?}");
+        assert!(said[0].contains("the reverse proxy on 0.0.0.0:8443") && said[0].contains("https://api.shop.example") && said[0].contains("without authentication"), "{}", said[0]);
+        assert!(said[1].contains("the port forward on 192.168.1.5:5433") && said[1].contains("db.internal:5432") && said[1].contains("recorded here"), "{}", said[1]);
     }
 
     #[test]

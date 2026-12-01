@@ -540,6 +540,8 @@ pub fn test_config(dir: &std::path::Path) -> Config {
         quic: geist_core::QuicConfig::default(),
         auto_save: Default::default(),
         mirror: None,
+        reverse: Vec::new(),
+        forward: Vec::new(),
     }
 }
 

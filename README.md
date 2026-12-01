@@ -97,6 +97,8 @@ ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your
 | `--bridge [PORT]` | Listen for the Chrome extension on `127.0.0.1`, port 7778 unless one is given. Off unless asked for (the window's own proxy has it on). See "The Chrome extension". |
 | `--session DIR` | Where to record. Default: a new directory under the cache directory (`GEIST_SESSIONS` changes where), marked as one of the proxy's own (`auto-save.json`). A directory that exists must be empty (it is used as it is; its permissions are not changed); one that holds anything is refused. A directory given here is never marked, and never removed by the limits below. |
 | `--auto-save-keep N`, `--auto-save-max-gb G` | Keep at most `N` sessions, or `G` gigabytes (10⁹ bytes) of them, in the sessions directory, this run's among them: older ones the proxy made there itself are removed, the oldest first, at the start and every minute. Off unless asked for. See "Keeping sessions". |
+| `--reverse LISTEN=TARGET` | A reverse proxy: every request that comes to `LISTEN` goes to `TARGET`, recorded. Repeatable. See "A reverse proxy and port forwarding". |
+| `--forward LISTEN=HOST:PORT` | Port forwarding: every TCP connection to `LISTEN` is passed through to `HOST:PORT` unread and recorded as a tunnel. Repeatable. See "A reverse proxy and port forwarding". |
 | `--mirror DIR` | Also write every file of the session into `DIR/<session name>` as it is written: a shared folder, a second disk. Recording never waits for it; a mirror that fails is said once and tried again. See "Keeping sessions". |
 | `--ca-dir DIR`, `--control PATH` | The CA directory; the control socket. Default socket: `geist-<port>.sock` in `$TMPDIR` (on macOS the user's own temporary directory, mode 0700) when it is a directory only this user can enter and the path fits a Unix socket's 103 bytes, else in the default configuration directory; never in `/tmp`. At the control path only a stale socket of this user's is ever replaced: any other file there, or a socket of another user, is an error and is left alone. |
 
@@ -763,6 +765,77 @@ not restricted. `--allow-local-targets` lifts it for everyone. With `--upstream-
 names are resolved by that proxy, so only literal addresses and `localhost` names can be
 refused.
 
+### A reverse proxy and port forwarding
+
+For a client that cannot be told to use a proxy — a program with its server's address
+built in, a device that only takes a URL — the proxy can stand in for the server itself:
+
+```
+geist run --reverse 127.0.0.1:8443=https://api.shop.example
+geist run --reverse 8080=http://localhost:3000,keep-host       # a port alone is 127.0.0.1
+geist run --reverse 0.0.0.0:8443=https://api.shop.example,name=api.shop.example
+geist run --forward 5433=db.internal.example:5432              # raw TCP, unread
+```
+
+```
+reverse      127.0.0.1:8443 → https://api.shop.example (plain HTTP, or TLS as api.shop.example)
+forward      127.0.0.1:5433 → db.internal.example:5432 (TCP, passed through unread)
+```
+
+**A reverse proxy** takes plain HTTP and TLS on the same port (the first byte tells which)
+and sends every request to its target — whatever the request names: an absolute URL's
+host is not where it goes, only its path and query are taken, and `CONNECT` is refused
+(`400`). It goes with the target's `Host` (HTTP/2: `:authority`) where the client's stood,
+the rest of the head as the client sent it; with `,keep-host` the client's `Host` goes
+along. It travels the path every exchange travels: the rules, breakpoints, the throttle,
+the recording, the identity towards the site. The record has the target's URL, the
+client's head as it came and, where the `Host` was changed, the head as it left (`sent`),
+a note `reverse proxy 127.0.0.1:8443 → https://api.shop.example: …`, and a connection
+record with `"via":"reverse"` and the target. Responses are passed back as they come:
+a `Location` or a cookie's `Domain` that names the target is not rewritten.
+
+TLS is answered with a leaf of the proxy's CA for the target's host — good for the
+listener's address too (unless it listens on `0.0.0.0`) — or for the name given with
+`,name=NAME`. A client accepts it when it trusts the CA and checks one of those names:
+point the target's name at this machine (`/etc/hosts`, `curl --resolve
+api.shop.example:8443:127.0.0.1`) or name the certificate after what the client uses. The
+client is offered the HTTP versions the target speaks (the ALPN probe, as for every site;
+HTTP/1.1 alone for an `http://` target, which is not spoken to in HTTP/2).
+
+**What the site sees.** A client that came over TLS is mirrored as every client is, with
+one difference: its hello named the reverse proxy (or no server at all, when it connected
+by address). A hello that names the target's host is mirrored; one that names another
+name is shown as the nearest profile of its family (as for any request to another host
+than its hello names); one that names no server is shown as the nearest profile too —
+not without a name, as an ordinary client that names none would be: it did not mean the
+site — and its connection's record says why. A client that spoke plain HTTP to the
+reverse proxy has no hello: an `https://` target is shown what a request without a TLS
+connection always is (the fixed profile, or no emulation with `--identity mirror`), and
+the exchange says so.
+
+**Port forwarding** passes every connection to `LISTEN` through to `HOST:PORT`, at once
+and unread (a server that speaks first is heard first), and records it as one `tunnel`
+line with its byte counts, `"reason":"forward 127.0.0.1:5433"`, and a connection record
+with `"via":"forward"`. A block rule that names the destination refuses it, a throttle
+that names it slows it, a `dns` rule resolves it, `--upstream-proxy` carries it — as for
+every tunnel that is not read.
+
+**Never the proxy itself.** A target or destination that is one of the proxy's own
+listeners — a port of its own (HTTP, SOCKS5, a reverse proxy, a forward, the Data API,
+the bridge) at an address of this machine, by address, by `localhost`, or by what its
+name resolves to (`dns` rules included) — is refused at start: every request would come
+back to it. One that becomes that while the proxy runs (a `dns` rule set meanwhile) has
+its next connections closed unanswered, each one `tunnel` line saying so.
+
+**Where they listen.** On loopback unless an address that is not is given
+(`0.0.0.0:8443=…`); such a listener is open to the network, without `--lan` — the address
+is the asking — and `run` warns on stderr that anyone who can reach it can reach the
+target through this machine. The target is the operator's choice, not the client's: it is
+reached even when it is a service on this machine and the client came over the network
+(the local-target rule of "Opening it to the network" is not applied to it; anything
+else a rule might send such a request to is judged as for every network client).
+`status` lists them (`reverse`, `forward`), and so does the window's Menu → Listeners….
+
 ### Timeouts and limits
 
 | | |
@@ -890,6 +963,10 @@ is searched as it was when the last key was typed.
   switch it, ↑ ↓, Edit, Duplicate, ×, and **Add rule** with two fields, the name and what
   it resolves to. Every change is one `rules set`, refused when the rule was changed from
   somewhere else meanwhile; what the proxy refuses is said in its words.
+- **Listeners…**: every port the proxy listens on — the HTTP and SOCKS5 ports, each
+  reverse proxy and port forward with where it sends, `--h3`, WireGuard, the Data API,
+  the bridge — with its address (a press copies it) and a `network` mark on one that
+  others can reach. See "A reverse proxy and port forwarding".
 - **Detail pane under the list / beside the list** and **Reset layout**, see "Layout".
 - **Copy Data API address**, when the proxy has one.
 

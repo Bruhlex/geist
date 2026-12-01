@@ -583,6 +583,8 @@ fn config(dir: &Path, control: Control) -> Config {
         quic: geist_core::QuicConfig::default(),
         auto_save: Default::default(),
         mirror: None,
+        reverse: Vec::new(),
+        forward: Vec::new(),
     }
 }
 

@@ -91,6 +91,8 @@ pub(crate) fn config(dir: &Path) -> Config {
         quic: geist_core::QuicConfig::default(),
         auto_save: Default::default(),
         mirror: None,
+        reverse: Vec::new(),
+        forward: Vec::new(),
     }
 }
 

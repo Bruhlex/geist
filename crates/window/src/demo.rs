@@ -254,6 +254,23 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         own(s);
         s.menu = true;
     }),
+    // Menu, "Listeners…": every port of a proxy that has them all, two reverse proxies (one
+    // open to the network, the client's Host kept) and a port forward among them.
+    ("proxy-listeners", |s| {
+        fill(s);
+        s.select(Some(CART));
+        s.status.socks = Some("127.0.0.1:8889".into());
+        s.status.api = Some("http://127.0.0.1:7777".into());
+        s.status.bridge = Some(BridgeStatus { addr: "127.0.0.1:7778".into(), connected: true, browser: Some("Chrome 149".into()) });
+        s.status.wireguard = Some(WgStatus { addr: "0.0.0.0:51820".into(), devices: 2 });
+        s.status.h3 = Some("127.0.0.1:9999".into());
+        s.status.reverse = vec![
+            ("127.0.0.1:8443".into(), "https://api.shop.example.com".into(), false),
+            ("0.0.0.0:8080".into(), "http://localhost:3000".into(), true),
+        ];
+        s.status.forward = vec![("127.0.0.1:5433".into(), "db.internal.example:5432".into())];
+        s.listeners = true;
+    }),
     ("proxy-certificate", |s| {
         fill(s);
         s.select(Some(CART));
@@ -619,6 +636,8 @@ fn ruled_live(s: &mut WinState) {
             quic: geist_core::QuicConfig::default(),
             auto_save: Default::default(),
             mirror: None,
+            reverse: Vec::new(),
+            forward: Vec::new(),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;
@@ -817,6 +836,8 @@ fn own(s: &mut WinState) {
             quic: geist_core::QuicConfig::default(),
             auto_save: Default::default(),
             mirror: None,
+            reverse: Vec::new(),
+            forward: Vec::new(),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;

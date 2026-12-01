@@ -117,6 +117,9 @@ pub(crate) struct Shared {
     pub auto_saved: Mutex<crate::autosave::Tally>,
     /// The mirror of the session (`--mirror`), when there is one ([`crate::replica`]).
     pub replica: Option<Arc<crate::replica::Replica>>,
+    /// The reverse proxies and port forwards, as they listen ([`crate::reverse`]).
+    pub reverse: Vec<Arc<crate::reverse::Listening>>,
+    pub forward: Vec<Arc<crate::reverse::Forwarding>>,
 }
 
 impl Shared {
@@ -174,6 +177,9 @@ pub(crate) struct ConnCtx {
     /// The connection's bandwidth when a throttle slows it ([`crate::throttle`]): shared by
     /// everything that comes on it, its streams and the tunnel it asked for among them.
     pub throttle: Arc<crate::throttle::Pair>,
+    /// The connection came to a reverse proxy ([`crate::reverse`]): every request on it goes
+    /// to that one's target, whatever it names.
+    pub reverse: Option<Arc<crate::reverse::Listening>>,
 }
 
 /// Who opened a connection that did not come to one of the proxy's ports: a WireGuard
@@ -211,6 +217,7 @@ pub(crate) async fn serve_redirected<IO: Io>(io: IO, dst: SocketAddr, origin: Re
         asked: origin.asked,
         transparent: false,
         throttle: Arc::default(),
+        reverse: None,
     };
     crate::tls::after_connect(io, &dst.ip().to_string(), dst.port(), "wireguard", &ctx).await;
 }
@@ -290,12 +297,28 @@ impl Owner {
 /// id) and its first request's User-Agent — and puts it on the record. `host` is the host
 /// the connection's requests go to (on HTTP/2: its first request's): a mirror is the
 /// client's hello only for the site that hello names.
-pub(crate) async fn identify(shared: &Shared, conn: &ConnRecord, h2: Option<(&ClientH2, u32)>, user_agent: Option<&str>, host: &str) -> Arc<ClientIdentity> {
+///
+/// A reverse proxy's client connected to the proxy, not to the site: a hello of its that
+/// names no server was not meant for a site without a name, and is shown as the nearest
+/// profile of its family, which names the target.
+pub(crate) async fn identify(ctx: &ConnCtx, conn: &ConnRecord, h2: Option<(&ClientH2, u32)>, user_agent: Option<&str>, host: &str) -> Arc<ClientIdentity> {
+    let shared = &ctx.shared;
     let facts = conn.client_facts().map(|facts| match h2 {
         Some((h2, _)) => ClientFacts { hello: facts.hello.clone(), h2: Some(h2.clone()) },
         None => ClientFacts::clone(&facts),
     });
-    let identity = shared.upstream.identity_for(facts.as_ref(), h2.map(|(_, stream)| stream), user_agent, host).await;
+    let nameless = facts.as_ref().filter(|facts| ctx.reverse.is_some() && shared.upstream.mirrors() && facts.hello.sni().is_none());
+    let identity = match nameless {
+        Some(facts) => shared.upstream.nearest_for(
+            &facts.hello,
+            user_agent,
+            format!(
+                "the client connected to the reverse proxy without naming a server in its ClientHello, and its requests go to {host}: the site is shown \
+                 the nearest profile of its family, which names {host}"
+            ),
+        ),
+        None => shared.upstream.identity_for(facts.as_ref(), h2.map(|(_, stream)| stream), user_agent, host).await,
+    };
     conn.identity(identity.kind(), identity.profile(), identity.why());
     identity
 }
@@ -513,6 +536,7 @@ pub(crate) fn spawn_listeners(http: TcpListener, socks: Option<TcpListener>, sha
                 asked: None,
                 transparent: false,
                 throttle: Arc::default(),
+                reverse: None,
             };
             accept.tasks.spawn(async move {
                 let _place = place;
@@ -540,9 +564,39 @@ pub(crate) fn spawn_listeners(http: TcpListener, socks: Option<TcpListener>, sha
     });
 }
 
+/// Accepts the clients of one more listener (a reverse proxy, a port forward) until the
+/// proxy stops, each served by `serve` among the proxy's tasks. Its clients count among the
+/// connections served at once, as those of the proxy ports do.
+pub(crate) fn spawn_accepting<F, Fut>(listener: TcpListener, shared: Arc<Shared>, serve: F)
+where
+    F: Fn(tokio::net::TcpStream, SocketAddr, Arc<Shared>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let accept = shared.clone();
+    shared.tasks.spawn(async move {
+        loop {
+            let Ok(place) = accept.connections.clone().acquire_owned().await else { return };
+            let (tcp, peer) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                // Out of file descriptors, most likely: wait for some to come back.
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let _ = tcp.set_nodelay(true);
+            let served = serve(tcp, peer, accept.clone());
+            accept.tasks.spawn(async move {
+                let _place = place;
+                served.await;
+            });
+        }
+    });
+}
+
 /// Whether the first byte a client sends is that of a TLS handshake record. Nothing is taken
 /// from the connection; a client that says nothing within `patience`, or closes, is not.
-async fn starts_with_tls(tcp: &tokio::net::TcpStream, patience: Duration) -> bool {
+pub(crate) async fn starts_with_tls(tcp: &tokio::net::TcpStream, patience: Duration) -> bool {
     let mut first = [0u8; 1];
     matches!(tokio::time::timeout(patience, tcp.peek(&mut first)).await, Ok(Ok(1)) if first[0] == 0x16)
 }
@@ -551,7 +605,12 @@ async fn starts_with_tls(tcp: &tokio::net::TcpStream, patience: Duration) -> boo
 /// machine (a name is looked up). A request of the launched browser for it would come back
 /// to the proxy as another such request, and so on: it is refused.
 pub(crate) async fn is_the_proxy(shared: &Shared, host: &str, port: u16) -> bool {
-    if port != shared.http_addr.port() && shared.socks_addr.is_none_or(|socks| socks.port() != port) {
+    // Its proxy ports, and its reverse proxies and forwards, which would send it round too.
+    let own = port == shared.http_addr.port()
+        || shared.socks_addr.is_some_and(|socks| socks.port() == port)
+        || shared.reverse.iter().any(|listening| listening.addr.port() == port)
+        || shared.forward.iter().any(|forwarding| forwarding.addr.port() == port);
+    if !own {
         return false;
     }
     let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
@@ -680,9 +739,14 @@ fn recorded<'a>(ctx: &'a ConnCtx, own: &'a mut Option<(ConnCtx, Closing)>) -> &'
         return ctx;
     }
     let (ctx, _) = own.get_or_insert_with(|| {
-        let conn = ctx.begin_record("", if ctx.transparent { "browser" } else { "plain" });
-        // The launched browser's plain HTTP is read here as every proxy client's is.
-        if ctx.transparent {
+        // A reverse proxy's connection is to its target, and says so.
+        let conn = match &ctx.reverse {
+            Some(listening) => ctx.begin_record(&listening.spec.target.authority(), "reverse"),
+            None => ctx.begin_record("", if ctx.transparent { "browser" } else { "plain" }),
+        };
+        // The launched browser's plain HTTP is read here as every proxy client's is, and so is
+        // a reverse proxy's.
+        if ctx.transparent || ctx.reverse.is_some() {
             conn.intercepted(true);
         }
         let closing = conn.closing();
@@ -981,7 +1045,12 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let url = match request_url(&head, scheme, authority) {
+    // A reverse proxy's request goes to its target, whatever it names.
+    let url = match &ctx.reverse {
+        Some(listening) => listening.spec.url_for(&head.target),
+        None => request_url(&head, scheme, authority),
+    };
+    let url = match url {
         Ok(url) => url,
         Err(reason) => {
             record_rejected(ctx, &head.method, &head.target, head.headers, &head.raw, &format!("{reason}; the proxy answered 400"));
@@ -1022,6 +1091,10 @@ where
         }
     };
     crate::bridge::link(shared, bridged, &mut record);
+    // What leaves is the target's head; the client's is on the record.
+    if let Some(listening) = &ctx.reverse {
+        crate::reverse::retarget(listening, &mut record, &head.method, &url, &mut head.headers);
+    }
     if crate::caserve::is_magic(&url) {
         return answer_magic(w, &head.method, &url, record, shared, ctx.peer.as_deref()).await;
     }
@@ -1118,13 +1191,20 @@ where
     claim_identity(&mut record, ctx.identity.as_ref(), &url);
     // A request that came without TLS and leaves with it (Map Remote to an https:// URL):
     // its connection has no identity, and the site is shown what such a request always is.
-    if ruled.is_some() && ctx.identity.is_none() && url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:")) {
+    // So does a request a reverse proxy took over plain HTTP for an https:// target.
+    if (ruled.is_some() || ctx.reverse.is_some()) && ctx.identity.is_none() && url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:")) {
         let shown = shared.upstream.fixed();
         record.identity(shown.label());
-        record.note(&format!(
-            "identity: the client sent no ClientHello (it asked over http://) and the rules sent its request to an https:// URL: the site was shown {}, as for a request that came on no TLS connection",
-            shown.label()
-        ));
+        record.note(&match ctx.reverse.is_some() {
+            true => format!(
+                "identity: the client spoke plain HTTP to the reverse proxy and sent no ClientHello: the site was shown {}, as for a request that came on no TLS connection",
+                shown.label()
+            ),
+            false => format!(
+                "identity: the client sent no ClientHello (it asked over http://) and the rules sent its request to an https:// URL: the site was shown {}, as for a request that came on no TLS connection",
+                shown.label()
+            ),
+        });
     }
     for note in ctx.notes.iter().cloned().chain(http1::spelling_notes(&head)) {
         record.note(&note);
@@ -1690,7 +1770,11 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
     let scheme = pseudo(":scheme").unwrap_or_else(|| "https".to_string());
     let named = pseudo(":authority").filter(|a| !a.is_empty());
     let path = pseudo(":path").unwrap_or_else(|| "/".to_string());
-    let url = format!("{scheme}://{}{path}", named.as_deref().unwrap_or(authority));
+    // A reverse proxy's stream goes to its target, whatever it names.
+    let url = match &ctx.reverse {
+        Some(listening) => listening.spec.url_for(&path).unwrap_or_else(|_| format!("{}/", listening.spec.target.url())),
+        None => format!("{scheme}://{}{path}", named.as_deref().unwrap_or(authority)),
+    };
 
     let meta = ExchangeMeta {
         client: ctx.client.clone(),
@@ -1712,6 +1796,9 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
         out.reset(Reset::Internal);
         return;
     };
+    if let Some(listening) = &ctx.reverse {
+        crate::reverse::retarget(listening, &mut record, &method, &url, &mut req_headers);
+    }
     // The launched browser's request for the proxy itself goes nowhere.
     if ctx.transparent
         && let Some((host, port)) = crate::tls::url_target(&url, &scheme)

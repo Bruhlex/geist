@@ -1122,6 +1122,148 @@ impl ResolvesServerCert for OneCertificate {
     }
 }
 
+/// Which HTTP versions `site` (at `at`, port `port`) speaks, as far as can be known before a
+/// client's handshake is answered: what it chose when a mirrored client's hello offered it
+/// the same list (`offered`), else what the ALPN probe finds; and, when the probe failed,
+/// the note every exchange of the connection gets.
+async fn site_speaks(ctx: &ConnCtx, site: &str, at: &str, port: u16, offered: Option<&str>) -> (Option<Vec<String>>, Option<String>) {
+    let shared = &ctx.shared;
+    // What this site chose when a mirrored client's hello offered it the same list is what
+    // it will choose for this client's: that is known better than by any probe, and without
+    // one. (Nothing is known this way before the first mirrored request to the site.)
+    let chose = offered.and_then(|offered| shared.alpn.chosen(&AlpnCache::site(site, at, port), offered));
+    match (chose, shared.probe) {
+        (Some(crate::upstream::HttpVersion::H2), _) => (Some(vec![H2.to_string(), HTTP11.to_string()]), None),
+        (Some(crate::upstream::HttpVersion::H1), _) => (Some(vec![HTTP11.to_string()]), None),
+        (None, Probe::Rustls) => match shared.alpn.get(shared.upstream.resolver(), site, at, port, shared.upstream_proxy.as_deref(), ctx.local_ok, shared.connect_timeout).await {
+            Ok(speaks) => (Some(speaks), None),
+            // Every exchange on this connection is told: what the client was offered was
+            // a guess.
+            Err(e) => (
+                None,
+                Some(format!(
+                    "the ALPN probe of {site}:{port} failed ({e}): the client was offered both h2 and http/1.1 without it being \
+                     known which the site speaks"
+                )),
+            ),
+        },
+        (None, Probe::Off) => (None, None),
+        // Not a choice a site makes over TCP: never learnt here.
+        (Some(crate::upstream::HttpVersion::H3), _) => (None, None),
+    }
+}
+
+/// The ALPN list the proxy answers a client with: what the site speaks (or, unknown,
+/// everything served here). rustls picks the first the client offered too and refuses the
+/// handshake when there is none. A client that offered nothing is offered nothing.
+fn alpn_offered(offered: bool, site_speaks: Option<Vec<String>>) -> Vec<Vec<u8>> {
+    let ours = [H2, HTTP11];
+    if !offered {
+        return Vec::new();
+    }
+    let site_speaks = site_speaks.unwrap_or_else(|| ours.iter().map(|p| p.to_string()).collect());
+    ours.iter().filter(|p| site_speaks.iter().any(|s| s == *p)).map(|p| p.as_bytes().to_vec()).collect()
+}
+
+/// A connection that is refused before anything is served on it: one `tunnel` line, with
+/// `reason`, and nothing else.
+pub(crate) fn refused(ctx: &ConnCtx, host: &str, port: u16, reason: &str) {
+    drop(TunnelGuard::new(ctx, host, port, reason));
+}
+
+/// A port forward's connection, passed through to `host:port` unread: as every tunnel that is
+/// not read, with `reason` on its line.
+pub(crate) async fn forward<IO: Io>(io: IO, host: &str, port: u16, reason: &str, ctx: &ConnCtx) {
+    tunnel(io, host, port, reason, Carried::default(), ctx, None).await;
+}
+
+/// TLS that came to a reverse proxy ([`crate::reverse`]): its ClientHello is read and
+/// recorded, the handshake answered with a leaf for the target's name (or the name given,
+/// good for the listener's address as well) and the HTTP versions the target speaks
+/// (`http/1.1` alone for an `http://` target), and what is inside served as requests for the
+/// target.
+pub(crate) async fn reverse_tls<IO: Io>(mut io: IO, ctx: &ConnCtx) {
+    let Some(listening) = ctx.reverse.clone() else { return };
+    let shared = &ctx.shared;
+    let target = &listening.spec.target;
+    let (host, port) = (target.host.as_str(), target.port);
+    let mut first = BytesMut::with_capacity(2048);
+    let read = read_hello(&mut io, &mut first, CLIENT_PATIENCE).await;
+    // Gone before its hello was whole: nothing to serve, or to record.
+    if matches!(read, HelloRead::Closed) {
+        return;
+    }
+    let conn = ctx.begin_record(&target.authority(), "reverse");
+    let _closing = conn.closing();
+    if let HelloRead::Whole(hello) = &read {
+        conn.client_hello(hello);
+    }
+    let ctx = &ConnCtx { conn: Some(conn.clone()), ..ctx.clone() };
+    match read {
+        HelloRead::Stalled => return handshake_failed(ctx, host, port, "the client did not finish its ClientHello"),
+        HelloRead::TooLong => {
+            return handshake_failed(ctx, host, port, &format!("the ClientHello was not whole after {} KiB, or came in more than {MAX_HELLO_TRIES} records", MAX_HELLO / 1024));
+        }
+        // What the TLS library makes of one it cannot take apart, it says below.
+        HelloRead::Whole(_) | HelloRead::Invalid | HelloRead::Closed => {}
+    }
+    let wrote = Arc::new(Mutex::new(Vec::new()));
+    let failed = |e: Option<&io::Error>, why: String| {
+        conn.server_flight(&wrote.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(rustls::Error::AlertReceived(alert)) = e.and_then(|e| e.get_ref()).and_then(|e| e.downcast_ref::<rustls::Error>()) {
+            conn.alert("in", &format!("{alert:?}"));
+        }
+        handshake_failed(ctx, host, port, &why)
+    };
+    let recording = Recording { io: Rewind::new(io, first.freeze()), seen: None, wrote: Some(wrote.clone()) };
+    let start = match tokio::time::timeout(CLIENT_PATIENCE, LazyConfigAcceptor::new(rustls::server::Acceptor::default(), recording)).await {
+        Ok(Ok(start)) => start,
+        Ok(Err(e)) => return failed(Some(&e), e.to_string()),
+        Err(_) => return failed(None, "the client did not finish its ClientHello".to_string()),
+    };
+    let offered = start.client_hello().alpn().map(|protocols| protocols.map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>().join(","));
+    // Without TLS to the target there is no ALPN to agree on HTTP/2 by: HTTP/1.1 alone.
+    let (site_speaks, probe_failed) = match target.scheme.as_str() {
+        "https" => site_speaks(ctx, host, host, port, offered.as_deref()).await,
+        _ => (Some(vec![HTTP11.to_string()]), None),
+    };
+    let alpn = alpn_offered(offered.is_some(), site_speaks);
+    let name = listening.spec.leaf_name();
+    let leaf = match listening.addr.ip() {
+        ip if ip.is_unspecified() => shared.ca.leaf(name),
+        ip => shared.ca.leaf_at(name, ip),
+    };
+    let mut config = match ServerConfig::builder_with_provider(provider()).with_safe_default_protocol_versions() {
+        Ok(builder) => builder.with_no_client_auth().with_cert_resolver(Arc::new(OneCertificate(leaf.clone()))),
+        Err(e) => return failed(None, e.to_string()),
+    };
+    config.alpn_protocols = alpn;
+    // As for every client: no tickets, so every connection's hello is a first visit's.
+    config.send_tls13_tickets = 0;
+    let mut tls = match tokio::time::timeout(CLIENT_PATIENCE, start.into_stream(Arc::new(config))).await {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(e)) => return failed(Some(&e), e.to_string()),
+        Err(_) => return failed(None, "the client did not finish the handshake".to_string()),
+    };
+    tls.get_mut().0.wrote = None;
+    conn.server_flight(&wrote.lock().unwrap_or_else(|e| e.into_inner()));
+    let agreed = tls.get_ref().1.alpn_protocol().map(|protocol| String::from_utf8_lossy(protocol).into_owned());
+    // An HTTP/1 client's identity is decided now; an HTTP/2 client's at its first request.
+    let identity = match agreed.as_deref() {
+        Some(H2) => None,
+        _ => Some(listener::identify(ctx, &conn, None, None, host).await),
+    };
+    let chain: Vec<&[u8]> = leaf.cert.iter().map(|der| der.as_ref()).collect();
+    conn.handshake_done_chain(agreed.as_deref(), &chain, None);
+    let authority = target.authority();
+    let ctx = &ConnCtx { notes: Arc::new(probe_failed.into_iter().collect()), identity, ..ctx.clone() };
+    if agreed.as_deref() == Some(H2) {
+        crate::h2_inbound::serve_h2(tls, &authority, ctx).await;
+    } else {
+        serve_http1(tls, &target.scheme, Some(&authority), ctx).await;
+    }
+}
+
 /// Terminates the client's TLS with a leaf certificate for the name it asked for, offering
 /// it the HTTP versions the site speaks, and serves what is inside.
 async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
@@ -1175,41 +1317,10 @@ async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
         return tunnel(Rewind::new(start.io.io, hello_bytes), host, port, "passthrough", Carried { site: Some(site), ..TLS }, ctx, None).await;
     }
 
-    let mut probe_failed = None;
-    // What this site chose when a mirrored client's hello offered it the same list is what
-    // it will choose for this client's: that is known better than by any probe, and without
-    // one. (Nothing is known this way before the first mirrored request to the site.)
-    let chose = offered.as_deref().and_then(|offered| shared.alpn.chosen(&AlpnCache::site(site, host, port), offered));
-    let site_speaks = match (chose, shared.probe) {
-        (Some(crate::upstream::HttpVersion::H2), _) => Some(vec![H2.to_string(), HTTP11.to_string()]),
-        (Some(crate::upstream::HttpVersion::H1), _) => Some(vec![HTTP11.to_string()]),
-        // The probe asks the site where the client's request will go: at the address the
-        // client connected to.
-        (None, Probe::Rustls) => match shared.alpn.get(shared.upstream.resolver(), site, host, port, shared.upstream_proxy.as_deref(), ctx.local_ok, shared.connect_timeout).await {
-            Ok(speaks) => Some(speaks),
-            // Every exchange on this connection is told: what the client was offered was
-            // a guess.
-            Err(e) => {
-                probe_failed = Some(format!(
-                    "the ALPN probe of {site}:{port} failed ({e}): the client was offered both h2 and http/1.1 without it being \
-                     known which the site speaks"
-                ));
-                None
-            }
-        },
-        (None, Probe::Off) => None,
-        // Not a choice a site makes over TCP: never learnt here.
-        (Some(crate::upstream::HttpVersion::H3), _) => None,
-    };
-    // The proxy's list is the site's (or, unknown, everything served here); rustls picks
-    // the first the client offered too and refuses the handshake when there is none.
-    let ours = [H2, HTTP11];
-    let alpn: Vec<Vec<u8>> = if offered.is_some() {
-        let site_speaks = site_speaks.unwrap_or_else(|| ours.iter().map(|p| p.to_string()).collect());
-        ours.iter().filter(|p| site_speaks.iter().any(|s| s == *p)).map(|p| p.as_bytes().to_vec()).collect()
-    } else {
-        Vec::new()
-    };
+    // The probe asks the site where the client's request will go: at the address the client
+    // connected to.
+    let (site_speaks, probe_failed) = site_speaks(ctx, site, host, port, offered.as_deref()).await;
+    let alpn = alpn_offered(offered.is_some(), site_speaks);
 
     // The certificate is for the name the client gave. One that gave none checks against
     // what it connected to in its own mind — the name it asked DNS for, or the address
@@ -1244,7 +1355,7 @@ async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
         // (An HTTP/2 client's is decided at its first request, with what it opens with.)
         // Its requests go to the tunnel's site, unless one names another in full.
         if agreed.as_deref() != Some(H2) {
-            identity = Some(listener::identify(shared, conn, None, None, site).await);
+            identity = Some(listener::identify(ctx, conn, None, None, site).await);
         }
         let chain: Vec<&[u8]> = leaf.cert.iter().map(|der| der.as_ref()).collect();
         conn.handshake_done_chain(agreed.as_deref(), &chain, None);
@@ -1335,10 +1446,15 @@ fn upgrade_head(head: &RequestHead, url: &str) -> Vec<u8> {
 /// the two heads as an exchange, and from there copies bytes both ways. When the upgrade
 /// was to WebSocket and the site answered `101`, what was copied is also read as frames
 /// and recorded (`raw/ws/NNNNNN.jsonl`); anything else is copied unread.
-pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, head: RequestHead, scheme: &str, authority: Option<&str>, ctx: &ConnCtx) {
+pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, mut head: RequestHead, scheme: &str, authority: Option<&str>, ctx: &ConnCtx) {
     let shared = &ctx.shared;
     let refuse = |reason: &str| simple_response(400, "Bad Request", reason, true);
-    let url = match listener::request_url(&head, scheme, authority) {
+    // A reverse proxy's upgrade goes to its target, whatever it names.
+    let url = match &ctx.reverse {
+        Some(listening) => listening.spec.url_for(&head.target),
+        None => listener::request_url(&head, scheme, authority),
+    };
+    let url = match url {
         Ok(url) => url,
         Err(reason) => {
             listener::record_rejected(ctx, &head.method, &head.target, head.headers, &head.raw, &format!("{reason}; the proxy answered 400"));
@@ -1367,6 +1483,10 @@ pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, head: RequestHead, scheme
         stream: None,
     };
     let Ok(mut record) = shared.session.begin(meta) else { return };
+    // What leaves is the target's head; the client's is on the record.
+    if let Some(listening) = &ctx.reverse {
+        crate::reverse::retarget(listening, &mut record, &head.method, &url, &mut head.headers);
+    }
     // An upgrade is not sent through the upstream client, and of the rules only the block
     // list is applied to it: a blocked site is blocked for WebSockets too. What else would
     // have touched the request is named, and not done.

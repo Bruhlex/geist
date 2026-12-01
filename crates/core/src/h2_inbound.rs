@@ -40,8 +40,12 @@ pub(crate) async fn serve_h2<IO: Io>(io: IO, authority: &str, ctx: &ConnCtx) {
             // what the client sends meanwhile is read and answered, its next requests kept.
             // The host this first request goes to: the one it names, else the tunnel's.
             let named = request.headers.iter().find(|h| h.name == ":authority" && !h.value.is_empty()).map(|h| String::from_utf8_lossy(&h.value).into_owned());
-            let host = host_of(named.as_deref().unwrap_or(authority));
-            let deciding = identify(&ctx.shared, conn, Some((&request.client, request.stream)), user_agent.as_deref(), &host);
+            // A reverse proxy's requests go to its target, whatever they name.
+            let host = match &ctx.reverse {
+                Some(listening) => listening.spec.target.host.clone(),
+                None => host_of(named.as_deref().unwrap_or(authority)),
+            };
+            let deciding = identify(ctx, conn, Some((&request.client, request.stream)), user_agent.as_deref(), &host);
             identity = Some(connection.while_driving(deciding).await);
             conn.first_stream(request.stream);
             conn.h2(&request.client);
