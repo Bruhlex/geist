@@ -1,6 +1,7 @@
 //! The core of Geist: everything but the interface.
 
 pub mod api;
+pub mod autosave;
 pub mod bridge;
 pub mod browser;
 pub mod ca;
@@ -22,6 +23,7 @@ pub mod qr;
 pub mod quic;
 pub mod render;
 pub mod replay;
+pub mod replica;
 pub mod rules;
 pub mod session;
 mod socks5;
@@ -161,6 +163,13 @@ pub struct Config {
     pub wireguard: Option<wg::WgConfig>,
     /// HTTP/3 ([`quic`]): where QUIC is read, and how HTTP/3 requests go to sites.
     pub quic: QuicConfig,
+    /// The proxy's own sessions: whether this run's is one of them (it is then marked), and
+    /// how many of the old ones are kept ([`autosave`]). The default marks nothing and
+    /// removes nothing.
+    pub auto_save: autosave::AutoSave,
+    /// `--mirror DIR`: every file of the session written into `DIR/<session name>` as well
+    /// ([`replica`]). `None` for none.
+    pub mirror: Option<replica::Mirror>,
 }
 
 /// Where the proxy reads QUIC, and how the HTTP/3 requests it reads there go on.
@@ -235,6 +244,21 @@ impl Proxy {
                 io::ErrorKind::InvalidInput,
                 format!("--h3 {addr}: the HTTP/3 listener is for a browser on this machine and listens on loopback only (127.0.0.1:PORT)"),
             ));
+        }
+        // A session the proxy marks as its own is one of its sessions directory; a mirror may
+        // neither hold the session nor be held by it.
+        if cfg.auto_save.own && cfg.session_dir.parent() != Some(cfg.auto_save.dir.as_path()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the session {} is to be marked as one of the proxy's own and is not directly in its sessions directory {}",
+                    cfg.session_dir.display(),
+                    cfg.auto_save.dir.display()
+                ),
+            ));
+        }
+        if let Some(mirror) = &cfg.mirror {
+            replica::check(&cfg.session_dir, mirror).map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, format!("--mirror {}: {why}", mirror.dir.display())))?;
         }
         if let Some(url) = &cfg.upstream.proxy {
             tls::check_upstream_proxy(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -323,24 +347,40 @@ impl Proxy {
                 return Err(e);
             }
         };
+        // The session that was just begun holds nothing: it is taken away again.
+        let undo_session = |session: Arc<Session>| {
+            undo_control();
+            let dir = session.dir().to_path_buf();
+            drop(session);
+            let _ = std::fs::remove_file(dir.join(autosave::MARKER));
+            let _ = std::fs::remove_file(dir.join("index.jsonl"));
+            let _ = std::fs::remove_dir(dir.join(connstore::CONN_DIR));
+            let _ = std::fs::remove_dir(dir.join(connstore::TEXT_DIR));
+            let _ = std::fs::remove_dir(dir.join("raw"));
+            let _ = std::fs::remove_dir(dir.join("http"));
+            if !existed {
+                let _ = std::fs::remove_dir(&dir);
+            }
+        };
         let ca = match found.map_or_else(|| Ca::load_or_create(&cfg.ca_dir), Ok) {
             Ok(ca) => ca,
             Err(e) => {
-                undo_control();
-                // The session that was just begun holds nothing.
-                let dir = session.dir().to_path_buf();
-                drop(session);
-                let _ = std::fs::remove_file(dir.join("index.jsonl"));
-                let _ = std::fs::remove_dir(dir.join(connstore::CONN_DIR));
-                let _ = std::fs::remove_dir(dir.join(connstore::TEXT_DIR));
-                let _ = std::fs::remove_dir(dir.join("raw"));
-                let _ = std::fs::remove_dir(dir.join("http"));
-                if !existed {
-                    let _ = std::fs::remove_dir(&dir);
-                }
+                undo_session(session);
                 return Err(e);
             }
         };
+        // The proxy's own session says so, and is held as in use for as long as it runs.
+        let marker = match cfg.auto_save.own.then(|| autosave::mark(session.dir(), &render::index_time(session.now()))).transpose() {
+            Ok(marker) => marker,
+            Err(e) => {
+                undo_session(session);
+                return Err(io::Error::new(e.kind(), format!("the session's marker ({}): {e}", autosave::MARKER)));
+            }
+        };
+        // The limits, once now: what goes is said in the index, and by `run`.
+        let removed_at_start = if cfg.auto_save.limited() { autosave::apply(&session, &cfg.auto_save).await } else { Vec::new() };
+        // From here on every file written into the session is copied as well.
+        let replica = cfg.mirror.as_ref().map(|mirror| replica::start(&session, mirror));
 
         // The `dns` rules, for every path that resolves a name.
         upstream.resolver().set(active.dns().to_vec());
@@ -383,6 +423,10 @@ impl Proxy {
             instance: browser::new_instance(),
             shares: Arc::default(),
             throttles: throttle::Hosts::default(),
+            auto_save: cfg.auto_save.clone(),
+            auto_save_marker: marker,
+            auto_saved: std::sync::Mutex::new(autosave::Tally::of(&removed_at_start)),
+            replica,
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {
@@ -410,7 +454,10 @@ impl Proxy {
             let stack = Arc::new(wg::Stack::start(endpoint, shared.clone(), host));
             *shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()) = Some(stack);
         }
-        Ok(RunningProxy { shared, api_addr })
+        if shared.auto_save.limited() {
+            autosave::spawn(&shared);
+        }
+        Ok(RunningProxy { shared, api_addr, removed_at_start })
     }
 }
 
@@ -463,6 +510,10 @@ pub(crate) async fn shutdown_then(shared: &Arc<Shared>, last: impl Future<Output
     // The endpoint goes with the last of its holders.
     drop(shared.quic.lock().unwrap_or_else(|e| e.into_inner()).take());
     drop(quic);
+    // Everything is written now: the mirror's last sweep makes its copy whole.
+    if let Some(replica) = shared.replica.clone() {
+        let _ = tokio::task::spawn_blocking(move || replica.finish(replica::FINISH_WITHIN)).await;
+    }
     if let Some(path) = &shared.control {
         let _ = std::fs::remove_file(path);
     }
@@ -474,6 +525,8 @@ pub(crate) async fn shutdown_then(shared: &Arc<Shared>, last: impl Future<Output
 pub struct RunningProxy {
     shared: Arc<Shared>,
     api_addr: Option<SocketAddr>,
+    /// What the auto-save limits removed when the proxy started.
+    removed_at_start: Vec<autosave::Removed>,
 }
 
 impl RunningProxy {
@@ -513,6 +566,17 @@ impl RunningProxy {
     /// What this run serves at once under its limit on open files ([`fdlimit::budget`]).
     pub fn budget(&self) -> fdlimit::Budget {
         self.shared.budget
+    }
+
+    /// The old sessions the auto-save limits removed when the proxy started, the oldest
+    /// first ([`autosave`]). Those removed later are said in the index.
+    pub fn removed_at_start(&self) -> &[autosave::Removed] {
+        &self.removed_at_start
+    }
+
+    /// Where the session is mirrored to (`--mirror`), when it is ([`replica`]).
+    pub fn mirror_to(&self) -> Option<&Path> {
+        self.shared.replica.as_ref().map(|replica| replica.to())
     }
 
     /// Where the control socket is, when there is one.
@@ -615,6 +679,9 @@ impl Drop for RunningProxy {
         }
         // Dropping the server ends it.
         self.shared.api.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(replica) = &self.shared.replica {
+            replica.abandon();
+        }
         if let Some(path) = &self.shared.control {
             let _ = std::fs::remove_file(path);
         }

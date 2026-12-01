@@ -145,13 +145,22 @@ struct Run {
 
 impl Run {
     fn start(dir: &Path, session: &str, extra: &[&str]) -> Run {
-        let (session, control) = (dir.join(session), dir.join("c.sock"));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_geist"))
-            .args(["run", "--listen", "127.0.0.1:0", "--no-socks"])
-            .args(["--ca-dir", dir.join("ca").to_str().unwrap()])
-            .args(["--session", session.to_str().unwrap()])
+        Run::start_in(dir, Some(session), extra, &[])
+    }
+
+    /// [`Run::start`] with the session given by path or (`None`) left to the proxy, which
+    /// makes it in its sessions directory (`GEIST_SESSIONS` among `env`, for a test).
+    fn start_in(dir: &Path, session: Option<&str>, extra: &[&str], env: &[(&str, &Path)]) -> Run {
+        let (given, control) = (session.map(|session| dir.join(session)), dir.join("c.sock"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_geist"));
+        command.args(["run", "--listen", "127.0.0.1:0", "--no-socks"]).args(["--ca-dir", dir.join("ca").to_str().unwrap()]);
+        if let Some(session) = &given {
+            command.args(["--session", session.to_str().unwrap()]);
+        }
+        let mut child = command
             .args(["--control", control.to_str().unwrap()])
             .args(extra)
+            .envs(env.iter().map(|(name, value)| (*name, *value)))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -163,9 +172,13 @@ impl Run {
                 sink.lock().unwrap().push(line);
             }
         });
-        let mut run = Run { child, printed, http: String::new(), session, control };
+        let mut run = Run { child, printed, http: String::new(), session: given.unwrap_or_default(), control };
         let line = run.wait_for_line("http proxy");
         run.http = line.split_whitespace().last().unwrap().to_string();
+        if run.session.as_os_str().is_empty() {
+            let line = run.wait_for_line("session      ");
+            run.session = PathBuf::from(line.trim_start_matches("session").trim());
+        }
         run
     }
 
@@ -318,6 +331,56 @@ fn run_prints_where_it_listens_and_records() {
     let status = geist(&["status", "--control", &control]);
     assert_eq!(status.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&status.stderr).contains("no proxy answers"), "{status:?}");
+}
+
+/// A session an earlier run made in `sessions`, started on day `day` of November.
+fn earlier_session(sessions: &Path, name: &str, day: u8) {
+    let dir = sessions.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.jsonl"), b"").unwrap();
+    drop(geist_core::autosave::mark(&dir, &format!("2026-11-{day:02}T10:00:00.000+01:00")).unwrap());
+}
+
+#[test]
+fn run_keeps_to_the_auto_save_limits_and_mirrors_its_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions = tmp.path().join("sessions");
+    earlier_session(&sessions, "2026-11-27T10-00-00-1", 27);
+    earlier_session(&sessions, "2026-11-28T10-00-00-2", 28);
+    let share = tmp.path().join("share");
+    let site = origin();
+    let mut run = Run::start_in(tmp.path(), None, &["--auto-save-keep", "2", "--mirror", share.to_str().unwrap()], &[("GEIST_SESSIONS", &sessions)]);
+    // Its session is one of the proxy's own, in the sessions directory, and marked.
+    assert_eq!(run.session.parent(), Some(sessions.as_path()), "{:?}", run.session);
+    assert!(run.session.join("auto-save.json").is_file());
+    let printed = run.printed().join("\n");
+    assert!(printed.contains(&format!("auto-save    keep 2 sessions in {}; removed 1 at start", sessions.display())), "{printed}");
+    assert!(printed.contains(&format!("removed {}", sessions.join("2026-11-27T10-00-00-1").display())), "{printed}");
+    let mirror = share.join(run.session.file_name().unwrap());
+    assert!(printed.contains(&format!("mirror       {}", mirror.display())), "{printed}");
+    assert!(!sessions.join("2026-11-27T10-00-00-1").exists() && sessions.join("2026-11-28T10-00-00-2").exists());
+
+    let answer = get_through(&run.http, &format!("http://{site}/m"), "");
+    assert!(answer.ends_with("ok"), "{answer}");
+    run.wait_for_line("/m");
+    let control = run.control.to_str().unwrap().to_string();
+    let status: serde_json::Value = serde_json::from_str(stdout(&geist(&["status", "--control", &control])).trim()).unwrap();
+    assert_eq!((status["auto_save"]["keep"].as_u64(), status["auto_save"]["removed"].as_u64(), status["auto_save"]["marked"].as_bool()), (Some(2), Some(1), Some(true)), "{status}");
+    assert_eq!((status["mirror"]["to"].as_str(), status["mirror"]["ok"].as_bool()), (mirror.to_str(), Some(true)), "{status}");
+    assert!(geist(&["stop", "--control", &control]).status.success());
+    assert_eq!(run.wait_exit().code(), Some(0));
+    // Stopped, the copy is whole.
+    assert_eq!(std::fs::read(mirror.join("index.jsonl")).unwrap(), std::fs::read(run.session.join("index.jsonl")).unwrap());
+    assert!(mirror.join("raw/000001.json").is_file());
+
+    // Given by path, a session is not marked; and 0 is not a number of sessions to keep.
+    let given = Run::start_in(tmp.path(), Some("given"), &["--auto-save-keep", "1"], &[("GEIST_SESSIONS", &sessions)]);
+    assert!(!given.session.join("auto-save.json").exists());
+    drop(given);
+    let out = geist(&["run", "--auto-save-keep", "0"]);
+    assert!(!out.status.success() && stderr(&out).contains("at least 1"), "{out:?}");
+    let out = geist(&["run", "--auto-save-max-gb", "-1"]);
+    assert!(!out.status.success(), "{out:?}");
 }
 
 #[test]

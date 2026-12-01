@@ -16,7 +16,7 @@ use geist_core::rules::{Block, BlockAction, Breakpoint, Dns, MapLocal, MapRemote
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
-use geist_core::{Ca, Config, Control, Limits, LocalTargets, Probe, Proxy, caserve, control, default_config_dir, qr, session, sysproxy, wg};
+use geist_core::{Ca, Config, Control, Limits, LocalTargets, Probe, Proxy, autosave, caserve, control, default_config_dir, qr, replica, session, sysproxy, wg};
 
 #[derive(Parser)]
 #[command(name = "geist", version, about = "Intercepts other programs' HTTP and HTTPS and records it")]
@@ -968,6 +968,29 @@ struct RunArgs {
     /// How HTTP/3 requests go to sites
     #[arg(long, value_enum, value_name = "HOW", default_value = "h2")]
     h3_upstream: H3UpstreamArg,
+    /// Keep at most N sessions in the sessions directory, this run's among them: older ones
+    /// the proxy made there itself are removed, the oldest first, when it starts and every
+    /// minute. Never a directory given with --session, never one in use
+    #[arg(long, value_name = "N", value_parser = at_least_one)]
+    auto_save_keep: Option<usize>,
+    /// Keep at most G gigabytes (10^9 bytes) of sessions in the sessions directory, this
+    /// run's among them, as --auto-save-keep removes them
+    #[arg(long, value_name = "G", value_parser = positive_gigabytes)]
+    auto_save_max_gb: Option<f64>,
+    /// Also write every file of the session into DIR/<session name> as it is written (a
+    /// shared folder, a second disk). A mirror that fails is said once in the session and
+    /// tried again; recording never waits for it
+    #[arg(long, value_name = "DIR")]
+    mirror: Option<PathBuf>,
+}
+
+/// `--auto-save-max-gb`: a number of gigabytes greater than nothing.
+fn positive_gigabytes(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(gb) if gb.is_finite() && gb > 0.0 && gb * 1e9 <= u64::MAX as f64 => Ok(gb),
+        Ok(_) => Err("must be a number of gigabytes greater than 0".to_string()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn at_least_one(text: &str) -> Result<usize, String> {
@@ -2704,6 +2727,20 @@ fn exchange_line(index_line: &str) -> Option<String> {
                 other => format!("        breakpoint {id}: exchange {seq}: {other}"),
             });
         }
+        // An old session the limits removed, or why they could not be applied.
+        "auto-save" => {
+            return Some(match entry.get("removed").and_then(|v| v.as_str()) {
+                Some(name) => format!("        auto-save: removed {name} ({}, started {})", autosave::size_said(number("bytes")), text("started")),
+                None => format!("        auto-save: the limits could not be applied: {}", text("error")),
+            });
+        }
+        // The mirror failed, or works again.
+        "mirror" => {
+            return Some(match entry.get("ok").and_then(|v| v.as_bool()) {
+                Some(true) => format!("        mirror: copying to {} again", text("to")),
+                _ => format!("        mirror: copying to {} failed: {}; recording goes on, and the mirror is tried again", text("to"), text("error")),
+            });
+        }
         // A QUIC client the proxy did not answer, or refused: no exchange, said as what it
         // is (a line that counts several says how many in its reason).
         "quic" => return Some(format!("        quic  {}  {}", text("client"), text("reason"))),
@@ -2786,6 +2823,16 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
             },
             ..geist_core::QuicConfig::default()
         },
+        // A session the proxy places itself is one of its own, and is marked so: only such
+        // sessions are ever removed by the limits.
+        auto_save: autosave::AutoSave {
+            dir: session::default_sessions_dir(),
+            own: args.session.is_none(),
+            keep: args.auto_save_keep,
+            max_bytes: args.auto_save_max_gb.map(|gb| (gb * 1e9) as u64),
+            every: autosave::EVERY,
+        },
+        mirror: args.mirror.clone().map(replica::Mirror::to),
     };
     if let Some(warning) = network_warning(&network, args.allow_local_targets) {
         eprintln!("{warning}");
@@ -2800,6 +2847,7 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         eprintln!("system proxy: put back the settings an earlier run left changed");
     }
 
+    let cfg_auto_save = cfg.auto_save.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async {
         let running = Proxy::start(cfg).await?;
@@ -2815,6 +2863,19 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
             say!("socks5       {socks}");
         }
         say!("session      {}", running.session().dir().display());
+        if cfg_auto_save.limited() {
+            let removed = match running.removed_at_start().len() {
+                0 => String::new(),
+                n => format!("; removed {n} at start"),
+            };
+            say!("auto-save    {} in {}{removed}", cfg_auto_save.said(), cfg_auto_save.dir.display());
+            for gone in running.removed_at_start() {
+                say!("             removed {} ({}, started {})", gone.dir.display(), autosave::size_said(gone.bytes), gone.started);
+            }
+        }
+        if let Some(to) = running.mirror_to() {
+            say!("mirror       {}", to.display());
+        }
         if let Some(control) = running.control_path() {
             say!("control      {}", control.display());
         }
@@ -3258,6 +3319,14 @@ mod tests {
         assert_eq!(exchange_line(quic).unwrap(), "        quic  127.0.0.1:5000  not answered: QUIC version 0x1a2a3a4a is not one the proxy speaks");
         let counted = r#"{"kind":"quic","t":"…","client":"127.0.0.1","reason":"not answered: 292 more clients of this address in 5 s","count":292,"conn":null}"#;
         assert_eq!(exchange_line(counted).unwrap(), "        quic  127.0.0.1  not answered: 292 more clients of this address in 5 s");
+        // What the auto-save limits removed, and how the mirror stands.
+        let removed = r#"{"kind":"auto-save","t":"…","removed":"2026-11-30T09-12-44-4242","bytes":3400000,"started":"2026-11-30T09:12:44.120+01:00"}"#;
+        assert_eq!(exchange_line(removed).unwrap(), "        auto-save: removed 2026-11-30T09-12-44-4242 (3.4 MB, started 2026-11-30T09:12:44.120+01:00)");
+        let failed = r#"{"kind":"auto-save","t":"…","error":"/s: permission denied"}"#;
+        assert_eq!(exchange_line(failed).unwrap(), "        auto-save: the limits could not be applied: /s: permission denied");
+        let mirror = r#"{"kind":"mirror","t":"…","ok":false,"to":"/share/s","error":"/share/s: No space left on device"}"#;
+        assert_eq!(exchange_line(mirror).unwrap(), "        mirror: copying to /share/s failed: /share/s: No space left on device; recording goes on, and the mirror is tried again");
+        assert_eq!(exchange_line(r#"{"kind":"mirror","t":"…","ok":true,"to":"/share/s"}"#).unwrap(), "        mirror: copying to /share/s again");
     }
 
     // ── `run --system-proxy`, ended from outside ───────────────────────────────────────────

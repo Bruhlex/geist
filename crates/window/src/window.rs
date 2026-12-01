@@ -158,6 +158,10 @@ pub struct Status {
     pub bridge: Option<BridgeStatus>,
     /// The proxy's WireGuard endpoint, when it is on.
     pub wireguard: Option<WgStatus>,
+    /// The limits on the proxy's old sessions, when it has any.
+    pub auto_save: Option<AutoSaveStatus>,
+    /// Where the proxy copies its session to, when it does, and whether that works.
+    pub mirror: Option<MirrorStatus>,
     /// Whether the system's proxy settings point at the proxy: what the proxy's `status`
     /// says, or the state saved in the window's own config directory.
     pub system_proxy: bool,
@@ -203,6 +207,111 @@ impl WgStatus {
         match self.addr.parse::<SocketAddr>() {
             Ok(addr) => format!("WireGuard :{}", addr.port()),
             Err(_) => format!("WireGuard {}", self.addr),
+        }
+    }
+}
+
+/// What the proxy's `status` says of its auto-save limits (`run --auto-save-keep`,
+/// `--auto-save-max-gb`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutoSaveStatus {
+    /// The sessions directory the limits apply to.
+    pub dir: String,
+    pub keep: Option<u64>,
+    pub max_bytes: Option<u64>,
+    /// How many old sessions were removed since the proxy started, and their bytes.
+    pub removed: u64,
+    pub removed_bytes: u64,
+    /// Why the limits could not be applied the last time, when they could not.
+    pub error: Option<String>,
+}
+
+impl AutoSaveStatus {
+    /// From `status`'s `auto_save`; `None` without limits.
+    pub fn of(said: &serde_json::Value) -> Option<AutoSaveStatus> {
+        said.is_object().then(|| AutoSaveStatus {
+            dir: said["dir"].as_str().unwrap_or_default().to_string(),
+            keep: said["keep"].as_u64(),
+            max_bytes: said["max_bytes"].as_u64(),
+            removed: said["removed"].as_u64().unwrap_or(0),
+            removed_bytes: said["removed_bytes"].as_u64().unwrap_or(0),
+            error: said["error"].as_str().map(str::to_string),
+        })
+    }
+
+    /// The limits as the core says them: `keep 10 sessions, at most 20 GB`.
+    fn limits(&self) -> String {
+        let limits = geist_core::autosave::AutoSave { keep: self.keep.map(|keep| keep as usize), max_bytes: self.max_bytes, ..Default::default() };
+        limits.said()
+    }
+
+    /// The status line's: `Auto-save: keep 10 · 20 GB`.
+    pub fn line(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(keep) = self.keep {
+            parts.push(format!("keep {keep}"));
+        }
+        if let Some(max) = self.max_bytes {
+            parts.push(geist_core::autosave::size_said(max));
+        }
+        if self.failing() {
+            parts.push("failing".to_string());
+        }
+        format!("Auto-save: {}", parts.join(" · "))
+    }
+
+    /// What pointing at the line says.
+    pub fn help(&self) -> String {
+        let mut help = format!("Old sessions in {} beyond {} are removed, the oldest first", self.dir, self.limits());
+        if self.removed > 0 {
+            help.push_str(&format!(": {} so far ({})", self.removed, geist_core::autosave::size_said(self.removed_bytes)));
+        }
+        if let Some(error) = &self.error {
+            help.push_str(&format!(". The last time they could not be applied: {error}"));
+        }
+        help
+    }
+
+    pub fn failing(&self) -> bool {
+        self.error.is_some()
+    }
+}
+
+/// What the proxy's `status` says of the mirror of its session (`run --mirror`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MirrorStatus {
+    /// Where the copy goes.
+    pub to: String,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+impl MirrorStatus {
+    /// From `status`'s `mirror`; `None` without one.
+    pub fn of(said: &serde_json::Value) -> Option<MirrorStatus> {
+        said.is_object().then(|| MirrorStatus {
+            to: said["to"].as_str().unwrap_or_default().to_string(),
+            ok: said["ok"] != false,
+            error: said["error"].as_str().map(str::to_string),
+        })
+    }
+
+    /// Where the copy goes, as short as it is told apart: its folder and its own name.
+    fn short(&self) -> String {
+        let parts: Vec<&str> = self.to.trim_end_matches('/').rsplit('/').take(2).collect();
+        parts.into_iter().rev().collect::<Vec<_>>().join("/")
+    }
+
+    /// The status line's: `Mirror: share/2026-12-01T10-00-00-42`, or that it fails.
+    pub fn line(&self) -> String {
+        if self.ok { format!("Mirror: {}", self.short()) } else { format!("Mirror failing: {}", self.short()) }
+    }
+
+    /// What pointing at the line says.
+    pub fn help(&self) -> String {
+        match (&self.error, self.ok) {
+            (Some(error), false) => format!("Copying the session to {} fails: {error}. Recording goes on; the mirror is tried again", self.to),
+            _ => format!("Every file of the session is copied to {} as well", self.to),
         }
     }
 }
@@ -500,9 +609,14 @@ impl WinState {
                     browser: bridge["browser"].as_str().map(str::to_string),
                 });
                 self.status.wireguard = WgStatus::of(&said["wireguard"]);
+                self.status.auto_save = AutoSaveStatus::of(&said["auto_save"]);
+                self.status.mirror = MirrorStatus::of(&said["mirror"]);
             }
             // Without a proxy to ask there is no bridge either, and no WireGuard.
-            None if self.proxy().is_none() => (self.status.bridge, self.status.wireguard) = (None, None),
+            None if self.proxy().is_none() => {
+                (self.status.bridge, self.status.wireguard) = (None, None);
+                (self.status.auto_save, self.status.mirror) = (None, None);
+            }
             // A proxy that is being asked on a worker: what it said last stands until it
             // has answered ([`WinState::refresh_status_soon`]).
             None => {}
@@ -1760,6 +1874,13 @@ fn status_line(s: &WinState, ui: &Rc<Ui>) -> El {
             .cursor(Cursor::Pointer).role("button").label("Copy the session's path").help("Copy the session's path")
             .on_press_tx(move |_: &mut WinState, tx: &mut Tx| tx.copy(dir.to_string_lossy().into_owned()))
             .child(small(name, ui.text_muted)));
+    }
+    // How the session is kept: the limits on old sessions, and its mirror.
+    if let Some(auto_save) = &s.status.auto_save {
+        line = line.child(small(auto_save.line(), if auto_save.failing() { ui.accent_amber } else { ui.text_muted }).key("status-auto-save").help(auto_save.help()));
+    }
+    if let Some(mirror) = &s.status.mirror {
+        line = line.child(small(mirror.line(), if mirror.ok { ui.text_muted } else { ui.accent_amber }).key("status-mirror").help(mirror.help()));
     }
     if let Some(wireguard) = &s.status.wireguard {
         line = line.child(small(wireguard.line(), ui.text_muted).key("status-wireguard").help(format!("WireGuard listens on {} (UDP)", wireguard.addr)));

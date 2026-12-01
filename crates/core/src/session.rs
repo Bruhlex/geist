@@ -90,6 +90,9 @@ pub struct Session {
     /// The hosts of https exchanges whose responses offered HTTP/3 (`Alt-Svc: h3=…`): what a
     /// launched browser is offered to speak HTTP/3 with ([`crate::browser`]).
     h3_hosts: Mutex<std::collections::BTreeSet<String>>,
+    /// The mirror every file written here is handed to, once there is one
+    /// ([`crate::replica`]). Nothing waits for it.
+    replica: std::sync::OnceLock<Arc<crate::replica::Replica>>,
 }
 
 /// What is known about an exchange when it starts.
@@ -510,6 +513,7 @@ impl Session {
             next_conn: AtomicU64::new(1),
             recording: AtomicBool::new(true),
             h3_hosts: Mutex::new(std::collections::BTreeSet::new()),
+            replica: std::sync::OnceLock::new(),
         }))
     }
 
@@ -523,6 +527,19 @@ impl Session {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// From now on every file written into the session is handed to `replica` as well.
+    pub(crate) fn mirror_into(&self, replica: Arc<crate::replica::Replica>) {
+        let _ = self.replica.set(replica);
+    }
+
+    /// The file `name` (relative to the session directory) has just been written: the
+    /// mirror, when there is one, is told. It takes the name and returns at once.
+    pub(crate) fn wrote(&self, name: &str) {
+        if let Some(replica) = self.replica.get() {
+            replica.changed(name);
+        }
     }
 
     /// Switches recording off or on. While it is off the proxy forwards as ever and what
@@ -539,6 +556,7 @@ impl Session {
         let text = format!("{{\"kind\":\"recording\",\"on\":{on}}}");
         match index.write_all(format!("{text}\n").as_bytes()) {
             Ok(()) => {
+                self.wrote("index.jsonl");
                 let _ = self.lines.send(text);
             }
             Err(e) => {
@@ -613,6 +631,9 @@ impl Session {
         if let Some(head) = &writer.meta.req_head_raw {
             let name = writer.name("raw", "reqhead");
             let written = private_file(&self.dir.join(&name)).and_then(|mut f| f.write_all(head));
+            if written.is_ok() {
+                self.wrote(&name);
+            }
             let _ = writer.keep_failure(&name, written);
         }
         let written = writer.write_in_flight().and_then(|()| {
@@ -726,6 +747,7 @@ impl Session {
         if counted {
             self.written.fetch_add(1, Ordering::Relaxed);
         }
+        self.wrote("index.jsonl");
         text.pop();
         // No subscribers is not an error.
         let _ = self.lines.send(text);
@@ -846,6 +868,9 @@ impl ExchangeWriter {
         }
         let name = self.name("raw", "req");
         let written = self.req.write(&self.session.dir.join(&name), chunk);
+        if written.is_ok() {
+            self.session.wrote(&name);
+        }
         self.keep_failure(&name, written)
     }
 
@@ -944,6 +969,9 @@ impl ExchangeWriter {
         }
         let name = self.name("raw", ext);
         let written = private_file(&self.session.dir.join(&name)).and_then(|mut f| f.write_all(body));
+        if written.is_ok() {
+            self.session.wrote(&name);
+        }
         self.keep_failure(&name, written).ok().map(|()| body.len() as u64)
     }
 
@@ -1025,10 +1053,13 @@ impl ExchangeWriter {
         }
         let mut json = serde_json::to_vec_pretty(raw).map_err(json_error)?;
         json.push(b'\n');
-        let path = self.session.dir.join(self.name("raw", "json"));
+        let name = self.name("raw", "json");
+        let path = self.session.dir.join(&name);
         let tmp = self.session.dir.join(self.name("raw", "json.tmp"));
         private_file(&tmp).and_then(|mut f| f.write_all(&json))?;
-        fs::rename(&tmp, &path)
+        fs::rename(&tmp, &path)?;
+        self.session.wrote(&name);
+        Ok(())
     }
 
     /// Puts what is known so far on disk, for the case that the proxy does not live to see
@@ -1058,6 +1089,9 @@ impl ExchangeWriter {
         }
         let name = self.name("raw", "res");
         let written = self.res.write(&self.session.dir.join(&name), chunk);
+        if written.is_ok() {
+            self.session.wrote(&name);
+        }
         self.keep_failure(&name, written)
     }
 
@@ -1176,6 +1210,9 @@ impl ExchangeWriter {
         });
         let text = with_ws_section(text, dir, raw.seq, &raw.res_headers);
         let written = private_file(&dir.join(&txt_name)).and_then(|mut f| f.write_all(text.as_bytes()));
+        if written.is_ok() {
+            self.session.wrote(&txt_name);
+        }
         late_failure(&txt_name, written, &mut raw);
 
         let appended = self.session.append(

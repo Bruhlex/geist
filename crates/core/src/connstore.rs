@@ -392,8 +392,9 @@ impl ConnRecord {
         let whole = |name: &str, content: &[u8]| {
             let tmp = dir.join(format!("{name}.tmp"));
             let written = private_file(&tmp).and_then(|mut f| f.write_all(content)).and_then(|()| fs::rename(&tmp, dir.join(name)));
-            if let Err(e) = written {
-                self.failed(name, &e);
+            match written {
+                Ok(()) => self.session.wrote(name),
+                Err(e) => self.failed(name, &e),
             }
         };
         match serde_json::to_vec_pretty(&record).map_err(json_error) {
@@ -423,6 +424,9 @@ impl ConnRecord {
             };
             file.write_all(lines)
         })();
+        if written.is_ok() {
+            self.session.wrote(&name);
+        }
         if let Err(e) = written {
             // Nothing more is written: a log with a hole in it would pass for the whole.
             log.broken = true;

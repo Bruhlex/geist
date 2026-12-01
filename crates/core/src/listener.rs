@@ -108,6 +108,15 @@ pub(crate) struct Shared {
     pub instance: String,
     /// The bandwidth a `per_host` throttle gives each host ([`crate::throttle`]).
     pub throttles: crate::throttle::Hosts,
+    /// The proxy's own sessions and how many are kept ([`crate::autosave`]).
+    pub auto_save: crate::autosave::AutoSave,
+    /// This run's marker, locked while it runs: its session is in use. `None` for a session
+    /// that is not one of the proxy's own.
+    pub auto_save_marker: Option<std::fs::File>,
+    /// What the limits removed since the start.
+    pub auto_saved: Mutex<crate::autosave::Tally>,
+    /// The mirror of the session (`--mirror`), when there is one ([`crate::replica`]).
+    pub replica: Option<Arc<crate::replica::Replica>>,
 }
 
 impl Shared {

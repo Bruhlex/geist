@@ -10,7 +10,11 @@
 //!   (the WireGuard endpoint of this run, [`crate::wg`]: `rx` and `tx` are bytes of IP
 //!   packets from and to the device; no key is ever part of it), and
 //!   `"quic":{"h3":"127.0.0.1:9999"|null,"connections":N,"handshaking":N}|null` (the QUIC
-//!   side, [`crate::quic`], once something needed it: `h3` is the `--h3` listener)
+//!   side, [`crate::quic`], once something needed it: `h3` is the `--h3` listener), and
+//!   `"auto_save":{"dir":"…","keep":N|null,"max_bytes":N|null,"own":true|false,"removed":N,"removed_bytes":N,"error":null|"…"}|null`
+//!   (the limits on the proxy's old sessions, [`crate::autosave`]; `null` without any) and
+//!   `"mirror":{"to":"…","ok":true|false,"error":null|"…","pending":N,"copied":N}|null` (the
+//!   copy of the session, [`crate::replica`])
 //! - `{"cmd":"record","on":true|false}` → recording is switched on or off
 //!   ([`crate::session::Session::set_recording`]), then `{"ok":true,"recording":true|false}`;
 //!   without an `on` that is `true` or `false`, `{"ok":false,"error":"…"}` and nothing changes
@@ -281,6 +285,10 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
                 // Where devices join and who they are; never a key.
                 "wireguard": crate::wg::stack::status(&shared),
                 "quic": shared.quic.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|quic| quic.status()),
+                // How many old sessions are kept, and what was removed (`--auto-save-…`).
+                "auto_save": crate::autosave::status(&shared),
+                // Where the session is copied to, and whether that works (`--mirror`).
+                "mirror": shared.replica.as_ref().map(|replica| replica.status()),
             }),
             // Answered once the proxy has stopped: listeners closed, connections ended,
             // exchanges in flight written, the socket file gone.

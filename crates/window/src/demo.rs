@@ -32,7 +32,7 @@ use crate::menu::{Certificate, Extension};
 use crate::rules_ui::{Kind, Preset};
 use crate::model::View;
 use crate::viewers::Viewer;
-use crate::window::{BridgeStatus, Origin, RepeatDialog, Screen, Status, Tab, WgStatus, WinState};
+use crate::window::{AutoSaveStatus, BridgeStatus, MirrorStatus, Origin, RepeatDialog, Screen, Status, Tab, WgStatus, WinState};
 
 pub const SCENES: &[(&str, fn(&mut WinState))] = &[
     // The window's own proxy has just started and nothing has gone through it yet.
@@ -87,6 +87,31 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         s.status.origin = Origin::Attached;
         s.model.set_stopped();
         s.select(Some(15));
+    }),
+    // A run that keeps ten sessions and 20 GB of them, and copies its session to a share:
+    // both said in the status line.
+    ("proxy-auto-save", |s| {
+        fill(s);
+        s.select(Some(4));
+        s.status.auto_save = Some(AutoSaveStatus {
+            dir: "/Users/you/Library/Caches/geist/sessions".into(),
+            keep: Some(10),
+            max_bytes: Some(20_000_000_000),
+            removed: 3,
+            removed_bytes: 1_840_000_000,
+            error: None,
+        });
+        s.status.mirror = Some(MirrorStatus { to: "/Volumes/team-share/2026-12-01T09-41-07-4211".into(), ok: true, error: None });
+    }),
+    // The share went away: the mirror says so, and recording goes on.
+    ("proxy-mirror-failing", |s| {
+        fill(s);
+        s.select(Some(4));
+        s.status.mirror = Some(MirrorStatus {
+            to: "/Volumes/team-share/2026-12-01T09-41-07-4211".into(),
+            ok: false,
+            error: Some("/Volumes/team-share/2026-12-01T09-41-07-4211: No such file or directory (os error 2)".into()),
+        });
     }),
     // The tabs of the detail pane, each on the exchange that has most to show there.
     ("proxy-overview", |s| show(s, CART, Tab::Overview)),
@@ -592,6 +617,8 @@ fn ruled_live(s: &mut WinState) {
             breakpoint_timeout: None,
             wireguard: None,
             quic: geist_core::QuicConfig::default(),
+            auto_save: Default::default(),
+            mirror: None,
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;
@@ -788,6 +815,8 @@ fn own(s: &mut WinState) {
             breakpoint_timeout: None,
             wireguard: None,
             quic: geist_core::QuicConfig::default(),
+            auto_save: Default::default(),
+            mirror: None,
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;

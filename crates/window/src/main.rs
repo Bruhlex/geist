@@ -13,6 +13,8 @@
 //! session without a window (`--list-scenes` names them).
 
 mod actions;
+#[cfg(test)]
+mod autosave_tests;
 mod breakpoint_ui;
 #[cfg(test)]
 mod breakpoint_tests;
@@ -155,6 +157,10 @@ fn start_proxy(args: &Args) -> io::Result<(geist_core::RunningProxy, tokio::runt
         breakpoint_timeout: None,
         wireguard: None,
         quic: geist_core::QuicConfig::default(),
+        // Its session is made in the sessions directory, as `geist run` makes it: marked as
+        // one of the proxy's own. The window sets no limits.
+        auto_save: geist_core::autosave::AutoSave { dir: session::default_sessions_dir(), own: true, ..Default::default() },
+        mirror: None,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let running = match runtime.block_on(Proxy::start(cfg(true))) {

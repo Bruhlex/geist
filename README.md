@@ -95,7 +95,9 @@ ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your
 | `--rules PATH` | The rule file: read at the start, written when rules are set. Default: `rules.json` in the CA directory. A file that is not there is no rules; one with a rule that cannot be applied stops the start, naming the rule. See "Changing traffic: the rules". |
 | `--breakpoint-timeout SECONDS` | How long a breakpoint holds an exchange nobody answers before it goes on as it is. Default: 300. See "Breakpoints". |
 | `--bridge [PORT]` | Listen for the Chrome extension on `127.0.0.1`, port 7778 unless one is given. Off unless asked for (the window's own proxy has it on). See "The Chrome extension". |
-| `--session DIR` | Where to record. Default: a new directory under the cache directory (`GEIST_SESSIONS` changes where). A directory that exists must be empty (it is used as it is; its permissions are not changed); one that holds anything is refused. |
+| `--session DIR` | Where to record. Default: a new directory under the cache directory (`GEIST_SESSIONS` changes where), marked as one of the proxy's own (`auto-save.json`). A directory that exists must be empty (it is used as it is; its permissions are not changed); one that holds anything is refused. A directory given here is never marked, and never removed by the limits below. |
+| `--auto-save-keep N`, `--auto-save-max-gb G` | Keep at most `N` sessions, or `G` gigabytes (10⁹ bytes) of them, in the sessions directory, this run's among them: older ones the proxy made there itself are removed, the oldest first, at the start and every minute. Off unless asked for. See "Keeping sessions". |
+| `--mirror DIR` | Also write every file of the session into `DIR/<session name>` as it is written: a shared folder, a second disk. Recording never waits for it; a mirror that fails is said once and tried again. See "Keeping sessions". |
 | `--ca-dir DIR`, `--control PATH` | The CA directory; the control socket. Default socket: `geist-<port>.sock` in `$TMPDIR` (on macOS the user's own temporary directory, mode 0700) when it is a directory only this user can enter and the path fits a Unix socket's 103 bytes, else in the default configuration directory; never in `/tmp`. At the control path only a stale socket of this user's is ever replaced: any other file there, or a socket of another user, is an error and is left alone. |
 
 Stop it with Ctrl-C, or from another terminal:
@@ -1767,6 +1769,7 @@ taken over leaves the new one alone when it quits or stops.
   raw/conn/000001.events.jsonl   that connection's handshake events and every HTTP/2 frame, one JSON object a line
   tls/000001.txt                 the same connection as text
   marks.json           bookmarks, highlights, strikethrough and the selection, when there are any (see "Marks")
+  auto-save.json       in a session the proxy made in its sessions directory: that it did, and when (see "Keeping sessions")
   imported.json        a session read from a HAR file: where from, by what, how many entries (see "HAR and cURL")
 ```
 
@@ -1809,7 +1812,8 @@ what had arrived**: `show` lists it as `unfinished` and prints its request, the 
 head if there was one and the bodies so far. If you read `index.jsonl` yourself, skip
 `"kind":"begin"` lines whose `seq` has an `http` line, the `"kind":"conn"` lines, which
 are connections and have no `seq`, the `"kind":"recording"` lines, which say that recording
-was switched off or on ("Recording off and on"), and the `"kind":"ws"` and
+was switched off or on ("Recording off and on"), the `"kind":"auto-save"` and
+`"kind":"mirror"` lines (see "Keeping sessions"), and the `"kind":"ws"` and
 `"kind":"breakpoint"` lines, which carry the `seq` of the exchange whose WebSocket, or
 whose hold at a breakpoint, they tell of (see "WebSocket", "Breakpoints")
 (`jq 'select(.kind == "http" or .kind == "tunnel")'`
@@ -1846,6 +1850,68 @@ and `--raw` is never touched. Or use the files directly:
 grep -l 'Set-Cookie' "$SESSION"/http/*.txt
 jq -c 'select(.kind == "http" and .status >= 400) | [.seq, .status, .url]' "$SESSION/index.jsonl"
 ```
+
+### Keeping sessions: auto-save limits and a mirror
+
+A session is never deleted unless the limits are asked for. With them, `run` keeps the
+sessions directory (`GEIST_SESSIONS`, else `~/Library/Caches/geist/sessions`) within
+bounds:
+
+```
+geist run --auto-save-keep 10                 # this session and the 9 before it
+geist run --auto-save-max-gb 20               # at most 20 GB of sessions, this one included
+geist run --mirror /Volumes/team-share/geist  # every file also in /Volumes/team-share/geist/<session name>
+```
+
+```
+session      /Users/you/Library/Caches/geist/sessions/2026-12-01T09-41-07-4211
+auto-save    keep 10 sessions in /Users/you/Library/Caches/geist/sessions; removed 1 at start
+             removed /Users/you/Library/Caches/geist/sessions/2026-11-20T08-02-11-3907 (412 MB, started 2026-11-20T08:02:11.044+01:00)
+mirror       /Volumes/team-share/geist/2026-12-01T09-41-07-4211
+```
+
+**What the limits remove.** Only sessions the proxy made itself in that directory: a
+session started without `--session` gets a small file, `auto-save.json`
+(`{"version":1,"started":"…","pid":…}`), and only directories directly in the sessions
+directory that carry it (a regular file, the directory itself not a link) are ever
+looked at. A directory given with `--session` has no marker, wherever it is; a session
+made before markers existed has none either; neither is ever removed. The running
+session is never removed, and neither is one another proxy is recording into (it holds
+its marker locked while it runs). The sessions are taken in the order they were started,
+and the oldest are removed until no more than `N` are left and they take no more than `G`
+GB together, the running one counted. A session's size is the sum of its files' sizes,
+read from the files. When what is in use is over a limit by itself, everything else goes
+and the limit stays exceeded. A session that cannot be removed whole loses its marker
+last, so it is tried again the next time. The limits are applied when the proxy starts
+and then once a minute, not on every write; each removal is one line in the running
+session's index, `{"kind":"auto-save","t":"…","removed":"<name>","bytes":N,"started":"…"}`,
+and `run` prints it (`auto-save: removed …`); a time they could not be applied is a line
+with `"error"`. `status` says how they stand (`auto_save`: the limits, how many were
+removed and their bytes, the last error), and the window's status line shows them
+(`Auto-save: keep 10 · 20 GB`).
+
+**The mirror.** Every file the session gets is also written into `DIR/<session name>`,
+under the same path: the index, `raw/` (bodies, records, connection records and event
+logs, WebSocket frames), `http/`, `tls/`, `marks.json`. A file that is appended to (the
+index, a body, an event log) is copied from where its copy ends; any other whole, to a
+temporary name and renamed. The copy is made by a thread of the mirror's own: whatever
+writes into the session hands it the file's name and goes on, into a set of at most
+4096 names (a name named again before it was copied is copied once; names that do not
+fit make the next round compare the whole directory instead). Files the proxy does not
+write itself (`marks.json`, written by the window or `geist mark`) are found by a look
+at the session's top level every two seconds. When the proxy stops, a last pass makes
+the copy whole (it is given ten seconds). The copy is private like the session
+(directories 0700, files 0600). `DIR` may not be inside the session, and the session not
+inside its copy (nor the copy the session itself: `--mirror` naming the sessions
+directory): refused at start.
+
+**A mirror that fails costs the recording nothing.** When a copy fails (the share went
+away, its disk is full) the index says so once, `{"kind":"mirror","t":"…","ok":false,"to":"…","error":"…"}`,
+and `run` prints it; nothing is copied for 30 seconds and what was named meanwhile is not
+kept; then the mirror tries again with a whole comparison, and when that works the index
+says `{"kind":"mirror","ok":true,…}`. At most one attempt every 30 seconds. `status` has
+`mirror`: where it goes, whether it works and why not, how many files wait. The window's
+status line says `Mirror: share/<session>`, in amber `Mirror failing: …` when it fails.
 
 ### HAR and cURL
 
@@ -2586,6 +2652,10 @@ What follows from mirroring:
   upstream proxy resolves the name itself); each such exchange then has the note `client
   connected to <ip:port> for <name>; the request went through the upstream proxy…`.
 - An `https://` upstream proxy is not supported; use `http://` or `socks5://`.
+- **Auto-save removes only sessions made by this version or later** (they carry
+  `auto-save.json`); older ones are left for you to delete. A mirror is a copy, not a
+  second recording: what failed to be copied while the mirror was failing is copied when
+  it works again, and not before.
 - Request trailers are recorded but not forwarded. `grep --body` reads each body into
   memory.
 - The helpers for trusting the CA are macOS only, and so are naming the client's process

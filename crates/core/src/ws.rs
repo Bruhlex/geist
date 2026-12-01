@@ -494,7 +494,10 @@ impl Recorder {
         let made = crate::session::private_dir(&session.dir().join("raw/ws"))
             .and_then(|()| OpenOptions::new().append(true).create(true).mode(0o600).open(session.dir().join(&name)));
         let (file, failed) = match made {
-            Ok(file) => (Some(file), None),
+            Ok(file) => {
+                session.wrote(&name);
+                (Some(file), None)
+            }
             Err(e) => {
                 let what = format!("{name}: {e}");
                 session.complain(&what);
@@ -526,6 +529,7 @@ impl Recorder {
         st.shown[side] += bytes.len() as u64;
         let mut frames = std::mem::take(&mut st.scratch);
         st.taps[side].feed(bytes, &mut frames);
+        let wrote = !frames.is_empty() && st.file.is_some();
         for frame in frames.drain(..) {
             st.frames[side] += 1;
             st.bytes[side] += frame.length;
@@ -545,6 +549,9 @@ impl Recorder {
             }
         }
         st.scratch = frames;
+        if wrote {
+            self.session.wrote(&file_name(self.seq));
+        }
     }
 
     /// What the exchange's note says of the connection after its head.

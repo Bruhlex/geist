@@ -88,6 +88,8 @@ fn with_own_proxy(tmp: &tempfile::TempDir) -> (WinState, PathBuf) {
             breakpoint_timeout: None,
             wireguard: None,
             quic: geist_core::QuicConfig::default(),
+            auto_save: Default::default(),
+            mirror: None,
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;
