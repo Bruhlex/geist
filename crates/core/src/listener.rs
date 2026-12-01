@@ -96,6 +96,8 @@ pub(crate) struct Shared {
     pub quic: Mutex<Option<Arc<crate::quic::QuicSide>>>,
     /// The UDP ports of a device's traffic that are read as QUIC.
     pub quic_ports: Vec<u16>,
+    /// How HTTP/3 requests go to sites.
+    pub h3_upstream: crate::H3Upstream,
 }
 
 impl Shared {
@@ -1336,6 +1338,12 @@ pub(crate) trait StreamOut: Send + 'static {
     fn send_data(&mut self, data: Bytes, end_stream: bool) -> io::Result<()>;
     /// Queues the fields that end the response.
     fn send_trailers(&mut self, trailers: Vec<Header>) -> io::Result<()>;
+    /// Queues an informational response (1xx, `103 Early Hints`) ahead of the response.
+    /// Not every stream can carry one: an error says why not.
+    fn send_informational(&mut self, status: u16, headers: Vec<Header>) -> io::Result<()> {
+        let _ = (status, headers);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "the proxy's HTTP/2 server sends no informational responses"))
+    }
     /// Waits until everything queued has been written; an error when the stream ended with
     /// some of it unwritten.
     fn sent(&self) -> impl Future<Output = io::Result<()>> + Send + '_;
@@ -1361,7 +1369,8 @@ pub(crate) enum Reset {
 pub(crate) enum StreamProto {
     /// HTTP/2: the site is spoken to in HTTP/2 as well.
     H2,
-    /// HTTP/3: to the site over TCP, in the version the site chooses (`--h3-upstream h2`).
+    /// HTTP/3: to the site over TCP, in the version the site chooses (`--h3-upstream h2`),
+    /// or over QUIC (`--h3-upstream quic`).
     H3,
 }
 
@@ -1675,8 +1684,11 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
         connect_to,
         identity,
     };
+    // HTTP/3 over QUIC where that is asked for and possible (only https:// goes over QUIC).
+    let over_quic = proto == StreamProto::H3 && shared.h3_upstream == crate::H3Upstream::Quic && https;
     let send: Pin<Box<dyn Future<Output = Result<crate::upstream::UpstreamResponse, UpstreamError>> + Send + '_>> = match proto {
         StreamProto::H2 => Box::pin(shared.upstream.send(upstream_request)),
+        StreamProto::H3 if over_quic => Box::pin(shared.upstream.send_quic(upstream_request)),
         // The client's HTTP/3 is not the site's to see: the site is offered what the
         // identity offers over TCP, and answers in what it chooses.
         StreamProto::H3 => Box::pin(shared.upstream.send_any_version(upstream_request)),
@@ -1716,11 +1728,30 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
         }
     };
 
-    if proto == StreamProto::H3 {
+    if over_quic {
+        record.note(
+            "the client spoke HTTP/3 to the proxy; the request went to the site over QUIC in HTTP/3 (--h3-upstream quic): by a plain QUIC client \
+             (quinn, h3, rustls), without browser emulation",
+        );
+    } else if proto == StreamProto::H3 {
         record.note(&format!(
-            "the client spoke HTTP/3 to the proxy; the request went to the site over TCP in {} (--h3-upstream h2)",
-            res.version.as_str()
+            "the client spoke HTTP/3 to the proxy; the request went to the site over TCP in {} (--h3-upstream {})",
+            res.version.as_str(),
+            match shared.h3_upstream {
+                crate::H3Upstream::H2 => "h2",
+                crate::H3Upstream::Quic => "quic, which takes https:// URLs only",
+            }
         ));
+    }
+    // What the site said before its response (103 Early Hints) goes ahead of it, where the
+    // client's stream can carry it.
+    for (status, fields) in &res.informational {
+        let shown: Vec<String> = fields.iter().map(|h| format!("{}: {}", h.name, String::from_utf8_lossy(&h.value))).collect();
+        let what = format!("the site sent {status} {} before its response ({})", reason_phrase(*status), shown.join("; "));
+        match out.send_informational(*status, for_stream_client(fields)) {
+            Ok(()) => record.note(&format!("{what}: passed on to the client")),
+            Err(e) => record.note(&format!("{what}: not passed on ({e})")),
+        }
     }
     if let Some(note) = url_for_note.and_then(|url| ctx.chosen_note(&url, res.remote_addr)) {
         record.note(&note);

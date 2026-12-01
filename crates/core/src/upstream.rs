@@ -41,6 +41,14 @@
 //! Headers go out in the client's order and spelling through `OrigHeaderMap`. That map is
 //! keyed by name: several lines of one name leave together, spelled like the first. When
 //! that is not what the client sent, [`UpstreamResponse::reordered`] says so.
+//!
+//! **HTTP/3 over QUIC** (`--h3-upstream quic`, [`Upstream::send_quic`]): the HTTP/3 requests
+//! the QUIC side reads can go to sites over QUIC instead, through a plain `quinn` + `h3`
+//! client on rustls — no browser emulation exists for QUIC in Rust yet, and every such
+//! exchange is labelled `plain-quic`. One QUIC connection per site name and address,
+//! reused while it lives, at most [`MAX_CLIENTS`] of them; the same roots as for TCP; never
+//! through an upstream proxy (QUIC cannot go through an HTTP or SOCKS proxy: refused at
+//! start). Header fields go out as an `http` map, grouped by name.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -169,14 +177,17 @@ impl Default for UpstreamConfig {
 pub enum HttpVersion {
     H1,
     H2,
+    /// Only what the QUIC client of `--h3-upstream quic` speaks with sites.
+    H3,
 }
 
 impl HttpVersion {
-    /// `HTTP/1.1` or `HTTP/2.0`, as a session records it.
+    /// `HTTP/1.1`, `HTTP/2.0` or `HTTP/3`, as a session records it.
     pub fn as_str(self) -> &'static str {
         match self {
             HttpVersion::H1 => "HTTP/1.1",
             HttpVersion::H2 => "HTTP/2.0",
+            HttpVersion::H3 => "HTTP/3",
         }
     }
 }
@@ -220,6 +231,9 @@ pub struct UpstreamResponse {
     /// Where the connection the request went over leads: the site, or the upstream proxy
     /// when one is configured.
     pub remote_addr: Option<SocketAddr>,
+    /// Informational responses (1xx: `103 Early Hints`) the site sent before this one, in
+    /// order. Only the QUIC client hands them over; the TCP client keeps them to itself.
+    pub informational: Vec<(u16, Vec<Header>)>,
 }
 
 #[derive(Debug)]
@@ -454,6 +468,9 @@ pub struct Upstream {
     /// How many rehearsals are still to fail, in a test of what a failure leaves behind.
     #[cfg(test)]
     failing_rehearsals: std::sync::atomic::AtomicUsize,
+    /// The plain QUIC client of `--h3-upstream quic`, and the identity it is.
+    quic: QuicClient,
+    plain_quic: Arc<ClientIdentity>,
 }
 
 fn find_profile(name: &str) -> Result<Profile, UpstreamError> {
@@ -492,6 +509,13 @@ impl Upstream {
             #[cfg(test)]
             failing_rehearsals: std::sync::atomic::AtomicUsize::new(0),
             fixed: Arc::new(fixed),
+            quic: QuicClient::new(),
+            plain_quic: Arc::new(ClientIdentity::new(
+                "plain-quic",
+                None,
+                "--h3-upstream quic: HTTP/3 requests go to sites over QUIC by a plain client (quinn, h3, rustls), without browser emulation".into(),
+                Make::Plain,
+            )),
             cfg: cfg.clone(),
             // The proxy is named, its credentials are not: this goes into every record.
             label: match cfg.proxy.as_deref().and_then(crate::tls::via_label) {
@@ -824,7 +848,9 @@ impl Upstream {
         if unforced.is_none() && !any_version {
             builder = builder.version(match req.version {
                 HttpVersion::H1 => wreq::Version::HTTP_11,
-                HttpVersion::H2 => wreq::Version::HTTP_2,
+                // (An HTTP/3 request goes to a site over TCP in what that site chooses:
+                // `send_any_version`. Were one forced here, HTTP/2 is the nearest.)
+                HttpVersion::H2 | HttpVersion::H3 => wreq::Version::HTTP_2,
             });
         }
         builder = builder.default_headers(false).headers(headers).orig_headers(orig);
@@ -869,7 +895,252 @@ impl Upstream {
             trailers: trailers.clone(),
             body: Box::pin(Frames { response: Box::pin(res), trailers, _identity: identity }),
             reordered,
+            informational: Vec::new(),
         })
+    }
+
+    /// The identity of every HTTP/3 request that goes to sites over QUIC: `plain-quic`.
+    pub(crate) fn plain_quic(&self) -> Arc<ClientIdentity> {
+        self.plain_quic.clone()
+    }
+
+    /// Sends an HTTP/3 request to its site over QUIC, by the plain client (see the module):
+    /// returns once the response head is there; the body follows as a stream. The request
+    /// body goes up beside it. `req.version` and `req.identity` are not looked at.
+    pub(crate) async fn send_quic(&self, req: UpstreamRequest) -> Result<UpstreamResponse, UpstreamError> {
+        let method = http::Method::from_bytes(req.method.as_bytes()).map_err(|_| UpstreamError::Request(format!("invalid method {:?}", req.method)))?;
+        if self.cfg.proxy.is_some() {
+            return Err(UpstreamError::Config("QUIC cannot go through the upstream proxy: --h3-upstream quic and --upstream-proxy do not go together".into()));
+        }
+        let (host, port) = crate::tls::url_target(&req.url, "https").filter(|_| req.url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:"))).ok_or_else(|| {
+            UpstreamError::Request(format!("{} is not an https:// URL: only those go over QUIC", req.url))
+        })?;
+        if !req.allow_local && crate::tls::is_localhost_name(&host) {
+            return Err(UpstreamError::LocalTarget(crate::tls::local_target_refusal(&host)));
+        }
+        // Where: the address the client chose, else every address of the name (tried in
+        // turn, a quarter of a second apart, the first to answer taken).
+        let candidates: Vec<SocketAddr> = match req.connect_to {
+            Some(addr) => vec![addr],
+            None => tokio::net::lookup_host((host.as_str(), port)).await.map_err(|e| UpstreamError::Send(format!("{host}: {e}")))?.collect(),
+        };
+        let candidates: Vec<SocketAddr> = candidates.into_iter().filter(|addr| req.allow_local || !crate::tls::is_local_target(addr.ip())).collect();
+        if candidates.is_empty() {
+            return Err(match req.allow_local {
+                true => UpstreamError::Send(format!("{host} has no address")),
+                false => UpstreamError::LocalTarget(crate::tls::local_target_refusal(&host)),
+            });
+        }
+        let (headers, _, reordered) = forwardable(&req.headers, HttpVersion::H3)?;
+        let mut request = http::Request::builder().method(method).uri(req.url.as_str()).body(()).map_err(|e| UpstreamError::Request(e.to_string()))?;
+        *request.headers_mut() = headers;
+        let (mut send, addr) = self.quic.connection(&self.cfg, &host, port, req.connect_to, &candidates).await?;
+        let stream = send.send_request(request).await.map_err(|e| UpstreamError::Send(format!("{host}:{port} over QUIC: {e}")))?;
+        let (mut up, mut down) = stream.split();
+        // The body goes up beside the response coming down; a body that broke off resets
+        // the stream, and the site knows it is not whole.
+        let upload = async move {
+            if let Some(mut body) = req.body {
+                while let Some(piece) = futures_util::StreamExt::next(&mut body).await {
+                    match piece {
+                        Ok(piece) if piece.is_empty() => {}
+                        Ok(piece) => {
+                            if up.send_data(piece).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => return up.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED),
+                    }
+                }
+            }
+            let _ = up.finish().await;
+        };
+        let uploading = tokio::spawn(upload);
+        let mut informational = Vec::new();
+        let head = loop {
+            let head = match down.recv_response().await {
+                Ok(head) => head,
+                Err(e) => {
+                    uploading.abort();
+                    return Err(UpstreamError::Send(format!("{host}:{port} over QUIC: {e}")));
+                }
+            };
+            if head.status().is_informational() && informational.len() < MAX_INFORMATIONAL {
+                informational.push((head.status().as_u16(), header_fields(head.headers())));
+                continue;
+            }
+            break head;
+        };
+        let trailers = Trailers::default();
+        let slot = trailers.clone();
+        // The upload is let go of with the body: a response read to its end, or dropped.
+        let body = futures_util::stream::unfold(Some((down, slot, AbortOnDrop(uploading))), |state| async move {
+            let (mut down, slot, uploading) = state?;
+            match down.recv_data().await {
+                Ok(Some(mut piece)) => {
+                    let len = bytes::Buf::remaining(&piece);
+                    let piece = bytes::Buf::copy_to_bytes(&mut piece, len);
+                    Some((Ok(piece), Some((down, slot, uploading))))
+                }
+                Ok(None) => {
+                    if let Ok(Some(fields)) = down.recv_trailers().await {
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(header_fields(&fields));
+                    }
+                    None
+                }
+                Err(e) => Some((Err(io::Error::other(e.to_string())), None)),
+            }
+        });
+        Ok(UpstreamResponse {
+            status: head.status().as_u16(),
+            version: HttpVersion::H3,
+            headers: header_fields(head.headers()),
+            body: Box::pin(futures_util::StreamExt::filter(body, |piece| std::future::ready(!matches!(piece, Ok(piece) if piece.is_empty())))),
+            trailers,
+            reordered,
+            remote_addr: Some(addr),
+            informational,
+        })
+    }
+}
+
+/// How many informational responses before the final one are taken; a site that sends more
+/// is not waited for longer.
+const MAX_INFORMATIONAL: usize = 16;
+
+/// A task that ends when this is let go of.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The fields of an `http` map, in its order, a name as often as it has values.
+fn header_fields(map: &http::HeaderMap) -> Vec<Header> {
+    map.iter().map(|(name, value)| Header::new(name.as_str(), value.as_bytes())).collect()
+}
+
+type QuicSendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+
+/// The plain QUIC client: endpoints (one for IPv4, one for IPv6, made when first needed),
+/// and the connections to sites, reused while they live.
+struct QuicClient {
+    endpoints: tokio::sync::Mutex<(Option<quinn::Endpoint>, Option<quinn::Endpoint>)>,
+    config: std::sync::OnceLock<Result<quinn::ClientConfig, String>>,
+    /// By site name, port and the address the client chose (if it did); the newest last.
+    connections: Mutex<VecDeque<(QuicKey, quinn::Connection, QuicSendRequest)>>,
+}
+
+type QuicKey = (String, u16, Option<SocketAddr>);
+
+impl QuicClient {
+    fn new() -> QuicClient {
+        QuicClient { endpoints: tokio::sync::Mutex::new((None, None)), config: std::sync::OnceLock::new(), connections: Mutex::new(VecDeque::new()) }
+    }
+
+    /// TLS 1.3 with the roots wreq trusts and the extra ones, `h3`, no early data.
+    fn config(&self, cfg: &UpstreamConfig) -> Result<quinn::ClientConfig, UpstreamError> {
+        let made = self.config.get_or_init(|| {
+            use rustls::pki_types::pem::PemObject;
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+                let _ = roots.add(cert.clone());
+            }
+            if let Some(pem) = &cfg.extra_roots_pem {
+                for cert in rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                    roots.add(cert.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                }
+            }
+            let mut tls = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![b"h3".to_vec()];
+            let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| e.to_string())?;
+            let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+            let mut transport = quinn::TransportConfig::default();
+            transport.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(30_000))));
+            config.transport_config(Arc::new(transport));
+            Ok(config)
+        });
+        made.clone().map_err(UpstreamError::Config)
+    }
+
+    async fn endpoint(&self, v6: bool) -> Result<quinn::Endpoint, UpstreamError> {
+        let mut endpoints = self.endpoints.lock().await;
+        let slot = if v6 { &mut endpoints.1 } else { &mut endpoints.0 };
+        if let Some(endpoint) = slot {
+            return Ok(endpoint.clone());
+        }
+        let bind: SocketAddr = if v6 { "[::]:0".parse().expect("an address") } else { "0.0.0.0:0".parse().expect("an address") };
+        let endpoint = quinn::Endpoint::client(bind).map_err(|e| UpstreamError::Config(format!("the QUIC client's socket: {e}")))?;
+        *slot = Some(endpoint.clone());
+        Ok(endpoint)
+    }
+
+    /// A connection to `name` at one of `candidates`: one that lives, or a new one. Returns
+    /// where it leads.
+    async fn connection(&self, cfg: &UpstreamConfig, name: &str, port: u16, chosen: Option<SocketAddr>, candidates: &[SocketAddr]) -> Result<(QuicSendRequest, SocketAddr), UpstreamError> {
+        let key = (name.to_ascii_lowercase(), port, chosen);
+        {
+            let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+            connections.retain(|(_, conn, _)| conn.close_reason().is_none());
+            if let Some(at) = connections.iter().position(|(k, conn, _)| *k == key && candidates.contains(&conn.remote_address())) {
+                let entry = connections.remove(at).expect("the position just found");
+                let found = (entry.2.clone(), entry.1.remote_address());
+                connections.push_back(entry);
+                return Ok(found);
+            }
+        }
+        let config = self.config(cfg)?;
+        let failed = |e: &dyn fmt::Display| UpstreamError::Send(format!("{name}:{port} over QUIC: {e}"));
+        // The addresses in turn, each a quarter of a second after the one before unless that
+        // one has failed already; the first handshake through wins (RFC 8305, roughly).
+        let mut attempts = futures_util::stream::FuturesUnordered::new();
+        let mut waiting = candidates.iter().copied();
+        let mut last = None;
+        let deadline = tokio::time::sleep(cfg.connect_timeout);
+        tokio::pin!(deadline);
+        let mut next = tokio::time::Instant::now();
+        let conn = loop {
+            let more = waiting.len() > 0;
+            if !more && attempts.is_empty() {
+                return Err(failed(&last.unwrap_or_else(|| "no address answered".to_string())));
+            }
+            tokio::select! {
+                () = &mut deadline => return Err(failed(&"no QUIC handshake in time")),
+                () = tokio::time::sleep_until(next), if more => {
+                    let addr = waiting.next().expect("there is one more");
+                    let (endpoint, config) = (self.endpoint(addr.is_ipv6()).await?, config.clone());
+                    attempts.push(async move { endpoint.connect_with(config, addr, name).map_err(|e| format!("{addr}: {e}"))?.await.map_err(|e| format!("{addr}: {e}")) });
+                    next = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+                }
+                Some(attempt) = futures_util::StreamExt::next(&mut attempts), if !attempts.is_empty() => match attempt {
+                    Ok(conn) => break conn,
+                    Err(why) => {
+                        last = Some(why);
+                        next = tokio::time::Instant::now();
+                    }
+                },
+            }
+        };
+        drop(attempts);
+        let addr = conn.remote_address();
+        let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn.clone())).await.map_err(|e| failed(&e))?;
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        if connections.len() >= MAX_CLIENTS
+            && let Some((_, oldest, _)) = connections.pop_front()
+        {
+            oldest.close(quinn::VarInt::from_u32(0x100), b"");
+        }
+        connections.push_back((key, conn, send.clone()));
+        Ok((send, addr))
     }
 }
 
@@ -877,7 +1148,7 @@ impl Upstream {
 /// hop-by-hop names, or one the client named in `Connection`. On HTTP/2 `te: trailers` is
 /// not one of them: it is the one connection-level field HTTP/2 kept, and gRPC needs it.
 fn stays_on_the_hop(h: &Header, all: &[Header], version: HttpVersion) -> bool {
-    if h.name.eq_ignore_ascii_case("te") && version == HttpVersion::H2 {
+    if h.name.eq_ignore_ascii_case("te") && version != HttpVersion::H1 {
         return !h.value.trim_ascii().eq_ignore_ascii_case(b"trailers");
     }
     HOP_BY_HOP.iter().any(|hop| h.name.eq_ignore_ascii_case(hop)) || crate::listener::has_token(all, "connection", &h.name)

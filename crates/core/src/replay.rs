@@ -30,6 +30,10 @@
 //! profile, with the reason on the record. A record that is gone or cannot be used leaves
 //! the User-Agent to choose a profile by, and the exchange says so.
 //!
+//! **HTTP/3.** A repeat of an exchange of an HTTP/3 client goes out as that exchange did:
+//! over QUIC by the plain client when it went so (`plain-quic`, `--h3-upstream quic`), else
+//! over TCP as the stand-in the client's QUIC hello was given (it is never mirrored).
+//!
 //! **Recording off.** Both are refused while recording is off: their only result is the
 //! record.
 //!
@@ -300,11 +304,16 @@ struct Prepared {
     identity: Arc<ClientIdentity>,
     notes: Vec<String>,
     allow_local: bool,
+    /// Over QUIC, by the plain client: as the HTTP/3 exchange it repeats went.
+    quic: bool,
 }
 
 impl Prepared {
     /// The version the request is expected to go out in, before the site has chosen.
     fn expected(&self) -> HttpVersion {
+        if self.quic {
+            return HttpVersion::H3;
+        }
         self.version.unwrap_or(if self.https && self.identity.for_url(&self.url).offers_h2() { HttpVersion::H2 } else { HttpVersion::H1 })
     }
 }
@@ -499,11 +508,20 @@ async fn prepare(shared: &Shared, req: ComposeRequest, asked: &ReplayIdentity, s
     notes.extend(pseudo_note(&given, &method, &url));
 
     let user_agent = http1::header(&given, "user-agent").map(|value| String::from_utf8_lossy(value).into_owned());
-    let (identity, identity_notes) = resolve_identity(shared, asked, source, https, user_agent.as_deref(), &host_of(&url)).await?;
+    // A repeat of an HTTP/3 exchange that went to its site over QUIC goes so again.
+    let over_quic = https.then_some(source).flatten().filter(|_| *asked == ReplayIdentity::Recorded).filter(|raw| raw.proto == "HTTP/3" && raw.identity.as_deref() == Some("plain-quic"));
+    let (identity, identity_notes) = match over_quic {
+        Some(raw) => {
+            let identity = shared.upstream.plain_quic();
+            (identity, vec![format!("identity: plain-quic: exchange {} went to its site over QUIC, by the plain client, and so does this request", raw.seq)])
+        }
+        None => resolve_identity(shared, asked, source, https, user_agent.as_deref(), &host_of(&url)).await?,
+    };
+    let quic = over_quic.is_some();
     notes.extend(identity_notes);
     // The control socket is this machine's own (mode 0600): whoever asks is on this machine.
     let allow_local = crate::tls::local_targets_allowed(shared.local_targets, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-    Ok(Prepared { method, url, https, version, given, sent, body: Bytes::from(body), identity, notes, allow_local })
+    Ok(Prepared { method, url, https, version, given, sent, body: Bytes::from(body), identity, notes, allow_local, quic })
 }
 
 /// Begins the record of one sending of `prepared` and sets it going. Returns its number.
@@ -635,7 +653,9 @@ async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWrit
     let _ = record.request_body(&prepared.body);
     // The body is all there when the call is made: there is no later moment to tell.
     record.request_sent();
+    let over_quic = prepared.quic && request.url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:"));
     let answer = match prepared.version {
+        _ if over_quic => shared.upstream.send_quic(request).await,
         Some(_) => shared.upstream.send(request).await,
         None => shared.upstream.send_any_version(request).await,
     };

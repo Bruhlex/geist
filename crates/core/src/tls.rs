@@ -1108,6 +1108,8 @@ async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
             }
         },
         (None, Probe::Off) => None,
+        // Not a choice a site makes over TCP: never learnt here.
+        (Some(crate::upstream::HttpVersion::H3), _) => None,
     };
     // The proxy's list is the site's (or, unknown, everything served here); rustls picks
     // the first the client offered too and refuses the handshake when there is none.

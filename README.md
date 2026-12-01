@@ -1368,11 +1368,10 @@ instead (it would leave from this machine's own address, around that proxy); DNS
   an IPv6 address is unreachable. Because the profile does not route `::/0`, an app that
   is handed an IPv6 address by other means (a literal, its own DNS over HTTPS) sends that
   traffic **around the tunnel**, unseen, when the phone's network has IPv6.
-- **HTTP/3 (QUIC) is not read.** It is UDP to port 443 and is forwarded as it is, counted
-  and not decrypted, so a browser that prefers it is not seen in the session for those
-  sites. There is no switch yet to refuse it so that browsers fall back to TCP (stage 6
-  is to read it instead); only with `--upstream-proxy` set is UDP dropped, for the other
-  reason given above.
+- **HTTP/3 (QUIC) is read** — UDP to port 443 goes to the proxy's QUIC side and its
+  requests are exchanges like any other's — but with the limits under "HTTP/3". A QUIC
+  connection the proxy does not read (a `--passthrough` site, a version other than QUIC
+  version 1) is forwarded untouched as before, and its flow's `udp` line says why.
 - **DNS that is not asked of the proxy**: a device or app with "private DNS", DNS over
   HTTPS or DNS over TLS resolves elsewhere. Its connections still arrive and are named by
   SNI; only naming by case 2 is lost. Query types other than `A` and `AAAA` (`HTTPS`,
@@ -1383,6 +1382,95 @@ instead (it would leave from this machine's own address, around that proxy); DNS
 - 253 devices at most, one `/24` that cannot be changed (`10.77.0.0/24`): a phone on a
   network that uses those addresses itself cannot reach the hosts there through the
   tunnel. Devices cannot reach each other.
+
+## HTTP/3
+
+HTTP/3 is read where it reaches the proxy as QUIC: a WireGuard device's UDP to port 443
+(see "Capturing a phone"; nothing to switch on), and the **`--h3` listener**, a UDP port on
+loopback for a browser launched to send its QUIC there (stage 6, task 6, makes that
+launch; until then it is for a client you point at it yourself):
+
+```
+geist run --h3                         # UDP 127.0.0.1:<the HTTP port's number>, beside the usual ports
+geist run --h3 127.0.0.1:8443          # elsewhere on loopback (443 needs privileges on macOS)
+geist run --h3 --h3-upstream quic      # to sites over QUIC as well (see below)
+```
+
+> **Neither has met a real phone or a real browser yet.** Everything here is tested with
+> `quinn` + `h3` clients, through the test phone of the WireGuard tests and at the listener,
+> against sites on loopback. Chrome's own Initial (its ClientHello spread over two
+> datagrams in dozens of CRYPTO frames) is what the hello reader was built and tested
+> against; that Chrome then completes a handshake with the proxy, and how a phone's apps
+> take it, will only be known when somebody tries.
+
+**What works.** Before the QUIC stack sees a connection, the proxy opens the client's
+first Initial itself (its keys are public: derived from the connection ID the client
+chose) and puts the ClientHello together from its CRYPTO frames, over as many datagrams
+as the client spreads it. That hello is recorded byte for byte, and decides: a site that
+is read (by `--passthrough` and `--focus`, as for TCP) gets the proxy's certificate for
+the name the hello gives (with the CA's own certificate after it), HTTP/3 and TLS 1.3, and
+its requests go through the same path as every HTTP/1 and HTTP/2 request — rules,
+breakpoints, the bridge, recording, repeat. What is not read — a passthrough site, a
+QUIC version other than 1 (version 2 included), an Initial that does not decode, a hello
+that is never whole or offers no `h3` — is passed on untouched (from a device: its UDP
+flow, as before; at the listener there is nowhere to pass it to, and it is not answered)
+and the record says why: the flow's `udp` line gets `"reason"` and `"conn"`, the listener
+writes `{"kind":"quic","client":…,"reason":"not answered: …","conn":…}`. The proxy never
+answers a version it does not speak.
+
+**What is recorded.** An exchange of HTTP/3 has `proto: "HTTP/3"`, `stream` the QUIC
+stream id, and a note saying how it went on. Its connection's record (`raw/conn/NNNNNN.json`,
+`tls/NNNNNN.txt`) is that of a TCP connection with `"transport":"quic"` and
+`"quic":{"version","dcid","scid","transport_parameters":[[id,"hex"],…],"retry"}`; its
+`client_hello` is the hello from the Initial, with JA3 as for TCP and **JA4 with `q`**, and
+`record_version` `null` (QUIC has no TLS records). `via` is `{"kind":"wireguard","peer":…}`
+for a device and `"h3"` at the listener. Its event log has, beside the handshake's events,
+the first 64 packets each way (`{"kind":"quic","dir":"in","packet":"initial","length":1200}`;
+`packet` is `initial`, `0rtt`, `handshake`, `retry`, `version_negotiation` or `1rtt`), then
+one line each way with how many more there were. What the proxy answered is on the record
+too, but not its cipher suite (the QUIC stack does not say; TLS 1.3 it is).
+
+**What is normalised.** The QUIC and HTTP/3 libraries hand a request over as a map: the
+header fields of an HTTP/3 request are recorded in the order `h3` gives them — every
+field, a name as often as it was sent, but grouped by name and not in the client's order;
+the pseudo-headers come first as `:method`, `:scheme`, `:authority`, `:path` — and the
+exchange says `req_headers_normalised: true`. The client's exact order (own QPACK decoding
+of the request stream) is for later. HTTP/3 settings (QPACK table size and the like) are not
+recorded.
+
+**How it goes on to the site.** By default (`--h3-upstream h2`) over TCP, as the client's
+identity there — which for an HTTP/3 client is never its mirror: the hello of its QUIC stack
+is not the one it sends over TCP. The site is shown the nearest profile of the client's
+family (by its hello's shape, else by its User-Agent: a Chrome sends no GREASE in its QUIC
+hello) and the connection's record says why; the site chooses HTTP/2 or HTTP/1.1, and the
+exchange says which. With `--h3-upstream quic` requests go over QUIC by a plain client
+(`quinn`, `h3`, rustls): **no browser emulation** — nobody offers that for QUIC in Rust
+yet — and every such exchange's identity is `plain-quic`. A repeat goes out as the exchange
+it repeats did. QUIC cannot go through `--upstream-proxy` (refused at start); with
+`--h3-upstream h2` it goes through it like any request.
+
+**Early hints and trailers.** Trailers pass both ways as for HTTP/2 (a request's are
+recorded and not sent on). A `103 Early Hints` reaches the client only over
+`--h3-upstream quic`: the TCP client hands no informational response over. Either way the
+record says what came.
+
+**What a client may take.** A QUIC connection is one of the proxy's client connections:
+a place under `--max-connections` (and under the limit on open files) and, for one
+device or address, half of them; beyond that it is refused. While 16 handshakes or more
+are under way, a client whose address is not proven is first asked to prove it with a
+Retry; before that no address is sent more than three times what came from it (the QUIC
+stack alone would let one datagram more through). A connection has at most 256 requests
+open, 256 KiB on its way per stream and 4 MiB in all, and ends after a minute of silence
+(or sooner, when the client asks for less). No session ticket is ever issued, so 0-RTT is never
+accepted (a client with a ticket of the real site's tries it, is refused, and goes on
+without). A client that moves (the phone changes network, its socket another port) is
+followed. A stop closes every QUIC connection with an application close
+(`H3_NO_ERROR`, "the proxy stopped") before anything else ends.
+
+**What the window does not show yet.** The list shows an HTTP/3 exchange's protocol as
+its `proto`; the TLS tab of a QUIC connection, its transport parameters by name, the `q`
+JA4 and the QUIC packet events are not shown yet (stage 6, task 5). `geist show --conn N`
+prints the connection's text, and the Data API serves its record and events.
 
 ## The session
 
@@ -2134,8 +2222,10 @@ What follows from mirroring:
   exchange's `upstream` says `plain:rustls` or `plain:tcp`. Its frames are recorded (see
   "WebSocket"); an upgrade to another protocol is copied unread (the note gives the byte
   counts).
-- **No HTTP/3.** Clients behind an HTTP or SOCKS proxy do not use it anyway. A device in
-  the WireGuard tunnel does: its QUIC is forwarded unread (see "Capturing a phone").
+- **HTTP/3 is read with limits** (see "HTTP/3"): its header order is normalised, it goes to
+  sites over TCP as a stand-in profile or over QUIC without browser emulation, and the
+  window does not show its QUIC details yet. Clients behind an HTTP or SOCKS proxy do not
+  use it anyway.
 - **WireGuard capture has never met a real device**, carries IPv4 only, and is managed
   from the command line (see "Capturing a phone").
 - **A client the upstream library cannot be made to look like is not mirrored**: the site

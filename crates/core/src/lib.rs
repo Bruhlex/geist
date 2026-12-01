@@ -168,12 +168,27 @@ pub struct QuicConfig {
     /// The UDP ports of a WireGuard device's traffic that are read as QUIC: `[443]`.
     /// Datagrams to any other port are forwarded untouched, as before.
     pub ports: Vec<u16>,
+    /// How the HTTP/3 requests read go to sites (`--h3-upstream`).
+    pub upstream: H3Upstream,
 }
 
 impl Default for QuicConfig {
     fn default() -> Self {
-        QuicConfig { listen: None, ports: vec![443] }
+        QuicConfig { listen: None, ports: vec![443], upstream: H3Upstream::default() }
     }
+}
+
+/// How HTTP/3 requests go to sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum H3Upstream {
+    /// Over TCP, as the client's identity there (the stand-in for it: a QUIC hello is not
+    /// the one the client sends over TCP), in HTTP/2 where the site speaks it: what a site
+    /// sees is a browser's (`--h3-upstream h2`).
+    #[default]
+    H2,
+    /// Over QUIC, by a plain `quinn` + `h3` client with rustls: no browser's fingerprint,
+    /// and every such exchange says so (`plain-quic`; `--h3-upstream quic`).
+    Quic,
 }
 
 pub struct Proxy;
@@ -218,6 +233,12 @@ impl Proxy {
         }
         if let Some(url) = &cfg.upstream.proxy {
             tls::check_upstream_proxy(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            if cfg.quic.upstream == H3Upstream::Quic {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--h3-upstream quic and --upstream-proxy do not go together: QUIC cannot go through an HTTP or SOCKS5 proxy",
+                ));
+            }
         }
         let upstream = Upstream::new(&cfg.upstream).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         // A CA that is there is loaded now (one that cannot be used is a reason not to
@@ -350,6 +371,7 @@ impl Proxy {
             wireguard_state: cfg.wireguard.as_ref().map_or_else(|| cfg.ca_dir.join(wg::STATE_FILE), |wireguard| wireguard.state.clone()),
             quic: std::sync::Mutex::new(None),
             quic_ports: cfg.quic.ports.clone(),
+            h3_upstream: cfg.quic.upstream,
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {

@@ -425,3 +425,32 @@ async fn stop_closes_quic_connections_with_an_application_close() {
     let error = waiting.await.unwrap().expect_err("the request was answered");
     assert!(error.contains("ApplicationClose") || error.contains("H3_NO_ERROR") || error.contains("closed"), "{error}");
 }
+
+/// A client takes at most its share of the proxy's connections (half of them), as a device
+/// does over TCP: beyond, a QUIC connection is refused, and the index says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_cannot_take_every_place() {
+    let origin = common::origin_tls(&["h2"]);
+    let tunnel = Tunnel::start(&[], |cfg| {
+        cfg.upstream.extra_roots_pem = Some(origin.root_pem.clone());
+        cfg.limits.max_connections = 4;
+    })
+    .await;
+    let client = h3c::loopback_client(&tunnel.proxy.ca_pem());
+    let first = connect(&client, tunnel.h3(), "localhost").await;
+    let second = connect(&client, tunnel.h3(), "localhost").await;
+    let refused = tokio::time::timeout(LONG, client.connect(tunnel.h3(), "localhost").unwrap()).await.expect("no answer within 10 s");
+    match refused {
+        Err(quinn::ConnectionError::ConnectionClosed(close)) => assert_eq!(close.error_code, quinn::TransportErrorCode::CONNECTION_REFUSED, "{close:?}"),
+        other => panic!("a third connection of one client was not refused: {other:?}"),
+    }
+    let lines = tunnel.lines_when("quic", |lines| !lines.is_empty()).await;
+    assert!(lines[0]["reason"].as_str().unwrap().contains("refused"), "{lines:?}");
+    // One that ends gives its place back.
+    first.close(0u32.into(), b"");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let again = connect(&client, tunnel.h3(), "localhost").await;
+    let mut h3 = h3c::session(again).await;
+    assert_eq!(h3c::get(&mut h3, &format!("https://localhost:{}/again", origin.addr.port())).await.status, 200);
+    drop(second);
+}

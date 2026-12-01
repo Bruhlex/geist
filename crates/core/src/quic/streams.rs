@@ -510,6 +510,13 @@ impl StreamOut for H3Out {
         self.queue([Item::Trailers(trailers)], true)
     }
 
+    fn send_informational(&mut self, status: u16, headers: Vec<Header>) -> io::Result<()> {
+        if !(100..200).contains(&status) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{status} is not an informational status")));
+        }
+        self.queue([Item::Head(status, headers)], false)
+    }
+
     fn sent(&self) -> impl Future<Output = io::Result<()>> + Send + '_ {
         let mut progress = self.progress.clone();
         async move {

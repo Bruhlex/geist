@@ -269,6 +269,13 @@ async fn request(resolver: h3::server::RequestResolver<Conn, Bytes>, ctx: &ConnC
     let identity = decided
         .get_or_init(|| async {
             let record = ctx.conn.as_ref()?;
+            // Over QUIC every request is the plain client's, whoever the client is.
+            if ctx.shared.h3_upstream == crate::H3Upstream::Quic {
+                let identity = ctx.shared.upstream.plain_quic();
+                record.identity(identity.kind(), None, identity.why());
+                record.described();
+                return Some(identity);
+            }
             let user_agent = head.headers().get("user-agent").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
             let named = head.uri().authority().map(|a| a.as_str().to_string()).unwrap_or_else(|| authority.to_string());
             let host = host_of(&format!("https://{named}/"));

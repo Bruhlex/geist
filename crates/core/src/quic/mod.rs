@@ -22,10 +22,11 @@
 //! What a client may take: a connection is one of the proxy's client connections — a place
 //! under its limit ([`crate::Limits::max_connections`], which the limit on open files sets:
 //! a connection's record holds a file open, its requests the upstream client's) and a
-//! device's share of it, as for TCP; beyond, it is refused (CONNECTION_REFUSED). While more
-//! than [`RETRY_WHEN_HANDSHAKING`] handshakes are under way, a client whose address is not
-//! proven yet is asked to prove it with a Retry first; before that `quinn` sends no more
-//! than three times what it got from an address (RFC 9000 8.1). A connection has at most
+//! device's share of it, as for TCP; beyond, it is refused (CONNECTION_REFUSED). While
+//! [`RETRY_WHEN_HANDSHAKING`] handshakes or more are under way, a client whose address is
+//! not proven yet is asked to prove it with a Retry first; before that no more than three
+//! times what came from an address goes to it (RFC 9000 8.1; kept by the demux's socket as
+//! well, as `quinn` lets one datagram more through). A connection has at most
 //! [`crate::Limits::max_h2_streams`] requests open, a window of [`STREAM_WINDOW`] per
 //! stream and [`CONNECTION_WINDOW`] in all, and ends after [`crate::Limits::idle`] of
 //! silence. No session ticket is ever issued, so no client can come back with 0-RTT data
@@ -55,8 +56,8 @@ use crate::listener::Shared;
 use crate::session::Session;
 use crate::wg::PeerId;
 
-/// How many handshakes may be under way before a client whose address is not proven yet is
-/// asked to prove it with a Retry first.
+/// From how many handshakes under way a client whose address is not proven yet is asked to
+/// prove it with a Retry first.
 pub const RETRY_WHEN_HANDSHAKING: usize = 16;
 /// The error code of the application close a stop sends every QUIC connection: H3_NO_ERROR.
 pub const CLOSE_CODE: u32 = 0x100;

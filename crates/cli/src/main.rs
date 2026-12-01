@@ -652,6 +652,16 @@ enum OnOff {
     Off,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum H3UpstreamArg {
+    /// Over TCP as the client's identity (the nearest profile of its browser), in HTTP/2
+    /// where the site speaks it: what a site sees is a browser's
+    H2,
+    /// Over QUIC by a plain client (quinn, rustls): no browser's fingerprint; every such
+    /// exchange is labelled `plain-quic`
+    Quic,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum ProbeArg {
     /// One TLS handshake of the proxy's own per host, to learn which HTTP versions it speaks
@@ -777,6 +787,14 @@ struct RunArgs {
     /// default route]
     #[arg(long, value_name = "HOST", requires = "wireguard")]
     wireguard_host: Option<String>,
+    /// Read HTTP/3 on this UDP address, for a browser launched to use it (a resolver rule
+    /// sends it every host). Loopback only [default: 127.0.0.1 and the HTTP port's number].
+    /// HTTP/3 of WireGuard devices (their UDP 443) is read without it
+    #[arg(long, value_name = "ADDR:PORT", num_args = 0..=1, default_missing_value = "")]
+    h3: Option<String>,
+    /// How HTTP/3 requests go to sites
+    #[arg(long, value_enum, value_name = "HOW", default_value = "h2")]
+    h3_upstream: H3UpstreamArg,
 }
 
 fn at_least_one(text: &str) -> Result<usize, String> {
@@ -2395,6 +2413,7 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         ),
         None => None,
     };
+    let h3 = h3_listen(args.h3.as_deref(), listen)?;
     let cfg = Config {
         listen,
         socks,
@@ -2421,7 +2440,14 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         breakpoint_timeout: Some(Duration::from_secs(args.breakpoint_timeout)),
         // Its keys are kept where the CA's are: in the configuration directory.
         wireguard: args.wireguard.map(|listen| wg::WgConfig { listen, state: args.ca.path().join(wg::STATE_FILE), host: args.wireguard_host.clone() }),
-        quic: geist_core::QuicConfig::default(),
+        quic: geist_core::QuicConfig {
+            listen: h3,
+            upstream: match args.h3_upstream {
+                H3UpstreamArg::H2 => geist_core::H3Upstream::H2,
+                H3UpstreamArg::Quic => geist_core::H3Upstream::Quic,
+            },
+            ..geist_core::QuicConfig::default()
+        },
     };
     if let Some(warning) = network_warning(&network, args.allow_local_targets) {
         eprintln!("{warning}");
@@ -2459,6 +2485,12 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         }
         if let Some(bridge) = running.bridge_addr() {
             say!("bridge       ws://{bridge} for the Chrome extension (its token: `geist bridge token`)");
+        }
+        if let Some(h3) = running.h3_addr() {
+            say!("http/3       {h3} (UDP), for a browser sent here; to sites {}", match args.h3_upstream {
+                H3UpstreamArg::H2 => "over TCP, as the client's identity (--h3-upstream h2)",
+                H3UpstreamArg::Quic => "over QUIC, plain-quic (--h3-upstream quic)",
+            });
         }
         if let Some(wireguard) = running.wireguard() {
             let devices = match wireguard.monitor().peers().list().len() {
@@ -2541,6 +2573,19 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
 }
 
 /// Where the Data API listens: this machine only, whatever the port.
+/// Where `--h3` listens: what was given, or — `--h3` alone — loopback on the HTTP port's
+/// number (UDP and TCP ports are apart; 443 is not to be had without privileges on macOS).
+fn h3_listen(given: Option<&str>, http: SocketAddr) -> io::Result<Option<SocketAddr>> {
+    match given {
+        None => Ok(None),
+        Some("") => Ok(Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), http.port()))),
+        Some(given) => given
+            .parse::<SocketAddr>()
+            .map(Some)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("--h3 {given:?}: an address and a port are needed, like 127.0.0.1:9999"))),
+    }
+}
+
 fn api_addr(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
@@ -2569,6 +2614,22 @@ fn serve_api(port: u16, sessions: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn h3_is_off_unless_asked_for_and_then_beside_the_http_port() {
+        let run = |args: &[&str]| match Cli::try_parse_from([&["geist", "run"], args].concat()).map(|cli| cli.command) {
+            Ok(Some(Command::Run(args))) => (args.h3.clone(), args.h3_upstream == H3UpstreamArg::Quic),
+            _ => panic!("{args:?} is not a `run`"),
+        };
+        let http: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        assert_eq!(run(&[]), (None, false));
+        assert_eq!(h3_listen(run(&[]).0.as_deref(), http).unwrap(), None);
+        assert_eq!(h3_listen(run(&["--h3"]).0.as_deref(), http).unwrap(), Some("127.0.0.1:9999".parse().unwrap()));
+        assert_eq!(h3_listen(run(&["--h3", "--lan"]).0.as_deref(), http).unwrap(), Some("127.0.0.1:9999".parse().unwrap()));
+        assert_eq!(h3_listen(run(&["--h3", "127.0.0.1:8443"]).0.as_deref(), http).unwrap(), Some("127.0.0.1:8443".parse().unwrap()));
+        assert!(h3_listen(Some("nowhere"), http).is_err());
+        assert_eq!(run(&["--h3-upstream", "quic"]), (None, true));
+    }
 
     #[test]
     fn wireguard_is_off_unless_asked_for_and_then_on_every_interface_unless_told() {

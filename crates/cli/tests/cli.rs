@@ -249,6 +249,33 @@ fn run_says_which_identity_sites_are_shown() {
 }
 
 #[test]
+fn run_reads_http3_on_loopback_when_asked_and_refuses_what_cannot_be() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut run = Run::start(tmp.path(), "session", &["--h3", "127.0.0.1:0", "--h3-upstream", "quic"]);
+    let line = run.wait_for_line("http/3");
+    assert!(line.contains("(UDP)") && line.contains("plain-quic"), "{line}");
+    let addr = line.split_whitespace().nth(1).unwrap().to_string();
+    assert!(addr.starts_with("127.0.0.1:") && !addr.ends_with(":0"), "{line}");
+    let control = run.control.to_str().unwrap().to_string();
+    let status = geist(&["status", "--control", &control]);
+    let reply: serde_json::Value = serde_json::from_str(stdout(&status).trim()).unwrap();
+    assert_eq!(reply["quic"]["h3"], addr.as_str(), "{reply}");
+    assert!(geist(&["stop", "--control", &control]).status.success());
+    assert_eq!(run.wait_exit().code(), Some(0));
+
+    // Not on the network; and not over QUIC through an upstream proxy.
+    for (flags, why) in [
+        (&["--h3", "0.0.0.0:0"][..], "loopback only"),
+        (&["--h3", "127.0.0.1:0", "--h3-upstream", "quic", "--upstream-proxy", "http://127.0.0.1:9"][..], "do not go together"),
+    ] {
+        let dir = tmp.path().join(flags.len().to_string());
+        let out = geist(&[&["run", "--listen", "127.0.0.1:0", "--no-socks", "--ca-dir", dir.join("ca").to_str().unwrap(), "--session", dir.join("s").to_str().unwrap()][..], flags].concat());
+        assert!(!out.status.success(), "{flags:?}: {out:?}");
+        assert!(stderr(&out).contains(why), "{flags:?}: {}", stderr(&out));
+    }
+}
+
+#[test]
 fn run_prints_where_it_listens_and_records() {
     let tmp = tempfile::tempdir().unwrap();
     let site = origin();

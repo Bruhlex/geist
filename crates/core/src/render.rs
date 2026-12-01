@@ -573,6 +573,38 @@ fn text_list(values: &serde_json::Value) -> String {
     if list.is_empty() { "(none)".to_string() } else { list.join(", ") }
 }
 
+/// The name of a QUIC transport parameter (RFC 9000 18.2, and those of extensions a browser
+/// sends); `None` for one not known here. A GREASE parameter's id is 31 × N + 27.
+pub fn transport_parameter_name(id: u64) -> Option<&'static str> {
+    Some(match id {
+        0x00 => "original_destination_connection_id",
+        0x01 => "max_idle_timeout",
+        0x02 => "stateless_reset_token",
+        0x03 => "max_udp_payload_size",
+        0x04 => "initial_max_data",
+        0x05 => "initial_max_stream_data_bidi_local",
+        0x06 => "initial_max_stream_data_bidi_remote",
+        0x07 => "initial_max_stream_data_uni",
+        0x08 => "initial_max_streams_bidi",
+        0x09 => "initial_max_streams_uni",
+        0x0a => "ack_delay_exponent",
+        0x0b => "max_ack_delay",
+        0x0c => "disable_active_migration",
+        0x0d => "preferred_address",
+        0x0e => "active_connection_id_limit",
+        0x0f => "initial_source_connection_id",
+        0x10 => "retry_source_connection_id",
+        0x11 => "version_information",
+        0x20 => "max_datagram_frame_size",
+        0x2ab2 => "grease_quic_bit",
+        0x3128 => "google_connection_options",
+        0x4752 => "google_version",
+        0xff73db => "version_information (draft)",
+        0xff04de1b => "min_ack_delay",
+        _ => return None,
+    })
+}
+
 /// `tls/NNNNNN.txt`: a client connection as text, made from its record
 /// (`raw/conn/NNNNNN.json`). What the record does not have is said to be absent.
 pub fn connection_text(record: &serde_json::Value) -> String {
@@ -654,6 +686,22 @@ pub fn connection_text(record: &serde_json::Value) -> String {
     write_named_list(&mut b, "groups", &hello["groups"], geist_fingerprint::group_name);
     write_named_list(&mut b, "signature algorithms", &hello["signature_algorithms"], geist_fingerprint::sigalg_name);
     write_named_list(&mut b, "key shares", &hello["key_shares"], geist_fingerprint::group_name);
+
+    let quic = &record["quic"];
+    if !quic.is_null() {
+        b.push_str("\n=== QUIC (the client's first Initial; the hello above came in its CRYPTO frames)\n");
+        let _ = writeln!(b, "version   {}", text(&quic["version"]).unwrap_or_default());
+        let _ = writeln!(b, "dcid      {}", text(&quic["dcid"]).filter(|c| !c.is_empty()).unwrap_or_else(|| "(empty)".to_string()));
+        let _ = writeln!(b, "scid      {}", text(&quic["scid"]).filter(|c| !c.is_empty()).unwrap_or_else(|| "(empty)".to_string()));
+        let _ = writeln!(b, "retry     {}", if quic["retry"] == true { "yes: the address was proven first" } else { "no" });
+        let params = quic["transport_parameters"].as_array().cloned().unwrap_or_default();
+        let _ = writeln!(b, "transport parameters ({})", params.len());
+        for param in &params {
+            let id = param[0].as_u64().unwrap_or(0);
+            let value = param[1].as_str().unwrap_or_default();
+            let _ = writeln!(b, "  0x{id:x}  {}  {}", transport_parameter_name(id).unwrap_or(if id % 31 == 27 && id >= 27 { "GREASE" } else { "(no name known)" }), if value.is_empty() { "(empty)" } else { value });
+        }
+    }
 
     let server = &record["server"];
     if !server.is_null() {
@@ -745,6 +793,25 @@ mod tests {
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(bytes).unwrap();
         enc.finish().unwrap()
+    }
+
+    #[test]
+    fn a_quic_connection_shows_its_initial_and_named_transport_parameters() {
+        let record = serde_json::json!({
+            "conn": 3, "client": "10.77.0.2:50000", "target": "203.0.113.7:443", "via": {"kind": "wireguard", "peer": "iPhone"},
+            "intercepted": true, "alpn": "h3", "start": "2026-12-01T10:00:00.000Z", "end": null,
+            "transport": "quic",
+            "quic": {"version": "0x00000001", "dcid": "8394c8f03e515708", "scid": "", "transport_parameters": [[1, "7530"], [15, ""], [0x3128, "4f524947"], [0x1a1a + 27 - 0x1a1a % 31, "00"]], "retry": false},
+            "client_hello": {"ja3": "771,4865", "ja3_hash": "h", "ja4": "q13d0312h3_55b375c5d22e_178839b6cec1", "ja4_r": "r", "sni": "example.test", "alpn": ["h3"], "legacy_version": 771, "extensions": [], "record_version": null},
+        });
+        let text = connection_text(&record);
+        assert!(text.contains("\n=== QUIC (the client's first Initial"), "{text}");
+        assert!(text.contains("version   0x00000001\ndcid      8394c8f03e515708\nscid      (empty)\nretry     no\n"), "{text}");
+        assert!(text.contains("transport parameters (4)\n  0x1  max_idle_timeout  7530\n  0xf  initial_source_connection_id  (empty)\n  0x3128  google_connection_options  4f524947\n"), "{text}");
+        assert!(text.contains("  GREASE  00\n"), "{text}");
+        assert!(text.contains("ja4       q13d0312h3"), "{text}");
+        assert_eq!(transport_parameter_name(0x11), Some("version_information"));
+        assert_eq!(transport_parameter_name(0x1234), None);
     }
 
     #[test]
