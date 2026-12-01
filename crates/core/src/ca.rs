@@ -166,6 +166,15 @@ impl Ca {
         &self.cert_pem
     }
 
+    /// The pin of the CA's key, as `--ignore-certificate-errors-spki-list` takes it: the
+    /// base64 SHA-256 of its SubjectPublicKeyInfo (DER). Empty when the certificate cannot
+    /// be read, which a loaded CA's always can.
+    pub fn spki_pin(&self) -> String {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        read_public_key(&self.cert_pem).map(|spki| base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(spki))).unwrap_or_default()
+    }
+
     /// `Geist CA (<hostname>)`, as it stands in the certificate.
     pub fn common_name(&self) -> &str {
         &self.common_name

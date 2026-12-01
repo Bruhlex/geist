@@ -752,6 +752,7 @@ fn the_overview_of_an_h3_exchange_says_how_it_went_on() {
     let exchange = group(&page, "Exchange");
     assert_eq!(line_of(exchange, "Protocol")[1], "HTTP/3");
     assert_eq!(line_of(exchange, "To the site"), &["To the site".to_string(), "over TCP in HTTP/2.0".to_string(), "--h3-upstream h2".to_string()]);
+    assert_eq!(line_of(group(&page, "Client"), "Via")[1], "the HTTP/3 listener");
     let connection = group(&page, "Connection");
     assert_eq!(line_of(connection, "Connection")[1], "7, stream 4");
     assert_eq!(line_of(connection, "JA4")[1], demo::QUIC_JA4);

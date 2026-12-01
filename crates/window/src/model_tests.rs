@@ -1136,3 +1136,36 @@ fn an_h3_exchange_is_h3_in_the_list_and_by_the_filter() {
     // The line under the URL says it too.
     assert!(crate::window::summary(e, false).contains(" · h3 · plain-quic"), "{}", crate::window::summary(e, false));
 }
+
+/// The browser the proxy launched is one client node, "Launched browser", whichever of its
+/// processes a connection is: its TLS that came without CONNECT (`via: "browser"`; the
+/// proxy found the helper that holds the socket) and its QUIC at the `--h3` listener
+/// (`via: "h3"`, no program looked for). `is:browser` finds what is its.
+#[test]
+fn the_launched_browser_is_one_client_node() {
+    let (_tmp, s) = session();
+    // The exchanges before their connections' lines: the program is looked up beside them.
+    let tls = exchange(&s, "127.0.0.1:50001", Some(1), "GET", "https://video.example.com/", 200);
+    let quic = exchange(&s, "127.0.0.1:61500", Some(2), "GET", "https://video.example.com/a.json", 200);
+    let curl = exchange(&s, "127.0.0.1:50077", Some(3), "GET", "https://api.example.org/", 200);
+    append(s.dir(), &serde_json::json!({"kind": "conn", "conn": 1, "client": "127.0.0.1:50001", "process": {"pid": 812, "name": "Google Chrome Helper", "path": "/x"},
+        "host": "video.example.com", "ja3": "0", "ja4": "t13d", "h2": null, "identity": "mirrored", "file": "tls/000001.txt", "via": "browser"}).to_string());
+    append(s.dir(), &serde_json::json!({"kind": "conn", "conn": 2, "client": "127.0.0.1:61500", "process": null, "host": "video.example.com",
+        "ja3": "0", "ja4": "q13d", "h2": null, "identity": "nearest:chrome_149", "file": "tls/000002.txt", "via": "h3", "transport": "quic"}).to_string());
+    append(s.dir(), &conn_line(3, "127.0.0.1:50077", Some((77, "curl")), "plain"));
+
+    let model = Model::open(s.dir()).unwrap();
+    let clients: Vec<(String, usize, bool)> = model
+        .rows(View::Structure, &Filter::parse(ALL))
+        .iter()
+        .filter_map(|row| match row {
+            Row::Client { label, count, browser, .. } => Some((label.clone(), *count, *browser)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clients, [("Launched browser".to_string(), 2, true), ("curl (pid 77)".to_string(), 1, false)]);
+    // The program the proxy found is still said of the exchange.
+    assert_eq!(model.entry(tls).unwrap().process.as_deref(), Some("Google Chrome Helper"));
+    assert_eq!(filtered(&model, "is:browser"), [tls, quic]);
+    assert_eq!(filtered(&model, "-is:browser"), [curl]);
+}

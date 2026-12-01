@@ -430,6 +430,21 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         s.select(Some(H3_MANIFEST));
         s.tab = Tab::Http2;
     }),
+    // The structure view with the launched browser's node: its QUIC at the `--h3` listener
+    // filed under it, whichever of its processes it was.
+    ("proxy-structure-browser", |s| {
+        fill_from(s, canned_with_h3);
+        s.view = View::Structure;
+        s.model.toggle("host:Google Chrome (pid 4211)/shop.example.com");
+        s.model.toggle("client:192.168.1.23");
+        s.select(Some(H3_MANIFEST));
+        s.tab = Tab::Overview;
+    }),
+    // Menu, "Open a browser through the proxy…", before a launch: as the scene's own proxy
+    // answers it, with the browser and hosts as a person would have them.
+    ("proxy-browser-sheet", |s| browser_sheet(s, false)),
+    // The same while the browser it launched runs: said, with the way to quit it.
+    ("proxy-browser-running", |s| browser_sheet(s, true)),
     // A session that is only read: the marks are its own, the rules are nobody's.
     ("proxy-rules-read-only", |s| {
         let made = tempfile::tempdir().and_then(|tmp| {
@@ -730,6 +745,47 @@ fn own(s: &mut WinState) {
             s.scene = Some(tmp);
         }
         Err(e) => s.status.error = format!("the scene's proxy could not be started: {e}"),
+    }
+}
+
+/// The browser sheet over the canned session with HTTP/3, for a proxy of the scene's own
+/// ([`own`]), which is asked what a launch would take; nothing is launched. What depends on
+/// this machine (the browser installed, the profile's place, the port) is said as for
+/// anybody. `running`: as it stands while a browser it launched runs.
+fn browser_sheet(s: &mut WinState, running: bool) {
+    own(s);
+    let opened = s.scene.as_ref().map(|tmp| tmp.path().join("h3")).ok_or_else(|| io::Error::other("no scene directory")).and_then(|dir| {
+        canned_with_h3(&dir)?;
+        crate::model::Model::open(&dir)
+    });
+    match opened {
+        Ok(model) => s.model = model,
+        Err(e) => return s.status.error = format!("the canned session could not be written: {e}"),
+    }
+    s.status.address = "127.0.0.1:9999".into();
+    s.detail.patient = true;
+    s.select(Some(H3_MANIFEST));
+    s.open_browser();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while s.browser.sheet.as_ref().is_some_and(|sheet| !sheet.read) && std::time::Instant::now() < deadline {
+        s.pump();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let Some(sheet) = &mut s.browser.sheet else { return };
+    sheet.executable = TextEdit::new("/Applications/Google Chrome.app");
+    sheet.default_executable = Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
+    sheet.hosts = TextEdit::new("video.example.com, www.example.org");
+    sheet.profile = "/Users/you/Library/Application Support/geist/browser-profile".into();
+    sheet.port = Some(9999);
+    if running {
+        sheet.running = Some(crate::browser_ui::RunningBrowser {
+            pid: 6230,
+            executable: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
+            mode: "hosts".into(),
+            hosts: vec!["video.example.com".into(), "www.example.org".into()],
+        });
+        sheet.said = vec!["the --h3 listener was switched on: 127.0.0.1:9999 (UDP), beside the HTTP port".into()];
+        s.browser.started = true;
     }
 }
 
@@ -1629,7 +1685,7 @@ fn canned_as(dir: &Path, devices: bool, h3: bool) -> io::Result<()> {
     // The browser's HTTP/3: a QUIC connection at the `--h3` listener, and its requests.
     if h3 {
         extra.push((23_995, json!({"kind": "conn", "conn": QUIC_CONN, "client": QUIC_CLIENT, "process": null, "host": "video.example.com",
-            "ja3": "5d0d1c2b3a4f6e7d8c9b0a1f2e3d4c5b", "ja4": QUIC_JA4, "h2": null, "identity": "nearest:chrome_149", "file": format!("tls/{QUIC_CONN:06}.txt"), "transport": "quic"})));
+            "ja3": "5d0d1c2b3a4f6e7d8c9b0a1f2e3d4c5b", "ja4": QUIC_JA4, "h2": null, "identity": "nearest:chrome_149", "file": format!("tls/{QUIC_CONN:06}.txt"), "via": "h3", "transport": "quic"})));
         for (n, c) in H3_EXCHANGES.iter().enumerate() {
             // A client's own streams of a QUIC connection: 0, 4, 8, …
             h3_exchange(&session, c, n as u64 * 4)?;

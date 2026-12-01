@@ -1928,3 +1928,83 @@ fn peers_of_a_running_proxy_are_changed_through_it() {
     let refused = geist(&["run", "--wireguard-host", "192.0.2.10"]);
     assert_eq!(refused.status.code(), Some(2), "--wireguard-host without --wireguard: {refused:?}");
 }
+
+/// A fake browser for `browser launch`: a shell script that writes down its arguments and
+/// its environment and stays until SIGTERM (a minute at most). **No real browser is ever
+/// started by these tests.** Returns the script; what it writes is beside it.
+fn fake_browser(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = dir.join("fake browser");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("browser");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nhere=$(cd \"$(dirname \"$0\")\" && pwd)\ntrap 'echo term > \"$here/term\"; exit 0' TERM\nenv > \"$here/env\"\necho $$ > \"$here/pid\"\n\
+         printf '%s\\n' \"$@\" > \"$here/argv.tmp\" && mv \"$here/argv.tmp\" \"$here/argv\"\ni=0\nwhile [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    script
+}
+
+/// What the fake browser beside `script` wrote into `name`, once it has (ten seconds at most).
+fn written_by(script: &Path, name: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(script.with_file_name(name)) {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "the fake browser never wrote {name}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `browser launch` has the running proxy start the browser with the recipe (here a fake),
+/// `browser status` says it runs, `browser quit` sends it SIGTERM; `--h3-all` and
+/// `--h3-hosts` exclude each other.
+#[test]
+fn browser_launch_status_and_quit_through_the_running_proxy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut run = Run::start(tmp.path(), "session", &[]);
+    let control = run.control.to_str().unwrap().to_string();
+    let script = fake_browser(tmp.path());
+    let port = run.http.rsplit(':').next().unwrap().to_string();
+
+    let out = geist(&["browser", "launch", "--chrome", script.to_str().unwrap(), "--h3-hosts", "Video.Example.com,www.example.org", "--control", &control, "https://video.example.com/"]);
+    assert!(out.status.success(), "{out:?}");
+    let said = stdout(&out);
+    for part in [&format!("through      127.0.0.1:{port} (TCP and UDP"), "http/3       real behaviour: HTTP/3 for video.example.com, www.example.org", "cleartext", "geist browser quit"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let argv: Vec<String> = written_by(&script, "argv").lines().map(str::to_string).collect();
+    let profile = tmp.path().join("ca").join("browser-profile");
+    for arg in [
+        format!("--user-data-dir={}", profile.display()),
+        format!("--host-resolver-rules=MAP * 127.0.0.1:{port}, EXCLUDE localhost"),
+        "--origin-to-force-quic-on=video.example.com:1,www.example.org:1".to_string(),
+        "--no-proxy-server".to_string(),
+        "https://video.example.com/".to_string(),
+    ] {
+        assert!(argv.contains(&arg), "{arg}: {argv:#?}");
+    }
+    assert!(argv.iter().any(|arg| arg.starts_with("--ignore-certificate-errors-spki-list=") && arg.len() > 60), "{argv:#?}");
+    assert!(written_by(&script, "env").lines().any(|line| line == format!("BREAKPAD_DUMP_LOCATION={}", profile.join("Crashpad").display())));
+    let pid: u32 = written_by(&script, "pid").trim().parse().unwrap();
+
+    let status = geist(&["browser", "status", "--control", &control]);
+    let status: serde_json::Value = serde_json::from_str(stdout(&status).trim()).unwrap();
+    assert_eq!(status["running"]["pid"], pid, "{status}");
+    // Asked once more while it runs: refused, in the proxy's words.
+    let again = geist(&["browser", "launch", "--chrome", script.to_str().unwrap(), "--control", &control]);
+    assert!(!again.status.success() && stderr(&again).contains(&format!("pid {pid}")), "{again:?}");
+
+    let quit = geist(&["browser", "quit", "--control", &control]);
+    assert!(quit.status.success(), "{quit:?}");
+    assert!(stdout(&quit).contains(&format!("pid {pid}: ended on SIGTERM")), "{}", stdout(&quit));
+    assert_eq!(written_by(&script, "term"), "term\n");
+
+    let both = geist(&["browser", "launch", "--h3-all", "--h3-hosts", "a.example", "--control", &control]);
+    assert!(!both.status.success() && stderr(&both).contains("cannot be used with"), "{both:?}");
+    assert!(geist(&["stop", "--control", &control]).status.success());
+    assert_eq!(run.wait_exit().code(), Some(0));
+}

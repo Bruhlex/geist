@@ -678,6 +678,12 @@ fn overview(reader: &SessionReader, raw: &RawExchange, known: &[(String, String)
     if let Some(device) = &device {
         client.push(["Via".to_string(), device.clone(), "a device that joined the proxy through WireGuard".to_string()]);
     }
+    // The browser the proxy launched: its resolver rule sent it to the proxy's port.
+    match record.and_then(|record| record["via"].as_str()) {
+        Some("browser") => client.push(["Via".to_string(), "the launched browser".to_string(), "TLS on the proxy's port without CONNECT: the browser's resolver rule sends every host there".to_string()]),
+        Some("h3") => client.push(["Via".to_string(), "the HTTP/3 listener".to_string(), "QUIC on this machine, from the browser the proxy launches".to_string()]),
+        _ => {}
+    }
     match record.map(|record| &record["process"]).filter(|process| process["pid"].is_u64()) {
         _ if device.is_some() => client.push(["Process".to_string(), "none: a device".to_string(), "its traffic came through the tunnel, not from a program of this machine".to_string()]),
         Some(process) => client.push([

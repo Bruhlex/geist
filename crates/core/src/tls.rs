@@ -1001,6 +1001,43 @@ pub(crate) async fn after_connect<IO: Io>(mut io: IO, host: &str, port: u16, via
     }
 }
 
+/// TLS that came to the proxy port without `CONNECT`: the browser the proxy launched
+/// ([`crate::browser`]), whose resolver rule sends every host to that port. Where it is
+/// going is the name its ClientHello gives (SNI), port 443 — the port the URL had is in each
+/// request's `:authority` or `Host`, which is where its requests go ([`ConnCtx::transparent`];
+/// the upstream connection is made for the first request, not before). From there it is
+/// served as a tunnel to that name would be ([`after_connect`], `via` `browser`): read when
+/// the name is intercepted, passed through to `name:443` when it is not.
+///
+/// A hello without a name cannot be told where it goes (Chrome sends none for an address):
+/// it is recorded as a handshake that failed, and closed.
+pub(crate) async fn transparent<IO: Io>(mut io: IO, ctx: &ConnCtx) {
+    let mut first = BytesMut::with_capacity(2048);
+    let read = read_hello(&mut io, &mut first, CLIENT_PATIENCE).await;
+    let ctx = &ConnCtx { transparent: true, ..ctx.clone() };
+    let sni = match &read {
+        HelloRead::Whole(hello) => hello.sni(),
+        HelloRead::Closed => return,
+        _ => None,
+    };
+    match sni {
+        Some(sni) => after_connect(Rewind::new(io, first.freeze()), &sni, 443, "browser", ctx).await,
+        None => {
+            let conn = ctx.begin_record("", "browser");
+            let _closing = conn.closing();
+            if let HelloRead::Whole(hello) = &read {
+                conn.client_hello(hello);
+            }
+            let ctx = &ConnCtx { conn: Some(conn), ..ctx.clone() };
+            let why = match read {
+                HelloRead::Whole(_) => "the ClientHello names no server (SNI): TLS that comes without CONNECT is told where it goes by that name alone",
+                _ => "the client did not send a ClientHello that could be read to its end",
+            };
+            handshake_failed(ctx, "(no name)", 443, why);
+        }
+    }
+}
+
 /// Which site a connection to `host` is for. A name is the site. An address is not: then
 /// the site is the name the ClientHello gives (`sni`) — a client that was told an IP
 /// address (SOCKS5 without remote DNS, `curl --resolve`, a device in the WireGuard tunnel)

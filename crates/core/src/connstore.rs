@@ -508,8 +508,11 @@ impl ConnRecord {
             "identity": identity,
             "file": self.name(TEXT_DIR, "txt"),
         });
-        // Only a peer's line says how its client came: the others are as they were.
-        if self.peer.is_some() {
+        // A peer's line says how its client came, and so does a line of the browser the proxy
+        // launched (`browser`: TLS on the proxy port without CONNECT; `h3`: its QUIC at the
+        // `--h3` listener): the window files them under the device, or the browser. The
+        // others are as they were.
+        if self.peer.is_some() || matches!(self.via.as_str(), "browser" | "h3") {
             line["via"] = self.via_json();
         }
         if st.quic.is_some() {

@@ -58,7 +58,13 @@ pub struct Entry {
     /// The rules that touched it, by id (`block#0`, `rewrite#2`, `no_caching`), as its
     /// line of the index names them. Empty when none did, and until it has ended.
     pub rules: Vec<String>,
+    /// It came from the browser the proxy launched ([`LAUNCHED_BROWSER`]).
+    pub browser: bool,
 }
+
+/// What the client node of the browser the proxy launched says: its connections are that
+/// browser's whichever of its processes holds them (`via` `browser` or `h3` on their line).
+pub const LAUNCHED_BROWSER: &str = "Launched browser";
 
 /// Where a breakpoint holds an exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -124,7 +130,7 @@ pub enum View {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
     /// A program, a device (a WireGuard peer: `device`), or an address.
-    Client { key: String, label: String, count: usize, open: bool, device: bool },
+    Client { key: String, label: String, count: usize, open: bool, device: bool, browser: bool },
     Host { key: String, host: String, count: usize, open: bool },
     Entry { seq: u64, depth: u8 },
 }
@@ -154,6 +160,8 @@ enum Test {
     Peer(String),
     /// It came from a device (a WireGuard peer).
     Device,
+    /// It came from the browser the proxy launched.
+    Browser,
 }
 
 /// What the filter field says: terms separated by spaces, all of which must hold.
@@ -161,7 +169,7 @@ enum Test {
 /// A bare term is looked for in method, URL, status, process and device, whatever the case.
 /// `host:`, `status:` (`403`, or a class as `4xx`), `method:`, `proto:` (`h1`, `h2`, `h3`),
 /// `peer:` (the device's name, or a part of it) and
-/// `is:bookmarked|struck|ws|error|ruled|held|device` look at one thing, and so does `rule:`
+/// `is:bookmarked|struck|ws|error|ruled|held|device|browser` look at one thing, and so does `rule:`
 /// (the rules that touched an exchange: `rule:block` for any rule of that list,
 /// `rule:rewrite#2` for that one); a `-` before a term turns it round. A word with a colon
 /// that is none of these is a bare term (URLs have colons).
@@ -197,6 +205,7 @@ impl Filter {
                 Some(("is", "ruled")) => Test::Ruled,
                 Some(("is", "held")) => Test::Held,
                 Some(("is", "device")) => Test::Device,
+                Some(("is", "browser")) => Test::Browser,
                 Some(("rule", value)) if !value.is_empty() => Test::Rule(value.to_string()),
                 Some(("peer", value)) if !value.is_empty() => Test::Peer(value.to_string()),
                 _ => Test::Text(lower),
@@ -231,6 +240,7 @@ impl Filter {
                 Test::Rule(wanted) => e.rules.iter().any(|id| id == wanted || (!wanted.contains('#') && id.split('#').next() == Some(wanted.as_str()))),
                 Test::Peer(name) => e.peer.as_deref().is_some_and(|peer| contains_ignoring_case(peer, name)),
                 Test::Device => e.peer.is_some(),
+                Test::Browser => e.browser,
             };
             holds != *negated
         })
@@ -456,6 +466,8 @@ struct Conn {
     peer: Option<String>,
     /// The program's or the device's place in `Model::groups`, when one is known.
     group: Option<u32>,
+    /// The browser the proxy launched: its line says `via` `browser` or `h3`.
+    browser: bool,
 }
 
 /// A client the structure view groups by.
@@ -468,6 +480,8 @@ struct Group {
     label: String,
     /// A device: a WireGuard peer, named after it.
     device: bool,
+    /// The browser the proxy launched.
+    browser: bool,
 }
 
 /// What the UDP flows of one device carried that were forwarded and not intercepted, as
@@ -800,12 +814,17 @@ impl Model {
 
     /// The place of a client in `groups`, made when it is new: a program or an address.
     fn group(&mut self, label: &str) -> u32 {
-        self.group_of(Group { key: label.to_string(), label: label.to_string(), device: false })
+        self.group_of(Group { key: label.to_string(), label: label.to_string(), device: false, browser: false })
     }
 
     /// The place of device `name` in `groups`, made when it is new.
     fn device_group(&mut self, name: &str) -> u32 {
-        self.group_of(Group { key: format!("device:{name}"), label: name.to_string(), device: true })
+        self.group_of(Group { key: format!("device:{name}"), label: name.to_string(), device: true, browser: false })
+    }
+
+    /// The place of the launched browser in `groups`, made when it is new.
+    fn browser_group(&mut self) -> u32 {
+        self.group_of(Group { key: "browser:".to_string(), label: LAUNCHED_BROWSER.to_string(), device: false, browser: true })
     }
 
     fn group_of(&mut self, group: Group) -> u32 {
@@ -868,6 +887,7 @@ impl Model {
             ws: self.ws.contains(&seq),
             in_flight: begin,
             rules: line.rules.iter().map(|id| id.to_string()).collect(),
+            browser: known.is_some_and(|conn| conn.browser),
         };
         // An exchange that has ended is held by nothing.
         if !begin && self.held.remove(&seq).is_some() {
@@ -907,7 +927,10 @@ impl Model {
         let process = line.process.as_ref().map(|process| (process.pid, process.name.to_string()));
         // A WireGuard peer's line names the device: `{"kind":"wireguard","peer":"iPhone"}`.
         let peer = line.via.as_ref().and_then(|via| via["peer"].as_str()).map(str::to_string);
+        // The launched browser's TLS without CONNECT, and its QUIC at the `--h3` listener.
+        let browser = line.via.as_ref().and_then(|via| via.as_str()).is_some_and(|via| via == "browser" || via == "h3");
         let group = match (&process, &peer) {
+            _ if browser => Some(self.browser_group()),
             (Some((pid, name)), _) => Some(self.group(&format!("{name} (pid {pid})"))),
             (None, Some(peer)) => Some(self.device_group(peer)),
             (None, None) => None,
@@ -915,7 +938,7 @@ impl Model {
         if let (Some(device), Some(_), Some(client)) = (group, &peer, line.client.as_deref()) {
             self.learn_device(address_of(client), device);
         }
-        let conn = Conn { group, process, identity: line.identity.as_ref().map(|identity| identity.to_string()), peer };
+        let conn = Conn { group, process, identity: line.identity.as_ref().map(|identity| identity.to_string()), peer, browser };
         let seqs: Vec<u64> = match self.conns.get(&id) {
             // Said before.
             Some(known) if *known == conn => return,
@@ -939,6 +962,7 @@ impl Model {
             if conn.peer.is_some() {
                 slot.entry.peer = conn.peer.clone();
             }
+            slot.entry.browser |= conn.browser;
             slot.hay = hay_of(&slot.entry);
         }
         self.conns.insert(id, conn);
@@ -1058,7 +1082,7 @@ impl Model {
             let key = format!("client:{}", group.key);
             let open = !self.closed.contains(&key);
             let count = client.hosts.iter().map(|host| host.seqs.len()).sum();
-            rows.push(Row::Client { key, label: group.label.clone(), count, open, device: group.device });
+            rows.push(Row::Client { key, label: group.label.clone(), count, open, device: group.device, browser: group.browser });
             if !open {
                 continue;
             }

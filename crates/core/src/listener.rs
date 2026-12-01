@@ -98,6 +98,8 @@ pub(crate) struct Shared {
     pub quic_ports: Vec<u16>,
     /// How HTTP/3 requests go to sites.
     pub h3_upstream: crate::H3Upstream,
+    /// The browser this proxy launched ([`crate::browser`]), while it has one.
+    pub browser: Mutex<Option<crate::browser::Running>>,
 }
 
 impl Shared {
@@ -147,6 +149,10 @@ pub(crate) struct ConnCtx {
     /// address for ([`crate::wg::dns`]): what the connection is called when its client
     /// names no site itself.
     pub asked: Option<Arc<str>>,
+    /// The connection came to the proxy port without `CONNECT`, from the browser the proxy
+    /// launched ([`crate::browser`]): where its requests go is their own `Host` (or
+    /// `:authority`), never the tunnel's, and never the proxy itself.
+    pub transparent: bool,
 }
 
 /// Who opened a connection that did not come to one of the proxy's ports: a WireGuard
@@ -182,6 +188,7 @@ pub(crate) async fn serve_redirected<IO: Io>(io: IO, dst: SocketAddr, origin: Re
         identity: None,
         peer: Some(origin.peer),
         asked: origin.asked,
+        transparent: false,
     };
     crate::tls::after_connect(io, &dst.ip().to_string(), dst.port(), "wireguard", &ctx).await;
 }
@@ -467,6 +474,7 @@ pub(crate) fn spawn_listeners(http: TcpListener, socks: Option<TcpListener>, sha
                 identity: None,
                 peer: None,
                 asked: None,
+                transparent: false,
             };
             accept.tasks.spawn(async move {
                 let _place = place;
@@ -476,13 +484,53 @@ pub(crate) fn spawn_listeners(http: TcpListener, socks: Option<TcpListener>, sha
                     if let Ok(Ok((host, port))) = handshake {
                         crate::tls::after_connect(tcp, &host, port, "socks5", &ctx).await;
                     }
-                } else if let Some(connect) = serve_http1(tcp, "http", None, &ctx).await {
+                    return;
+                }
+                // While a browser the proxy launched runs, a client on this machine may come
+                // without CONNECT: that browser, whose resolver rule sends every host here.
+                // TLS is read by the name its hello gives; plain HTTP is a request in origin
+                // form. From anybody else, and otherwise, the port is the proxy it was.
+                let ctx = ConnCtx { transparent: peer.ip().to_canonical().is_loopback() && crate::browser::runs(&ctx.shared), ..ctx };
+                if ctx.transparent && starts_with_tls(&tcp, ctx.shared.limits.idle).await {
+                    return crate::tls::transparent(tcp, &ctx).await;
+                }
+                if let Some(connect) = serve_http1(tcp, "http", None, &ctx).await {
                     proxy_connect(connect, &ctx).await;
                 }
             });
         }
     });
 }
+
+/// Whether the first byte a client sends is that of a TLS handshake record. Nothing is taken
+/// from the connection; a client that says nothing within `patience`, or closes, is not.
+async fn starts_with_tls(tcp: &tokio::net::TcpStream, patience: Duration) -> bool {
+    let mut first = [0u8; 1];
+    matches!(tokio::time::timeout(patience, tcp.peek(&mut first)).await, Ok(Ok(1)) if first[0] == 0x16)
+}
+
+/// Whether `host:port` is the proxy itself: one of its proxy ports, on an address of this
+/// machine (a name is looked up). A request of the launched browser for it would come back
+/// to the proxy as another such request, and so on: it is refused.
+pub(crate) async fn is_the_proxy(shared: &Shared, host: &str, port: u16) -> bool {
+    if port != shared.http_addr.port() && shared.socks_addr.is_none_or(|socks| socks.port() != port) {
+        return false;
+    }
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return crate::tls::is_local_target(ip);
+    }
+    if crate::tls::is_localhost_name(host) {
+        return true;
+    }
+    match tokio::time::timeout(shared.connect_timeout, tokio::net::lookup_host((host, port))).await {
+        Ok(Ok(found)) => found.into_iter().any(|addr| crate::tls::is_local_target(addr.ip())),
+        _ => false,
+    }
+}
+
+/// The reason a request of the launched browser for the proxy itself is refused with.
+pub(crate) const THE_PROXY_ITSELF: &str = "the request is for the proxy itself (its own port on this machine): it is not sent round";
 
 /// Answers a `CONNECT` and hands the tunnel on.
 async fn proxy_connect<IO: Io>(connect: ConnectRequest<IO>, ctx: &ConnCtx) {
@@ -583,7 +631,7 @@ fn recorded<'a>(ctx: &'a ConnCtx, own: &'a mut Option<(ConnCtx, Closing)>) -> &'
         return ctx;
     }
     let (ctx, _) = own.get_or_insert_with(|| {
-        let conn = ctx.begin_record("", "plain");
+        let conn = ctx.begin_record("", if ctx.transparent { "browser" } else { "plain" });
         let closing = conn.closing();
         (ConnCtx { conn: Some(conn), ..ctx.clone() }, closing)
     });
@@ -632,7 +680,20 @@ pub(crate) async fn serve_http1<IO: Io>(io: IO, scheme: &str, authority: Option<
             let io = r.into_inner().unsplit(w);
             return Some(ConnectRequest { head, io: Rewind::new(io, buffered) });
         }
+        // The launched browser's request in origin form says where it goes in `Host` alone:
+        // the proxy port's own requests (`http://`) and those in its TLS, whose name says
+        // nothing of the port. Never to the proxy itself.
+        let from_host = (ctx.transparent && head.target.starts_with('/')).then(|| http1::header(&head.headers, "host").map(|host| String::from_utf8_lossy(host).trim().to_string())).flatten();
+        let authority = from_host.as_deref().filter(|host| !host.is_empty()).or(authority);
         let ctx = recorded(ctx, &mut own);
+        if ctx.transparent
+            && let Some((host, port)) = authority.and_then(|authority| crate::tls::url_target(&format!("{scheme}://{authority}/"), scheme))
+            && is_the_proxy(&ctx.shared, &host, port).await
+        {
+            record_rejected(ctx, &head.method, &head.target, head.headers, &head.raw, &format!("{THE_PROXY_ITSELF}; the proxy answered 400"));
+            let _ = w.write_all(&simple_response(400, "Bad Request", THE_PROXY_ITSELF, true)).await;
+            break;
+        }
         if crate::tls::is_upgrade(&head) {
             let buffered = Bytes::copy_from_slice(r.buffer());
             let io = Rewind::new(r.into_inner().unsplit(w), buffered);
@@ -1546,6 +1607,15 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
         out.reset(Reset::Internal);
         return;
     };
+    // The launched browser's request for the proxy itself goes nowhere.
+    if ctx.transparent
+        && let Some((host, port)) = crate::tls::url_target(&url, &scheme)
+        && is_the_proxy(shared, &host, port).await
+    {
+        stream_text_response(&mut out, 400, THE_PROXY_ITSELF);
+        let _ = record.finish(Outcome::Failed(THE_PROXY_ITSELF.to_string()));
+        return;
+    }
 
     crate::bridge::link(shared, bridged, &mut record);
     // The rules, before anything is said to the client or to a site.

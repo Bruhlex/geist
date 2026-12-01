@@ -195,6 +195,9 @@ async fn serve(side: Arc<QuicSide>, shared: Arc<Shared>, incoming: quinn::Incomi
     let _serving = Serving { side: side.clone(), id, wire };
 
     let ctx = ConnCtx {
+        // At the `--h3` listener the client is the launched browser: its requests for the
+        // proxy itself go nowhere ([`crate::listener::is_the_proxy`]).
+        transparent: !tunnel,
         shared: shared.clone(),
         client: client.to_string(),
         // A UDP client's process is not looked for.

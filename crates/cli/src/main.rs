@@ -159,12 +159,50 @@ enum Command {
         #[command(subcommand)]
         command: WireguardCommand,
     },
+    /// A browser on this machine through the running proxy, HTTP/3 included: Google Chrome
+    /// (or Chromium) started by the proxy with a profile of its own, every host it looks up
+    /// sent to the proxy's port, the proxy's CA pinned. Never your own Chrome profile
+    Browser {
+        #[command(subcommand)]
+        command: BrowserCommand,
+    },
     /// Open the window: on a session directory, on the proxy that is running, or with a proxy of its own
     Window {
         /// Handed to the window as they are: [SESSION_DIR] [--control PATH] [--listen ADDR]
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
         args: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum BrowserCommand {
+    /// Start a browser through the running proxy (one at a time). Its TCP and its QUIC go to
+    /// the proxy's HTTP port on 127.0.0.1 (the `--h3` listener is switched on there when the
+    /// proxy has none); changing the hosts that may speak HTTP/3 takes a new launch
+    Launch {
+        /// The browser's program, or its app bundle [default: Google Chrome, else Chromium,
+        /// in Applications]
+        #[arg(long, value_name = "PATH")]
+        chrome: Option<PathBuf>,
+        /// Real behaviour (the default mode): these hosts may switch to HTTP/3 when their site
+        /// offers it (Alt-Svc), as Chrome does; every other host stays on TCP [default: the
+        /// hosts whose responses offered HTTP/3 in this run, and those of the last launch]
+        #[arg(long, value_name = "HOST,…", value_delimiter = ',', conflicts_with = "h3_all")]
+        h3_hosts: Option<Vec<String>>,
+        /// HTTP/3 everywhere: every https site over QUIC from its first request, with no
+        /// fallback to TCP when that fails
+        #[arg(long)]
+        h3_all: bool,
+        /// The page to open [default: about:blank]
+        url: Option<String>,
+        #[command(flatten)]
+        control: ControlArgs,
+    },
+    /// Quit the browser the running proxy launched: SIGTERM, then whatever is left of it
+    /// (processes that name its profile as theirs)
+    Quit(ControlArgs),
+    /// Whether the running proxy has a browser running, and what a launch would take
+    Status(ControlArgs),
 }
 
 #[derive(Subcommand)]
@@ -959,6 +997,7 @@ fn main() -> ExitCode {
         Some(Command::SystemProxy { command }) => done(system_proxy(command)),
         Some(Command::Bridge { command }) => done(bridge_command(command)),
         Some(Command::Wireguard { command: WireguardCommand::Peer { command } }) => done(wireguard_peer(command)),
+        Some(Command::Browser { command }) => done(browser(command)),
         Some(Command::Window { args }) => window(&args),
     };
     match result {
@@ -1456,6 +1495,56 @@ fn record(args: &ControlArgs, on: bool) -> io::Result<()> {
             Ok(())
         }
         _ => Err(io::Error::other(format!("the proxy did not switch recording; it answered {reply}"))),
+    }
+}
+
+/// How long a browser is given to quit and what is left of it to go: the proxy's own waits,
+/// and a little more.
+const BROWSER_QUIT_WITHIN: Duration = Duration::from_secs(10);
+
+/// `browser launch|quit|status`, asked of the running proxy: the browser is the proxy's
+/// child, and quits when the proxy stops.
+fn browser(command: BrowserCommand) -> io::Result<()> {
+    match command {
+        BrowserCommand::Launch { chrome, h3_hosts, h3_all, url, control } => {
+            let hosts = h3_hosts.map(|hosts| hosts.into_iter().map(|host| host.trim().to_string()).filter(|host| !host.is_empty()).collect::<Vec<_>>());
+            let command = serde_json::json!({"cmd": "browser", "op": "launch", "executable": chrome, "h3_hosts": hosts, "h3_all": h3_all, "url": url});
+            let reply = asked_soon(&control.path(), &command)?;
+            let text = |key: &str| reply[key].as_str().unwrap_or_default().to_string();
+            let mut out = format!("launched     {} (pid {})
+", text("executable"), reply["pid"]);
+            out += &format!("through      {} (TCP and UDP: every host the browser looks up)
+", text("h3"));
+            out += &format!("http/3       {}
+", text("said"));
+            out += &format!("profile      {} (its own; cleartext: cookies and passwords are not protected by the keychain)
+", text("profile"));
+            out += &format!("page         {}
+", text("url"));
+            for note in reply["notes"].as_array().into_iter().flatten().filter_map(|note| note.as_str()) {
+                out += &format!("note         {note}
+");
+            }
+            out += "quit         geist browser quit (stopping the proxy quits it too)
+";
+            print(&out)
+        }
+        BrowserCommand::Quit(control) => {
+            let reply = asked_within(&control.path(), &serde_json::json!({"cmd": "browser", "op": "quit"}), Some(BROWSER_QUIT_WITHIN))?;
+            let mut out = match reply["quit"].as_object() {
+                Some(quit) => format!("pid {}: {}
+", quit["pid"], quit["how"].as_str().unwrap_or_default()),
+                None => "no browser of this proxy's was running
+".to_string(),
+            };
+            let leftovers = reply["quit"]["leftovers"].as_array().or(reply["leftovers"].as_array()).cloned().unwrap_or_default();
+            for left in leftovers {
+                out += &format!("left over: pid {} ended ({}): {}
+", left["pid"], left["ended"].as_str().unwrap_or_default(), left["command"].as_str().unwrap_or_default());
+            }
+            print(&out)
+        }
+        BrowserCommand::Status(control) => print(&format!("{}\n", asked_soon(&control.path(), &serde_json::json!({"cmd": "browser", "op": "status"}))?)),
     }
 }
 
@@ -2691,6 +2780,25 @@ mod tests {
             assert!(refused.contains("--profile firefox_151") && refused.contains(&format!("--identity {kind}")), "{refused}");
         }
         assert!(Cli::try_parse_from(["geist", "run", "--identity", "chrome"]).is_err());
+    }
+
+    /// `browser launch` takes a program, the hosts that may speak HTTP/3 (comma separated)
+    /// or `--h3-all`, never both, and a page.
+    #[test]
+    fn browser_launch_takes_hosts_or_all_and_a_page() {
+        let launch = |args: &[&str]| match Cli::try_parse_from([&["geist", "browser", "launch"], args].concat()).map(|cli| cli.command) {
+            Ok(Some(Command::Browser { command: BrowserCommand::Launch { chrome, h3_hosts, h3_all, url, .. } })) => Ok((chrome, h3_hosts, h3_all, url)),
+            Ok(_) => panic!("{args:?} is not a launch"),
+            Err(e) => Err(e.to_string()),
+        };
+        assert_eq!(launch(&[]), Ok((None, None, false, None)));
+        assert_eq!(
+            launch(&["--chrome", "/Applications/Chromium.app", "--h3-hosts", "a.example,b.example", "https://a.example/"]),
+            Ok((Some(PathBuf::from("/Applications/Chromium.app")), Some(vec!["a.example".to_string(), "b.example".to_string()]), false, Some("https://a.example/".to_string())))
+        );
+        assert_eq!(launch(&["--h3-all"]), Ok((None, None, true, None)));
+        assert!(launch(&["--h3-all", "--h3-hosts", "a.example"]).unwrap_err().contains("cannot be used with"));
+        assert!(matches!(Cli::try_parse_from(["geist", "browser", "quit", "--port", "9000"]).map(|cli| cli.command), Ok(Some(Command::Browser { command: BrowserCommand::Quit(_) }))));
     }
 
     #[test]

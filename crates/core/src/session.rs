@@ -87,6 +87,9 @@ pub struct Session {
     pub(crate) next_conn: AtomicU64,
     /// Whether what begins now is recorded. See [`Session::set_recording`].
     recording: AtomicBool,
+    /// The hosts of https exchanges whose responses offered HTTP/3 (`Alt-Svc: h3=…`): what a
+    /// launched browser is offered to speak HTTP/3 with ([`crate::browser`]).
+    h3_hosts: Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// What is known about an exchange when it starts.
@@ -506,6 +509,7 @@ impl Session {
             complained: AtomicBool::new(false),
             next_conn: AtomicU64::new(1),
             recording: AtomicBool::new(true),
+            h3_hosts: Mutex::new(std::collections::BTreeSet::new()),
         }))
     }
 
@@ -656,6 +660,26 @@ impl Session {
             },
             true,
         )
+    }
+
+    /// The hosts of https exchanges whose responses offered HTTP/3, in order.
+    pub fn h3_hosts(&self) -> Vec<String> {
+        self.h3_hosts.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    }
+
+    /// A response head of an exchange for `url`: its host is kept when it offers HTTP/3
+    /// (`Alt-Svc`), an https URL's only (QUIC is for https), at most
+    /// [`crate::browser::MAX_HOSTS`] of them.
+    fn saw_response(&self, url: &str, headers: &[Header]) {
+        let offered = || headers.iter().any(|h| h.name.eq_ignore_ascii_case("alt-svc") && crate::browser::offers_h3(&h.value));
+        if !url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")) || !offered() {
+            return;
+        }
+        let Some(host) = crate::browser::valid_host(&crate::listener::host_of(url)) else { return };
+        let mut hosts = self.h3_hosts.lock().unwrap_or_else(|e| e.into_inner());
+        if hosts.len() < crate::browser::MAX_HOSTS {
+            hosts.insert(host);
+        }
     }
 
     /// The time, as this session tells it.
@@ -834,6 +858,7 @@ impl ExchangeWriter {
 
     /// The response head, as the upstream client returned it. It goes to disk now.
     pub fn response_head(&mut self, status: u16, headers: Vec<Header>) {
+        self.session.saw_response(&self.meta.url, &headers);
         self.head.get_or_insert_with(Instant::now);
         self.headers_at = Some((self.session.clock)());
         self.status = status;

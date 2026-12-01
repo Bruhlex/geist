@@ -1387,8 +1387,8 @@ instead (it would leave from this machine's own address, around that proxy); DNS
 
 HTTP/3 is read where it reaches the proxy as QUIC: a WireGuard device's UDP to port 443
 (see "Capturing a phone"; nothing to switch on), and the **`--h3` listener**, a UDP port on
-loopback for a browser launched to send its QUIC there (stage 6, task 6, makes that
-launch; until then it is for a client you point at it yourself):
+loopback for the browser the proxy launches to send its QUIC there (see "A browser on this
+Mac over HTTP/3"; a launch switches it on by itself):
 
 ```
 geist run --h3                         # UDP 127.0.0.1:<the HTTP port's number>, beside the usual ports
@@ -1482,6 +1482,114 @@ exchange and lists its connection's QUIC packets as they passed (the first 64 ea
 then how many more there were). The HTTP/3 frames of a stream are not on record: `h3`
 hands a request over whole. `geist show --conn N` prints the connection's text, and the
 Data API serves its record and events.
+
+## A browser on this Mac over HTTP/3
+
+The proxy can start a browser of its own — Google Chrome if it is installed, else
+Chromium, or one you name — whose every host goes to the proxy, QUIC included: its HTTP/3
+is read and recorded as a device's is.
+
+```
+geist run                                          # in one terminal (or the window's own proxy)
+geist browser launch                               # real behaviour; the hosts that offered HTTP/3 so far
+geist browser launch --h3-hosts www.example.org,video.example.com https://www.example.org/
+geist browser launch --h3-all                      # HTTP/3 everywhere
+geist browser launch --chrome /Applications/Chromium.app
+geist browser status
+geist browser quit
+```
+
+In the window: Menu, **Open a browser through the proxy…** — the browser (Choose… for
+another), the mode, the hosts, the page, what each means, and Launch; while it runs, Quit
+browser.
+
+**What you see.** A browser window with a profile of its own (empty the first time: no
+bookmarks, no sign-in), no warning bar, and sites loading as usual. In the proxy's window
+its traffic is under one client node, **Launched browser** (a globe), whichever of its
+processes a connection came from: its TLS and its QUIC. Its plain `http://` requests are
+under `127.0.0.1`, as every plain-HTTP client's of this machine (they have no connection
+line). The filter `is:browser` keeps what is the launched browser's; its HTTP/3 exchanges
+are `h3` (see "HTTP/3"). Chrome's own background requests (account checks, the network
+time) go through the proxy too, and are recorded as such.
+
+**The two modes.**
+
+- **Real behaviour** (the default): Chrome does what it does without the proxy — TCP and
+  HTTP/2 first, and HTTP/3 where a site offers it (`Alt-Svc`), for the **hosts listed**.
+  Every other host stays on TCP: Chrome refuses QUIC with a certificate of a root it does
+  not know, except for the hosts it is told of. Because the proxy's resolver rule replaces
+  DNS, the first visit to a site is always HTTP/2 (Chrome never sees its HTTPS DNS record).
+- **HTTP/3 everywhere** (`--h3-all`): every https site over QUIC from its first request.
+  That overrides Chrome's own choice (HTTP/3 even where the site speaks only HTTP/2 —
+  the proxy goes on to the site as `--h3-upstream` says), and a site whose QUIC fails at
+  the proxy does not load: Chrome does not fall back to TCP for it.
+
+**The host list** is filled with the hosts whose responses offered HTTP/3 through the
+proxy in this run (an `Alt-Svc` with `h3`) and those of the last launch (kept in
+`browser.json` in the configuration directory), and can be changed before a launch. A
+change takes a new launch: quit the browser and launch it again.
+
+**Google Chrome's updater.** A launched Google Chrome wakes Google's updater about 19 s
+after it starts. The updater is a program of its own and goes to Google directly, outside
+the proxy; the window and `browser launch` say so. The stage 6 finding names two more
+things a Google Chrome that runs longer does: after about 45 s it may (sampled) create and
+delete keys in Google Chrome's own keychain access group for a benchmark, and after about
+2 minutes it tidies keys of this profile — `--use-mock-keychain` does not cover these. None
+of it was seen (the spike's runs were kept under 16 s), and whether Chromium does any of it
+was not checked.
+
+**The profile** is `browser-profile` in the configuration directory (made 0700, kept
+between launches). It is **cleartext**: the browser is started with `--use-mock-keychain`,
+so nothing of it reaches your keychain, and its cookies and passwords are protected by
+nothing but that folder's permissions. Delete the folder to start afresh. Chrome's crash
+handler keeps its database there too (`Crashpad`): without that, a launched Google Chrome
+writes into your own Chrome's crash-report directory, so the proxy refuses to start it
+otherwise. What it prints goes to `geist-launch.log` in the profile.
+
+**How it is done** (the recipe the stage 6 findings proved with Chromium 126 and Google
+Chrome 158, `docs/superpowers/findings/2026-11-30-h3-chrome*.md`):
+
+- `--host-resolver-rules=MAP * 127.0.0.1:P, EXCLUDE localhost`: every host is the
+  proxy's HTTP port **P**, for TCP and UDP alike (`localhost` stays the browser's own; a
+  page at `127.0.0.1:3000` is reached through the proxy, which lets a client of this
+  machine reach it). The `--h3` listener is that same port, on UDP: a launch switches it on
+  when the proxy runs without it, and refuses when `--h3` was given another port.
+- `--ignore-certificate-errors-spki-list=<the CA's key>`: the proxy's certificate is
+  accepted by this browser alone; nothing is installed anywhere.
+- `--origin-to-force-quic-on=host:1,…` (real behaviour: port 1, nothing is forced) or `*`;
+  `--no-proxy-server` (any proxy setting would switch its QUIC off); `--test-type` (no
+  warning bar); `--use-mock-keychain`; `--no-first-run`, `--no-default-browser-check` and the
+  switches that keep its own background traffic down; the page.
+- The proxy checks the command line before it starts anything, and refuses one without
+  the crash handler's database in the profile, with another profile, another resolver
+  rule, a proxy, or any switch that is not the recipe's.
+- **The proxy port without CONNECT.** While a browser the proxy launched runs, its port
+  takes from this machine what such a browser sends: TLS without `CONNECT` is read by the
+  name its hello gives (SNI; a hello without a name is refused), and goes where each
+  request's `Host` or `:authority` says, port 443 when it says none; plain HTTP in origin
+  form goes where its `Host` says, port 80 when it says none. A passthrough host's TLS is
+  passed through to its name on port 443 (the port a URL named is not to be had without
+  reading it). Such a connection is recorded with `"via":"browser"`, and its program is
+  looked up as any client's. A request for the proxy's own port is refused (400), not sent
+  round. When no browser of the proxy's runs, the port is the proxy it always was: a
+  request in origin form is refused, TLS without `CONNECT` is not read.
+
+**Quitting.** `geist browser quit`, Quit browser in the window, stopping the proxy (a
+browser cannot reach anything without it) and quitting the window that launched it all
+end it the same way: SIGTERM to the process the proxy started, a wait of at most 5 s
+(SIGKILL after that), then a look for what is left: processes whose arguments name this
+profile as theirs (`--user-data-dir=<profile>`, the crash handler's
+`--database=<profile>/Crashpad`) are sent SIGTERM, and SIGKILL 2 s later. Nothing else is
+ever signalled. A proxy that was killed leaves its browser running: `geist browser quit`
+on the next proxy ends it by its profile.
+
+> **Never run with a real browser by the tests.** Every test starts a fake browser (a
+> shell script that writes down its arguments and environment and waits for SIGTERM) and
+> checks the command line, the profile, the crash handler's database, the quit and the
+> leftovers; the proxy port without CONNECT is tested with a TLS client of the tests' own
+> and plain HTTP, against sites on loopback. That Chrome takes this command line, speaks
+> HTTP/3 to the proxy and is quit cleanly is what the stage 6 spike saw with the same
+> recipe against a test server; with the proxy itself it is still to be tried.
 
 ## The session
 
@@ -1674,7 +1782,10 @@ the exchanges) and a record, whether it is then read or passed through:
   that was not read, a handshake that failed). Where the client's process is looked for,
   the line also waits for that answer (milliseconds), so that it can name the process
   (`null` when nobody was found): it can therefore come after the first lines of the
-  connection's exchanges. `attach` prints these lines too.
+  connection's exchanges. `attach` prints these lines too. The line of a WireGuard device's
+  connection says how it came (`"via":{"kind":"wireguard","peer":…}`), and so does one of
+  the launched browser's (`"via":"browser"` for its TLS without `CONNECT`, `"via":"h3"` at
+  the `--h3` listener, with `"transport":"quic"`).
 
 An exchange names its connection: `conn` (and on HTTP/2 `stream`) in its index lines, in
 `raw/NNNNNN.json` and in a line of its `.txt` (`conn 3  stream 1  identity mirrored  (tls/000003.txt)`). Exchanges with the same

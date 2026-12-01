@@ -113,6 +113,8 @@ pub enum Done {
     /// The proxy on `control` was asked for the profile of device `name`. **The device's
     /// private key**: taken by the page of its code, or overwritten at once.
     Profile { control: PathBuf, name: String, result: Result<String, String> },
+    /// The proxy on `control` was asked how its browser stands, to launch one, or to quit it.
+    Browser { control: PathBuf, asked: crate::browser_ui::Asked, result: Result<Value, String> },
 }
 
 /// What the proxy's bridge said of a request Chrome made.
@@ -655,6 +657,7 @@ impl WinState {
                 Done::LetGo { control, id, result } => self.let_go_answered(&control, id, result),
                 Done::Wireguard { control, asked, result } => self.wireguard_answered(&control, asked, result),
                 Done::Profile { control, name, result } => self.profile_arrived(&control, &name, result),
+                Done::Browser { control, asked, result } => self.browser_answered(&control, asked, result),
                 Done::Launched { result, then } => {
                     let adopted = result.and_then(|launched| self.adopt(launched));
                     match (adopted, then) {

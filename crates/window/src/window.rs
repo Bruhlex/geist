@@ -276,6 +276,8 @@ pub struct WinState {
     pub extension: Option<Extension>,
     /// "Devices…": WireGuard and the devices that join through it, and the panel of them.
     pub devices: crate::devices_ui::DevicesUi,
+    /// "Open a browser through the proxy…", and whether the window launched one.
+    pub browser: crate::browser_ui::BrowserUi,
     /// The proxy's rules as it last reported them, and the panel that shows a list of them.
     pub rules: crate::rules_ui::RulesUi,
     /// What the proxy's breakpoints hold, and the panes in which that is changed.
@@ -347,6 +349,7 @@ impl Default for WinState {
             certificate: None,
             extension: None,
             devices: Default::default(),
+            browser: Default::default(),
             rules: Default::default(),
             held: Default::default(),
             bridge_read: 0.0,
@@ -539,6 +542,11 @@ impl WinState {
 
         // What was typed last.
         self.compose.flush(None);
+
+        // A browser the window launched, while its proxy still answers.
+        if let Some(line) = self.quit_launched_browser(left().max(std::time::Duration::from_secs(1))) {
+            said.push(line);
+        }
 
         // The proxy: stopped on its runtime, and waited for on a thread that can be given up on.
         if self.feed.control().is_some() || self._runtime.is_some() {
@@ -999,7 +1007,7 @@ impl WinState {
     /// brings back the draft that was closed last (both). True when the key was one of these.
     pub fn shortcut(&mut self, event: &KeyEvent) -> bool {
         let mods = event.mods;
-        if !mods.cmd || mods.alt || self.repeat_dialog.is_some() || self.certificate.is_some() || self.devices.page.is_some() {
+        if !mods.cmd || mods.alt || self.repeat_dialog.is_some() || self.certificate.is_some() || self.devices.page.is_some() || self.browser.sheet.is_some() {
             return false;
         }
         // Over a rule that is being edited, `mod+enter` saves it and nothing else is asked.
@@ -1263,7 +1271,7 @@ pub fn shortcut(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn on_key(s: &mut WinState, event: &KeyEvent, tx: &mut Tx) -> bool {
     // The arrows are the list's, and the list is not in sight in Compose.
-    if s.screen != Screen::Traffic || s.repeat_dialog.is_some() || s.rules.panel.is_some() || s.devices.page.is_some() || !s.key(event) {
+    if s.screen != Screen::Traffic || s.repeat_dialog.is_some() || s.rules.panel.is_some() || s.devices.page.is_some() || s.browser.sheet.is_some() || !s.key(event) {
         return false;
     }
     let [offset, viewport] = s.scroll.get();
@@ -1329,6 +1337,9 @@ pub fn view(s: &WinState, cx: &mut Cx<WinState>) -> El {
     }
     if let Some(page) = &s.devices.page {
         layer.push(crate::devices_view::panel(s, &ui, page));
+    }
+    if let Some(sheet) = &s.browser.sheet {
+        layer.push(crate::browser_ui::panel(s, &ui, sheet));
     }
     if let Some(panel) = &s.rules.panel {
         layer.push(crate::rules_view::panel(s, &ui, panel));
@@ -1546,6 +1557,7 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         None => String::new(),
     };
     let devices = menu_item(ui, "Devices…", &devices, true).key("menu-devices").on_press(|s: &mut WinState| s.open_devices());
+    let browser = menu_item(ui, "Open a browser through the proxy…", if s.browser.started { "running" } else { "HTTP/3" }, true).key("menu-browser").on_press(|s: &mut WinState| s.open_browser());
     let reopen = menu_item(ui, "Reopen closed draft", "⇧⌘T", !s.compose.closed.is_empty()).on_press(|s: &mut WinState| {
         s.menu = false;
         if s.compose.reopen_closed() {
@@ -1577,6 +1589,7 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         .child(certificate)
         .child(extension)
         .child(devices)
+        .child(browser)
         .child(rule())
         .child(placement)
         .child(reset)

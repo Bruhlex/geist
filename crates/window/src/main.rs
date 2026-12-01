@@ -17,6 +17,9 @@ mod breakpoint_ui;
 #[cfg(test)]
 mod breakpoint_tests;
 mod breakpoint_view;
+mod browser_ui;
+#[cfg(test)]
+mod browser_tests;
 mod compose;
 mod demo;
 mod detail;

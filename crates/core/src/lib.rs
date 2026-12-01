@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod bridge;
+pub mod browser;
 pub mod ca;
 pub mod caserve;
 mod connstore;
@@ -372,6 +373,7 @@ impl Proxy {
             quic: std::sync::Mutex::new(None),
             quic_ports: cfg.quic.ports.clone(),
             h3_upstream: cfg.quic.upstream,
+            browser: std::sync::Mutex::new(None),
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {
@@ -422,6 +424,9 @@ pub(crate) async fn shutdown_then(shared: &Arc<Shared>, last: impl Future<Output
     // first, so that the index has the end of every hold. Nothing waits for a held
     // exchange — the tasks are ended below, held or not.
     shared.holds.release_all();
+    // The browser the proxy launched reaches nothing without it: quit in order (SIGTERM,
+    // then what is left of it), before its connections are ended below.
+    browser::quit_on_stop(shared).await;
     // QUIC connections are told first, with an application close, while everything they
     // reach their clients through (a device's tunnel, the listener's socket) is there: a
     // client is told that, not a reset of its streams by the tasks that end below.
@@ -586,6 +591,7 @@ impl Drop for RunningProxy {
         if *self.shared.stopped.borrow() {
             return;
         }
+        browser::terminate_on_drop(&self.shared);
         if let Some(quic) = self.shared.quic.lock().unwrap_or_else(|e| e.into_inner()).take() {
             quic.abort();
         }
