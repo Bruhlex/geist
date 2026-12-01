@@ -886,7 +886,7 @@ fn answer(s: &WinState, ui: &Rc<Ui>, width: f32) -> El {
     if let Some(said) = &answer.said {
         head = head.child(small(ui, said.clone()).color(ui.accent_amber).wrap().selectable(true));
     }
-    head = head.child(detail::tab_bar(ui, &ANSWER_TABS, open.answer_tab, |s, tab| with(s, |open| open.answer_tab = tab)));
+    head = head.child(detail::tab_bar(ui, &ANSWER_TABS, open.answer_tab, entry.map_or("", |entry| entry.proto.as_str()), |s, tab| with(s, |open| open.answer_tab = tab)));
     let conn = entry.and_then(|entry| entry.conn);
     pane.child(head).child(detail::tab_body(ui, &open.pane, "answer", &answer.session, seq, conn, open.answer_tab, |s| {
         let c = &mut s.compose;

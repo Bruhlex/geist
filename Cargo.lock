@@ -1694,6 +1694,7 @@ dependencies = [
  "brotli",
  "flate2",
  "geist-core",
+ "geist-fingerprint",
  "rqrr",
  "rune",
  "rune-kit",

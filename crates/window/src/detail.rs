@@ -252,11 +252,12 @@ impl Pane {
 /// How a handler finds the pane it belongs to in the window's state.
 pub type Lens = fn(&mut WinState) -> &mut Pane;
 
-/// The tabs of a detail pane, to stand at the foot of its head. `choose` is what a press does.
-pub fn tab_bar(ui: &Ui, tabs: &[Tab], active: Tab, choose: fn(&mut WinState, Tab)) -> El {
+/// The tabs of a detail pane, to stand at the foot of its head, named for an exchange of
+/// protocol `proto` ([`Tab::title_for`]). `choose` is what a press does.
+pub fn tab_bar(ui: &Ui, tabs: &[Tab], active: Tab, proto: &str, choose: fn(&mut WinState, Tab)) -> El {
     let mut bar = parts::tab_row();
     for &tab in tabs {
-        bar = bar.child(parts::tab(ui, tab.title(), active == tab).on_press(move |s: &mut WinState| choose(s, tab)));
+        bar = bar.child(parts::tab(ui, tab.title_for(proto), active == tab).on_press(move |s: &mut WinState| choose(s, tab)));
     }
     bar
 }
@@ -385,7 +386,7 @@ fn head_table(ui: &Ui, key: &str, pane: &Pane, page: &Arc<Page>, lines: &str) ->
                     .spans(vec![Span::new(0, line.len()).weight(600.0)]).pb(8.0)),
                 _ if line.is_empty() => all.child(el().h(8.0)),
                 Some(colon) => all.child(row().w_full().py(2.0).gap(12.0).items_start()
-                    .child(el().w(NAME_W).child(text(line[..colon].to_string()).set_in(theme::data()).color(ui.text_muted).wrap_anywhere().selectable(true)))
+                    .child(row().w(NAME_W).child(text(line[..colon].to_string()).set_in(theme::data()).color(ui.text_muted).wrap_anywhere().selectable(true).shrink().min_w(0.0)))
                     .child(text(line[colon + 1..].trim_start().to_string()).set_in(theme::data()).color(ui.text_primary).wrap_anywhere().selectable(true).grow(1.0).min_w(0.0))),
                 // A title between two lists of fields ("Trailers").
                 None => all.child(parts::section_title(ui, line).pt(10.0).pb(4.0)),
@@ -474,7 +475,9 @@ fn tables(ui: &Ui, groups: &[Group]) -> El {
                 said = said.child(small(ui, extra.clone()).wrap_anywhere().selectable(true));
             }
             list = list.child(row().w_full().py(5.0).gap(12.0).items_start().border_sides([1.0, 0.0, 0.0, 0.0], ui.border.alpha(0.7))
-                .child(el().w(NAME_W).child(text(name.clone()).set_in(theme::body()).color(ui.text_muted).wrap_anywhere().selectable(true)))
+                // A name longer than its column (a QUIC transport parameter's) wraps there, as
+                // the list's cells cut theirs: never over the value beside it.
+                .child(row().w(NAME_W).child(text(name.clone()).set_in(theme::body()).color(ui.text_muted).wrap_anywhere().selectable(true).shrink().min_w(0.0)))
                 .child(said));
         }
         all = all.child(list);

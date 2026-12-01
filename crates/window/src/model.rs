@@ -95,9 +95,10 @@ pub struct HeldMark {
 }
 
 impl Entry {
-    /// `h2`, `h1`, or the protocol as recorded when it is neither.
+    /// `h3`, `h2`, `h1`, or the protocol as recorded when it is none of these.
     pub fn proto_short(&self) -> &str {
         match self.proto.as_str() {
+            "HTTP/3" => "h3",
             "HTTP/2.0" | "HTTP/2" => "h2",
             "HTTP/1.1" | "HTTP/1.0" => "h1",
             other => other,
@@ -158,7 +159,7 @@ enum Test {
 /// What the filter field says: terms separated by spaces, all of which must hold.
 ///
 /// A bare term is looked for in method, URL, status, process and device, whatever the case.
-/// `host:`, `status:` (`403`, or a class as `4xx`), `method:`, `proto:` (`h1`, `h2`),
+/// `host:`, `status:` (`403`, or a class as `4xx`), `method:`, `proto:` (`h1`, `h2`, `h3`),
 /// `peer:` (the device's name, or a part of it) and
 /// `is:bookmarked|struck|ws|error|ruled|held|device` look at one thing, and so does `rule:`
 /// (the rules that touched an exchange: `rule:block` for any rule of that list,

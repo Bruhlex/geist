@@ -410,6 +410,26 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         s.select(Some(12));
         s.tab = Tab::Overview;
     }),
+    // HTTP/3 from a browser on this machine, read at the `--h3` listener: `h3` in the list
+    // and among the facts, and the Overview saying how the request went on to the site.
+    ("proxy-h3-exchange", |s| {
+        fill_from(s, canned_with_h3);
+        s.select(Some(H3_MANIFEST));
+        s.tab = Tab::Overview;
+    }),
+    // The same exchange's connection: its QUIC Initial, the `q` JA4, the transport
+    // parameters by name.
+    ("proxy-quic-tls", |s| {
+        fill_from(s, canned_with_h3);
+        s.select(Some(H3_MANIFEST));
+        s.tab = Tab::Tls;
+    }),
+    // The tab that is "HTTP/2" for HTTP/2: the QUIC packets of the connection.
+    ("proxy-h3-tab", |s| {
+        fill_from(s, canned_with_h3);
+        s.select(Some(H3_MANIFEST));
+        s.tab = Tab::Http2;
+    }),
     // A session that is only read: the marks are its own, the rules are nobody's.
     ("proxy-rules-read-only", |s| {
         let made = tempfile::tempdir().and_then(|tmp| {
@@ -1078,6 +1098,11 @@ fn answer(c: &Canned) -> (Vec<Header>, Vec<u8>) {
     let unit: &[u8] = match c.content_type {
         "image/png" => return (headers, hero()),
         "font/woff2" => return (headers, font_file(c.res_bytes)),
+        "video/mp4" => {
+            let mut body = b"\0\0\0\x18ftypiso5\0\0\x02\0iso6mp41".to_vec();
+            body.extend(font_file(c.res_bytes.saturating_sub(body.len())).into_iter().skip(8));
+            return (headers, body);
+        }
         t if t.contains("json") => {
             if c.url.contains("/listings") {
                 // The one answer that came compressed.
@@ -1356,7 +1381,7 @@ fn socket_frames() -> Vec<(u64, bool, &'static str, Vec<u8>)> {
 
 /// Writes the canned session into `dir`, which must not hold anything yet.
 pub fn canned(dir: &Path) -> io::Result<()> {
-    canned_as(dir, false)
+    canned_as(dir, false, false)
 }
 
 /// The canned session as a proxy with WireGuard records it: the phone is a device that
@@ -1364,10 +1389,168 @@ pub fn canned(dir: &Path) -> io::Result<()> {
 /// is there, and both sent UDP that was forwarded unread. Into `dir`, which must not hold
 /// anything yet.
 pub fn canned_with_devices(dir: &Path) -> io::Result<()> {
-    canned_as(dir, true)
+    canned_as(dir, true, false)
 }
 
-fn canned_as(dir: &Path, devices: bool) -> io::Result<()> {
+/// The canned session with HTTP/3 after it: a browser on this machine sent its QUIC to the
+/// proxy's `--h3` listener, and three requests of one QUIC connection went on to the site
+/// over HTTP/2 (`--h3-upstream h2`). Into `dir`, which must not hold anything yet.
+pub fn canned_with_h3(dir: &Path) -> io::Result<()> {
+    canned_as(dir, false, true)
+}
+
+/// The QUIC connection of [`canned_with_h3`], its client, and its second exchange (the first
+/// is 16, the third 18).
+pub const QUIC_CONN: u64 = 7;
+const QUIC_CLIENT: &str = "127.0.0.1:61500";
+pub const H3_MANIFEST: u64 = 17;
+/// The same Chrome's QUIC hello as [`JA4`] is of its TCP one: the `q` JA4 the stage 6 spike
+/// saw from Chrome 158.
+pub const QUIC_JA4: &str = "q13d0312h3_55b375c5d22e_178839b6cec1";
+
+#[rustfmt::skip]
+const H3_EXCHANGES: [Canned; 3] = [
+    Canned { conn: Some(QUIC_CONN), client: QUIC_CLIENT, method: "GET", url: "https://video.example.com/", h1: false, status: 200, content_type: "text/html; charset=utf-8", res_bytes: 18_204, ms: 142, at: 24_000 },
+    Canned { conn: Some(QUIC_CONN), client: QUIC_CLIENT, method: "GET", url: "https://video.example.com/api/manifest.json", h1: false, status: 200, content_type: "application/json", res_bytes: 2_890, ms: 64, at: 24_310 },
+    Canned { conn: Some(QUIC_CONN), client: QUIC_CLIENT, method: "GET", url: "https://video.example.com/media/seg-1.m4s", h1: false, status: 200, content_type: "video/mp4", res_bytes: 96_256, ms: 210, at: 24_420 },
+];
+
+/// What the proxy notes on each of them: how it went on (as `listener.rs` words it).
+const H3_WENT_ON: &str = "the client spoke HTTP/3 to the proxy; the request went to the site over TCP in HTTP/2.0 (--h3-upstream h2)";
+
+/// The transport parameters of Chrome's QUIC hello (stage 6 finding, Chrome 158), in hex as
+/// the record keeps them: a GREASE version in `version_information`, and one GREASE
+/// parameter (an id of the form 31 × N + 27).
+#[rustfmt::skip]
+const QUIC_PARAMETERS: [(u64, &str); 14] = [
+    (0x01, "80007530"), (0x03, "45c0"), (0x04, "80f00000"), (0x05, "80600000"), (0x06, "80600000"), (0x07, "80600000"),
+    (0x08, "4064"), (0x09, "4067"), (0x0f, ""), (0x20, "80010000"), (0x11, "00000001000000011a2a3a4a"),
+    (0x3128, "4f524947"), (31 * 1000 + 27, "c3"), (0x0c, ""),
+];
+
+/// One exchange of the QUIC connection: HTTP/3 to the proxy, the header fields in the order
+/// `h3` hands them over, on QUIC stream `stream`.
+fn h3_exchange(session: &std::sync::Arc<Session>, c: &Canned, stream: u64) -> io::Result<()> {
+    let (_, rest) = c.url.split_once("://").unwrap_or(("https", c.url));
+    let host = rest.split(['/', '?']).next().unwrap_or_default().to_string();
+    let path = &rest[host.len()..];
+    let headers = vec![
+        Header::new(":method", c.method.as_bytes()),
+        Header::new(":scheme", b"https"),
+        Header::new(":authority", host.as_bytes()),
+        Header::new(":path", if path.is_empty() { b"/" } else { path.as_bytes() }),
+        Header::new("sec-ch-ua", b"\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\""),
+        Header::new("sec-ch-ua-mobile", b"?0"),
+        Header::new("sec-ch-ua-platform", b"\"macOS\""),
+        Header::new("user-agent", b"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"),
+        Header::new("accept", b"*/*"),
+        Header::new("accept-encoding", b"gzip, deflate, br, zstd"),
+        Header::new("priority", b"u=1, i"),
+    ];
+    let mut x = session.begin(ExchangeMeta {
+        client: c.client.into(),
+        host,
+        method: c.method.into(),
+        url: c.url.into(),
+        proto: "HTTP/3".into(),
+        upstream: "mirror".into(),
+        req_headers: headers,
+        req_headers_normalised: true,
+        req_head_raw: None,
+        conn: c.conn,
+        stream: Some(stream),
+    })?;
+    x.identity("nearest:chrome_149");
+    let (mut headers, body) = answer(c);
+    headers.push(Header::new("alt-svc", b"h3=\":443\"; ma=86400"));
+    x.note(H3_WENT_ON);
+    x.response_head(c.status, headers);
+    x.response_body(&body)?;
+    x.finish(Outcome::Complete)
+}
+
+/// `raw/conn/NNNNNN.json` of the QUIC connection, as the core writes one: the hello from the
+/// client's first Initial, its connection IDs and transport parameters. Taken apart by hand;
+/// the bytes behind it are made up.
+fn quic_record() -> Value {
+    let extensions: Vec<Value> = [(0, Some("server_name"), 22), (10, Some("supported_groups"), 10), (13, Some("signature_algorithms"), 20),
+        (16, Some("application_layer_protocol_negotiation"), 5), (27, Some("compress_certificate"), 3), (43, Some("supported_versions"), 3),
+        (45, Some("psk_key_exchange_modes"), 2), (51, Some("key_share"), 1258), (57, Some("quic_transport_parameters"), 92),
+        (17613, Some("application_settings"), 5), (51764, None, 186), (65037, Some("encrypted_client_hello"), 186)]
+    .iter()
+    .map(|(id, name, len): &(u64, Option<&str>, usize)| json!({"id": id, "name": name, "data": BASE64.encode(vec![0u8; *len])}))
+    .collect();
+    json!({
+        "conn": QUIC_CONN,
+        "start": stamp(23_990),
+        "end": Value::Null,
+        "client": QUIC_CLIENT,
+        "process": Value::Null,
+        "target": Value::Null,
+        "via": "h3",
+        "intercepted": true,
+        "alpn": "h3",
+        "client_hello": {
+            "raw": BASE64.encode(b"invented: a canned session has no handshake behind it"),
+            "record_version": Value::Null,
+            "legacy_version": 771,
+            "cipher_suites": [4865, 4866, 4867],
+            "extensions": extensions,
+            "sni": "video.example.com",
+            "alpn": ["h3"],
+            "supported_versions": [772],
+            "groups": [4588, 29, 23, 24],
+            "signature_algorithms": [1027, 2052, 1025, 1283, 2053, 1281, 2054, 1537, 513],
+            "key_shares": [4588, 29],
+            "ja3": "771,4865-4866-4867,0-10-13-16-27-43-45-51-57-17613-51764-65037,4588-29-23-24,",
+            "ja3_hash": "5d0d1c2b3a4f6e7d8c9b0a1f2e3d4c5b",
+            "ja4": QUIC_JA4,
+            "ja4_r": "q13d0312h3_1301,1302,1303_000a,000d,001b,002b,002d,0033,0039,44cd,ca34,fe0d_0403,0804,0401,0503,0805,0501,0806,0601,0201",
+        },
+        "server": {"version": 772, "cipher_suite": Value::Null, "alpn": "h3", "certificate_der": [BASE64.encode(vec![0x30u8; 598]), BASE64.encode(vec![0x30u8; 512])]},
+        "h2": Value::Null,
+        "identity": {"kind": "nearest", "profile": "chrome_149", "why": "an HTTP/3 client: the hello of its QUIC stack is not the one it sends over TCP, so it is shown as the nearest profile of its family"},
+        "transport": "quic",
+        "quic": {
+            "version": "0x00000001",
+            "dcid": "c2f7a91e04d3b865",
+            "scid": "",
+            "transport_parameters": QUIC_PARAMETERS.iter().map(|(id, hex)| json!([id, hex])).collect::<Vec<_>>(),
+            "retry": false,
+        },
+    })
+}
+
+/// The event log of the QUIC connection: the handshake, the packets as they passed (a
+/// client's first Initial in two datagrams, the proxy's answer coalesced), and at its end how
+/// many more there were than were logged.
+fn quic_events() -> Vec<(u64, Value)> {
+    let at = 23_990;
+    let packet = |after: u64, dir: &str, packet: &str, length: usize| (at + after, json!({"t": stamp(at + after), "kind": "quic", "dir": dir, "packet": packet, "length": length}));
+    let mut events = vec![
+        packet(0, "in", "initial", 1250),
+        packet(0, "in", "initial", 1250),
+        (at + 1, json!({"t": stamp(at + 1), "kind": "tls", "event": "client_hello", "dir": "in", "legacy_version": 771, "supported_versions": [772], "sni": "video.example.com", "alpn": ["h3"], "ja3": "5d0d1c2b3a4f6e7d8c9b0a1f2e3d4c5b", "ja4": QUIC_JA4})),
+        packet(3, "out", "initial", 133),
+        packet(3, "out", "handshake", 1067),
+        packet(3, "out", "handshake", 1180),
+        packet(4, "in", "initial", 1250),
+        packet(5, "in", "handshake", 1250),
+        (at + 6, json!({"t": stamp(at + 6), "kind": "tls", "event": "certificate", "dir": "out", "count": 2, "leaf_bytes": 598})),
+        (at + 6, json!({"t": stamp(at + 6), "kind": "tls", "event": "finished", "version": 772, "cipher_suite": null, "alpn": "h3"})),
+        packet(6, "out", "1rtt", 52),
+    ];
+    let mut t = 10;
+    for (dir, length) in [("in", 133), ("in", 1004), ("out", 41), ("out", 1232), ("out", 1232), ("in", 37), ("out", 1232), ("out", 904), ("in", 37)] {
+        events.push(packet(t, dir, "1rtt", length));
+        t += 17;
+    }
+    events.push((at + 1_200, json!({"t": stamp(at + 1_200), "kind": "quic", "dir": "out", "packets": 71, "length": 84_318})));
+    events.push((at + 1_200, json!({"t": stamp(at + 1_200), "kind": "quic", "dir": "in", "packets": 23, "length": 1_244})));
+    events
+}
+
+fn canned_as(dir: &Path, devices: bool, h3: bool) -> io::Result<()> {
     let session = Session::create(dir)?;
     let device = |client: &'static str| if devices && client == PHONE { IPHONE } else { client };
     let connections: Vec<Connection> = CONNECTIONS
@@ -1443,6 +1626,16 @@ fn canned_as(dir: &Path, devices: bool) -> io::Result<()> {
         exchange(&session, c, stream(c.conn, c.h1), &mut events)?;
         times.push((c.at, Some(c.ms), Some(spent(c))));
     }
+    // The browser's HTTP/3: a QUIC connection at the `--h3` listener, and its requests.
+    if h3 {
+        extra.push((23_995, json!({"kind": "conn", "conn": QUIC_CONN, "client": QUIC_CLIENT, "process": null, "host": "video.example.com",
+            "ja3": "5d0d1c2b3a4f6e7d8c9b0a1f2e3d4c5b", "ja4": QUIC_JA4, "h2": null, "identity": "nearest:chrome_149", "file": format!("tls/{QUIC_CONN:06}.txt"), "transport": "quic"})));
+        for (n, c) in H3_EXCHANGES.iter().enumerate() {
+            // A client's own streams of a QUIC connection: 0, 4, 8, …
+            h3_exchange(&session, c, n as u64 * 4)?;
+            times.push((c.at, Some(c.ms), Some(spent(c))));
+        }
+    }
     if devices {
         let udp = |began: u64, peer: &str, dst: &str, [packets_out, packets_in, bytes_out, bytes_in]: [u64; 4]| {
             json!({"kind": "udp", "t": stamp(began), "peer": peer, "dst": dst, "packets_out": packets_out, "packets_in": packets_in, "bytes_out": bytes_out, "bytes_in": bytes_in})
@@ -1464,6 +1657,13 @@ fn canned_as(dir: &Path, devices: bool) -> io::Result<()> {
         lines.sort_by_key(|(at, _)| *at);
         let log: String = lines.into_iter().map(|(_, line)| line.to_string() + "\n").collect();
         std::fs::write(dir.join(format!("raw/conn/{:06}.events.jsonl", conn.id)), log)?;
+    }
+    if h3 {
+        let record = quic_record();
+        std::fs::write(dir.join(format!("raw/conn/{QUIC_CONN:06}.json")), serde_json::to_vec_pretty(&record).map_err(io::Error::other)?)?;
+        std::fs::write(dir.join(format!("tls/{QUIC_CONN:06}.txt")), render::connection_text(&record))?;
+        let log: String = quic_events().into_iter().map(|(_, line)| line.to_string() + "\n").collect();
+        std::fs::write(dir.join(format!("raw/conn/{QUIC_CONN:06}.events.jsonl")), log)?;
     }
     restamp(dir, &times, &extra)
 }

@@ -1467,10 +1467,21 @@ without). A client that moves (the phone changes network, its socket another por
 followed. A stop closes every QUIC connection with an application close
 (`H3_NO_ERROR`, "the proxy stopped") before anything else ends.
 
-**What the window does not show yet.** The list shows an HTTP/3 exchange's protocol as
-its `proto`; the TLS tab of a QUIC connection, its transport parameters by name, the `q`
-JA4 and the QUIC packet events are not shown yet (stage 6, task 5). `geist show --conn N`
-prints the connection's text, and the Data API serves its record and events.
+**What the window shows.** An HTTP/3 exchange is `h3` in the list's Via column and among
+the facts over its detail pane, and the filter `proto:h3` keeps it (and `-proto:h3` leaves
+it out). Its Overview says, beside the protocol, how the request went on to the site (**To
+the site**: `over TCP in HTTP/2.0`, with `--h3-upstream h2` under it; or over QUIC by the
+plain client). The **TLS** tab of a QUIC connection is a table: the QUIC version of the
+client's first Initial and the `q` JA4 first, the connection IDs, then every transport
+parameter in the client's order by its name, with its value read as what it is
+(`max_idle_timeout 30000 ms`, `version_information chosen 0x00000001; offered …`,
+`google_connection_options ORIG`) and its id and bytes under it, then the rest of the hello
+in short, what the proxy answered and the identity the site was shown; **Copy text**
+copies `tls/NNNNNN.txt`. The tab that is **HTTP/2** for HTTP/2 is **HTTP/3** for an HTTP/3
+exchange and lists its connection's QUIC packets as they passed (the first 64 each way,
+then how many more there were). The HTTP/3 frames of a stream are not on record: `h3`
+hands a request over whole. `geist show --conn N` prints the connection's text, and the
+Data API serves its record and events.
 
 ## The session
 

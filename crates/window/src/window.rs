@@ -60,6 +60,16 @@ impl Tab {
             Tab::Timing => "Timing",
         }
     }
+
+    /// [`Tab::title`] on an exchange of protocol `proto` (as recorded): the tab of the frames
+    /// is "HTTP/3" for an HTTP/3 exchange, whose connection is QUIC and whose tab lists its
+    /// packets.
+    pub fn title_for(self, proto: &str) -> &'static str {
+        match self {
+            Tab::Http2 if proto == "HTTP/3" => "HTTP/3",
+            tab => tab.title(),
+        }
+    }
 }
 
 /// The two halves of the window.
@@ -1661,7 +1671,7 @@ fn detail(s: &WinState, ui: &Rc<Ui>) -> El {
         .child(row().w_full().gap(10.0).center_y().flex_wrap()
             .child(el().grow(1.0).min_w(180.0).help(summary(e, s.model.stopped())).child(summary_chips(ui, e, s.model.stopped())))
             .child(again))
-        .child(detail::tab_bar(ui, &Tab::ALL, s.tab, |s, tab| s.tab = tab));
+        .child(detail::tab_bar(ui, &Tab::ALL, s.tab, &e.proto, |s, tab| s.tab = tab));
     // Another exchange is another pane, head and all: nothing of the one before stays.
     theme::swapped(format!("detail-of-{seq}"), col().grow(1.0).min_w(0.0).h_full()
         .child(head)

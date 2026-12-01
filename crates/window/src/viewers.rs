@@ -648,6 +648,9 @@ fn rules_group(reader: &SessionReader, raw: &RawExchange, known: &[(String, Stri
     rows
 }
 
+/// How the note begins that says how an HTTP/3 request went on to the site (`listener.rs`).
+const WENT_ON: &str = "the client spoke HTTP/3 to the proxy; the request went to the site ";
+
 fn overview(reader: &SessionReader, raw: &RawExchange, known: &[(String, String)]) -> Page {
     let record = connection(reader, raw.conn);
     let record = record.as_ref();
@@ -659,6 +662,16 @@ fn overview(reader: &SessionReader, raw: &RawExchange, known: &[(String, String)
         (None, outcome) => row("Outcome", outcome),
     });
     exchange.push(row("Protocol", &raw.proto));
+    // How an HTTP/3 request went on to the site, as the proxy noted when the site answered.
+    if raw.proto == "HTTP/3" {
+        exchange.push(match raw.notes.iter().find_map(|note| note.strip_prefix(WENT_ON)) {
+            Some(how) => {
+                let (how, more) = how.split_once(" (").unwrap_or((how, ""));
+                ["To the site".to_string(), how.to_string(), more.replacen(')', "", 1)]
+            }
+            None => ["To the site".to_string(), "not on record".to_string(), "no answer came from the site".to_string()],
+        });
+    }
 
     let mut client = vec![row("Client", &raw.client)];
     let device = device_of(record);
@@ -672,6 +685,8 @@ fn overview(reader: &SessionReader, raw: &RawExchange, known: &[(String, String)
             format!("{} (pid {})", process["name"].as_str().unwrap_or_default(), process["pid"]),
             process["path"].as_str().unwrap_or_default().to_string(),
         ]),
+        // QUIC comes as datagrams: whose they are is not looked for.
+        None if record.is_some_and(|record| record["transport"] == "quic") => client.push(["Process".to_string(), "not known".to_string(), "a QUIC client: the program behind UDP datagrams is not looked for".to_string()]),
         None => client.push(["Process".to_string(), "not known".to_string(), "the client is not a program of this machine and user, or had gone when it was looked for".to_string()]),
     }
     client.push(row("Site address", raw.remote_addr.clone().unwrap_or_else(|| "not on record".to_string())));
@@ -727,7 +742,7 @@ fn overview(reader: &SessionReader, raw: &RawExchange, known: &[(String, String)
         groups.insert(1, Group { title: "Rules".into(), rows: ruled, empty: "" });
     }
     // The note an in-flight file carries about itself is for whoever reads that file.
-    let notes: Vec<[String; 3]> = raw.notes.iter().filter(|note| !note.starts_with("in flight: ")).map(|note| row("Note", note)).collect();
+    let notes: Vec<[String; 3]> = raw.notes.iter().filter(|note| !note.starts_with("in flight: ") && !note.starts_with(WENT_ON)).map(|note| row("Note", note)).collect();
     if !notes.is_empty() {
         groups.push(Group { title: "Notes".into(), rows: notes, empty: "" });
     }
@@ -964,7 +979,11 @@ fn tls(reader: &SessionReader, conn: Option<u64>) -> Page {
         return Page::nothing("No client connection is on record for this exchange: it came on the proxy port as plain HTTP, or the session is from before connections were recorded.");
     };
     match reader.connection_text(conn) {
-        Ok(text) => Page::of_text(text, vec![format!("connection {conn}, as tls/{conn:06}.txt has it; every byte of the ClientHello is in raw/conn/{conn:06}.json")]),
+        // A QUIC connection: what QUIC adds, as a table; the text is copied.
+        Ok(text) => match connection(reader, Some(conn)).filter(|record| record["transport"] == "quic") {
+            Some(record) => quic_tls(conn, &record, text),
+            None => Page::of_text(text, vec![format!("connection {conn}, as tls/{conn:06}.txt has it; every byte of the ClientHello is in raw/conn/{conn:06}.json")]),
+        },
         Err(e) => Page::nothing(format!("tls/{conn:06}.txt cannot be read: {e}")),
     }
 }
@@ -1016,6 +1035,10 @@ fn event_text(out: &mut String, event: &Value) {
 }
 
 fn http2(reader: &SessionReader, raw: &RawExchange) -> Page {
+    // The same tab is "HTTP/3" for HTTP/3 ([`Tab::title_for`]).
+    if raw.proto == "HTTP/3" {
+        return quic_packets(reader, raw);
+    }
     if !raw.proto.starts_with("HTTP/2") {
         return Page::nothing(format!("This exchange was {}: there are no frames.", if raw.proto.is_empty() { "not HTTP/2" } else { &raw.proto }));
     }
@@ -1175,6 +1198,214 @@ fn timing(raw: &RawExchange) -> Page {
         notes.push("DNS, connect and TLS are not measured: the upstream client does not report them, and where a connection had to be made their time is inside Send and Wait".to_string());
     }
     Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Timing { phases, total, facts }, copy: Some(("Copy", copy.into())), changed: None }
+}
+
+// ── QUIC ────────────────────────────────────────────────────────────────────────────────────
+
+/// Bytes from hex as the record keeps them (lower or upper case, two digits a byte).
+fn unhex(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    (0..hex.len()).step_by(2).map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok()).collect()
+}
+
+/// A QUIC variable-length integer (RFC 9000 16) that is all of `bytes`.
+fn varint(bytes: &[u8]) -> Option<u64> {
+    let first = *bytes.first()?;
+    let len = 1usize << (first >> 6);
+    if bytes.len() != len {
+        return None;
+    }
+    Some(bytes[1..].iter().fold(u64::from(first & 0x3f), |n, byte| n << 8 | u64::from(*byte)))
+}
+
+/// A QUIC version as a record keeps it (`0x00000001`), and its number where it has one.
+fn quic_version(hex: &str) -> String {
+    match hex {
+        "0x00000001" => format!("1 ({hex})"),
+        "0x6b3343cf" => format!("2 ({hex})"),
+        "" => "not on record".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// A version of `version_information`, with GREASE said (a version of the form 0x?a?a?a?a).
+fn version_word(v: u32) -> String {
+    if v & 0x0f0f_0f0f == 0x0a0a_0a0a { format!("0x{v:08x} (GREASE)") } else { format!("0x{v:08x}") }
+}
+
+/// The value of QUIC transport parameter `id` whose bytes are `hex`, read as what that
+/// parameter is (RFC 9000 18.2, RFC 9368, and those a browser sends): a number with its unit,
+/// the versions of `version_information`, the tags of Google's connection options, "(set)"
+/// for a flag. A parameter whose bytes do not read as it should, or that is not known here,
+/// is the bytes as they came.
+pub fn transport_parameter_value(id: u64, hex: &str) -> String {
+    let Some(bytes) = unhex(hex) else { return hex.to_string() };
+    if bytes.is_empty() {
+        // `disable_active_migration` and `grease_quic_bit` are there or not.
+        return if matches!(id, 0x0c | 0x2ab2) { "(set)" } else { "(empty)" }.to_string();
+    }
+    let with = |unit: &str| varint(&bytes).map(|n| if unit.is_empty() { n.to_string() } else { format!("{n} {unit}") });
+    let read = match id {
+        0x01 | 0x0b => with("ms"),
+        0x03..=0x07 | 0x20 => with("bytes"),
+        0x08 | 0x09 | 0x0a | 0x0e => with(""),
+        0xff04_de1b => with("µs"),
+        // The version chosen, then those the client would speak.
+        0x11 if bytes.len() % 4 == 0 => {
+            let versions: Vec<String> = bytes.chunks(4).map(|v| version_word(u32::from_be_bytes([v[0], v[1], v[2], v[3]]))).collect();
+            Some(match versions.split_first() {
+                Some((chosen, [])) => format!("chosen {chosen}"),
+                Some((chosen, offered)) => format!("chosen {chosen}; offered {}", offered.join(", ")),
+                None => String::new(),
+            })
+        }
+        // Four letters a tag (`ORIG`).
+        0x3128 if bytes.len() % 4 == 0 && bytes.iter().all(|b| b.is_ascii_graphic()) => {
+            Some(bytes.chunks(4).map(|tag| String::from_utf8_lossy(tag).into_owned()).collect::<Vec<_>>().join(" "))
+        }
+        _ => None,
+    };
+    read.unwrap_or_else(|| hex.to_string())
+}
+
+/// A list of TLS numbers of a hello as a line: how many, and their names (GREASE said).
+fn named_list(values: &Value, name: fn(u16) -> Option<&'static str>) -> [String; 2] {
+    let names: Vec<String> = values
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_u64())
+                .map(|v| {
+                    let id = u16::try_from(v).unwrap_or(u16::MAX);
+                    if geist_fingerprint::is_grease(id) { "GREASE".to_string() } else { name(id).map_or_else(|| format!("0x{v:04x}"), str::to_string) }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    [names.len().to_string(), names.join(", ")]
+}
+
+/// The TLS tab of a QUIC connection: what QUIC adds to a handshake, and the hello in short,
+/// as a table made from its record. The text of `tls/NNNNNN.txt` is what is copied.
+fn quic_tls(conn: u64, record: &Value, text: String) -> Page {
+    let (quic, hello, server) = (&record["quic"], &record["client_hello"], &record["server"]);
+    let said = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let or_empty = |v: &Value| v.as_str().filter(|v| !v.is_empty()).map_or_else(|| "(empty)".to_string(), str::to_string);
+    // What QUIC adds first, and the parameters: a person looks for those here. The rest of
+    // the hello as for TCP, after them.
+    let mut quic_rows = vec![["Version".into(), quic_version(quic["version"].as_str().unwrap_or_default()), String::new()]];
+    if hello.is_object() {
+        quic_rows.push(["JA4".into(), said(&hello["ja4"]), "q: over QUIC (t is TCP); the hello came in the Initial's CRYPTO frames".into()]);
+    }
+    quic_rows.extend([
+        row("Destination connection ID", or_empty(&quic["dcid"])),
+        row("Source connection ID", or_empty(&quic["scid"])),
+        row("Retry", if quic["retry"] == true { "yes: the client proved its address first" } else { "no" }),
+    ]);
+    let mut groups = vec![Group { title: "QUIC".into(), rows: quic_rows, empty: "" }];
+    let params = quic["transport_parameters"].as_array().cloned().unwrap_or_default();
+    let rows = params
+        .iter()
+        .map(|param| {
+            let id = param[0].as_u64().unwrap_or(0);
+            let hex = param[1].as_str().unwrap_or_default();
+            let name = render::transport_parameter_name(id).unwrap_or(if id >= 27 && id % 31 == 27 { "GREASE" } else { "(no name known)" });
+            [name.to_string(), transport_parameter_value(id, hex), format!("0x{id:x} · {}", if hex.is_empty() { "(empty)" } else { hex })]
+        })
+        .collect();
+    groups.push(Group { title: format!("Transport parameters ({})", params.len()), rows, empty: "None on record." });
+    if hello.is_object() {
+        let alpn: Vec<String> = hello["alpn"].as_array().map(|list| list.iter().filter_map(|v| v.as_str()).map(str::to_string).collect()).unwrap_or_default();
+        let line = |label: &str, values: &Value, name: fn(u16) -> Option<&'static str>| {
+            let [count, names] = named_list(values, name);
+            [label.to_string(), count, names]
+        };
+        let extension_ids = Value::Array(hello["extensions"].as_array().map(|list| list.iter().map(|e| e["id"].clone()).collect()).unwrap_or_default());
+        groups.push(Group {
+            title: "ClientHello".into(),
+            rows: vec![
+                row("SNI", hello["sni"].as_str().unwrap_or("(none)")),
+                row("ALPN", if alpn.is_empty() { "(none)".to_string() } else { alpn.join(", ") }),
+                row("JA4_r", said(&hello["ja4_r"])),
+                row("JA3 hash", said(&hello["ja3_hash"])),
+                row("JA3", said(&hello["ja3"])),
+                line("Cipher suites", &hello["cipher_suites"], geist_fingerprint::cipher_name),
+                line("Extensions", &extension_ids, geist_fingerprint::extension_name),
+                line("Groups", &hello["groups"], geist_fingerprint::group_name),
+                line("Signature algorithms", &hello["signature_algorithms"], geist_fingerprint::sigalg_name),
+                line("Key shares", &hello["key_shares"], geist_fingerprint::group_name),
+            ],
+            empty: "",
+        });
+    }
+    let mut answered = Vec::new();
+    if let Some(why) = record["handshake_failed"].as_str() {
+        answered.push(row("Handshake", format!("failed: {why}")));
+    }
+    if server.is_object() {
+        let version = server["version"].as_u64().and_then(|v| geist_fingerprint::version_name(u16::try_from(v).ok()?)).unwrap_or("(not seen)");
+        let certificates = server["certificate_der"].as_array().map_or(0, Vec::len);
+        answered.extend([
+            ["Version".into(), version.to_string(), "the cipher suite is not on record: the QUIC stack does not say".into()],
+            row("ALPN", server["alpn"].as_str().unwrap_or("(none)")),
+            ["Certificates".into(), certificates.to_string(), "the leaf for the name the client gave, then the CA's own".into()],
+        ]);
+    }
+    groups.push(Group { title: "What the proxy answered".into(), rows: answered, empty: "Nothing: the handshake did not get that far." });
+    let identity = &record["identity"];
+    let shown = match (identity["kind"].as_str(), identity["profile"].as_str()) {
+        (Some(kind), Some(profile)) => format!("{kind}:{profile}"),
+        (Some(kind), None) => kind.to_string(),
+        (None, _) => "not decided".to_string(),
+    };
+    groups.push(Group { title: "Upstream identity".into(), rows: vec![["Identity".into(), shown, said(&identity["why"])]], empty: "" });
+    let notes = vec![format!("connection {conn}, a QUIC connection: as raw/conn/{conn:06}.json records it; all of it as text in tls/{conn:06}.txt, which Copy text copies")];
+    Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Table(groups), copy: Some(("Copy text", text.into())), changed: None }
+}
+
+/// The tab of the frames, for an HTTP/3 exchange: the packets of its QUIC connection as
+/// they passed, as the connection's log has them (the first 64 each way, then how many more).
+fn quic_packets(reader: &SessionReader, raw: &RawExchange) -> Page {
+    let Some(conn) = raw.conn else {
+        return Page::nothing("No client connection is on record for this exchange, and so none of its packets.");
+    };
+    let events = match reader.connection_events(conn) {
+        Ok(events) => events,
+        Err(e) => return Page::nothing(format!("raw/conn/{conn:06}.events.jsonl cannot be read: {e}")),
+    };
+    let ours: Vec<&Value> = events.iter().filter(|event| event["kind"] == "quic" || event["kind"] == "gap").collect();
+    if ours.is_empty() {
+        return Page::nothing(format!("Connection {conn} has no QUIC packet on record."));
+    }
+    let (mut text, mut shown) = (String::new(), 0);
+    for event in &ours {
+        if text.len() >= VIEW_CAP {
+            break;
+        }
+        let time = event["t"].as_str().map_or("--:--:--.---", time_of_day);
+        let arrow = if event["dir"] == "in" { ">>>" } else { "<<<" };
+        let length = event["length"].as_u64().unwrap_or(0);
+        if event["kind"] == "gap" {
+            let _ = writeln!(text, "{time}  … {} events are not in the log: {}", event["events"], event["why"].as_str().unwrap_or_default());
+        } else if let Some(packet) = event["packet"].as_str() {
+            let _ = writeln!(text, "{time}  {arrow}  {packet:<12} {length} bytes");
+        } else {
+            let _ = writeln!(text, "{time}  {arrow}  … {} more packets, {}", event["packets"].as_u64().unwrap_or(0), size_label(length));
+        }
+        shown += 1;
+    }
+    let mut notes = vec![format!("connection {conn} (QUIC): its packets as they passed, the first 64 each way, then how many more there were; >>> is from the client")];
+    notes.push(match raw.stream {
+        Some(stream) => format!("the HTTP/3 frames of stream {stream} are not on record: the HTTP/3 library hands a request over whole (its head and body are in Request and Response)"),
+        None => "which stream this exchange was is not on record; its HTTP/3 frames are not either".to_string(),
+    });
+    if shown < ours.len() {
+        notes.push(format!("showing the first {shown} of {} packets; all of them are in raw/conn/{conn:06}.events.jsonl", ours.len()));
+    }
+    let copy: Arc<str> = text.as_str().into();
+    Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Text(text), copy: Some(("Copy", copy)), changed: None }
 }
 
 // ── What a page costs, and when it is out of date ───────────────────────────────────────────

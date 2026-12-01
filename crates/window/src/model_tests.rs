@@ -1090,3 +1090,49 @@ fn an_address_another_device_has_now_is_not_filed_under_the_old_name() {
     model.apply_line(lines(s.dir()).last().unwrap());
     assert_eq!(model.entry(later).unwrap().peer.as_deref(), Some("iPad"));
 }
+
+/// An HTTP/3 exchange (stage 6) is `h3` wherever the list says how an exchange travelled,
+/// and `proto:h3` finds it and nothing else. Its line is read without the JSON parser, a
+/// QUIC stream id of 62 bits and all, and says the same either way; its connection's line
+/// (`"transport":"quic"`) names what the site was shown.
+#[test]
+fn an_h3_exchange_is_h3_in_the_list_and_by_the_filter() {
+    let (_tmp, s) = session();
+    let h2 = exchange(&s, "127.0.0.1:50001", Some(1), "GET", "https://example.com/two", 200);
+    let mut asked = meta("127.0.0.1:61500", Some(2), "GET", "https://video.example.com/api/manifest.json");
+    (asked.proto, asked.stream, asked.req_headers_normalised) = ("HTTP/3".into(), Some((1 << 62) - 4), true);
+    let mut x = s.begin(asked).unwrap();
+    let h3 = x.seq();
+    x.identity("plain-quic");
+    end(x, 200, b"{}");
+    let mut plain = meta("127.0.0.1:50003", None, "GET", "http://example.com/one");
+    plain.proto = "HTTP/1.1".into();
+    let x = s.begin(plain).unwrap();
+    let h1 = x.seq();
+    end(x, 200, b"ok");
+    append(s.dir(), &serde_json::json!({"kind": "conn", "conn": 2, "client": "127.0.0.1:61500", "process": null, "host": "video.example.com",
+        "ja3": "0", "ja4": "q13d0312h3_55b375c5d22e_178839b6cec1", "h2": null, "identity": "plain-quic", "file": "tls/000002.txt", "transport": "quic"}).to_string());
+
+    let index = lines(s.dir());
+    let line = index.iter().find(|line| line.contains("\"kind\":\"http\"") && line.contains("HTTP/3")).unwrap();
+    assert!(reads_fast(line), "{line}");
+    let fast = Model::open(s.dir()).unwrap();
+    let (_tmp2, empty) = session();
+    let mut slow = Model::open(empty.dir()).unwrap();
+    for line in &index {
+        slow.apply_line(&format!("{} }}", &line[..line.len() - 1]));
+    }
+    assert_eq!(fast.entry(h3), slow.entry(h3));
+
+    let e = fast.entry(h3).unwrap();
+    assert_eq!((e.proto.as_str(), e.proto_short(), e.identity.as_str()), ("HTTP/3", "h3", "plain-quic"));
+    assert_eq!(fast.entry(h2).unwrap().proto_short(), "h2");
+    assert_eq!(fast.entry(h1).unwrap().proto_short(), "h1");
+    assert_eq!(filtered(&fast, "proto:h3"), [h3]);
+    assert_eq!(filtered(&fast, "proto:H3"), [h3]);
+    assert_eq!(filtered(&fast, "-proto:h3"), [h2, h1]);
+    assert_eq!(filtered(&fast, "proto:h2"), [h2]);
+    assert_eq!(filtered(&fast, "proto:http/3"), [h3]);
+    // The line under the URL says it too.
+    assert!(crate::window::summary(e, false).contains(" · h3 · plain-quic"), "{}", crate::window::summary(e, false));
+}

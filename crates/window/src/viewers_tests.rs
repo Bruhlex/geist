@@ -607,3 +607,158 @@ fn via_is_said_whether_it_is_a_word_or_a_device() {
     assert_eq!(viewers::via_label(&json!(null)), None);
     assert_eq!(viewers::via_label(&json!({"kind": "wireguard"})), None);
 }
+
+/// The canned session with the HTTP/3 of a browser after it ([`demo::canned_with_h3`]).
+fn canned_h3() -> (tempfile::TempDir, SessionReader) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("session");
+    demo::canned_with_h3(&dir).unwrap();
+    (tmp, Session::open(&dir).unwrap())
+}
+
+fn group<'a>(page: &'a Page, title: &str) -> &'a viewers::Group {
+    let Content::Table(groups) = &page.content else { panic!("not a table: {:?}", page.content) };
+    groups.iter().find(|group| group.title.starts_with(title)).unwrap_or_else(|| panic!("no group {title}: {groups:#?}"))
+}
+
+fn line_of<'a>(group: &'a viewers::Group, name: &str) -> &'a [String; 3] {
+    group.rows.iter().find(|row| row[0] == name).unwrap_or_else(|| panic!("no {name} in {}: {:#?}", group.title, group.rows))
+}
+
+/// The TLS tab of a QUIC connection (stage 6) says what QUIC adds to a handshake: the
+/// version of its first Initial, the connection IDs, the `q` JA4, and every transport
+/// parameter by its name with its value read as what it is — a number with its unit, the
+/// versions of `version_information`, Google's connection options as their tags — and the
+/// bytes as they came beside it. A TCP connection's tab is the text it always was.
+#[test]
+fn the_tls_tab_of_a_quic_connection_shows_its_version_parameters_and_q_ja4() {
+    let (_tmp, reader) = canned_h3();
+    let page = viewers::page(&reader, demo::H3_MANIFEST, Some(demo::QUIC_CONN), Tab::Tls, &ViewState::default());
+    let quic = group(&page, "QUIC");
+    assert_eq!(line_of(quic, "Version")[1], "1 (0x00000001)");
+    assert_eq!(line_of(quic, "Destination connection ID")[1], "c2f7a91e04d3b865");
+    assert_eq!(line_of(quic, "Source connection ID")[1], "(empty)");
+    assert_eq!(line_of(quic, "Retry")[1], "no");
+    let ja4 = line_of(quic, "JA4");
+    assert_eq!(ja4[1], demo::QUIC_JA4);
+    assert!(ja4[2].contains("q: over QUIC"), "{ja4:?}");
+    let client = group(&page, "ClientHello");
+    assert_eq!(line_of(client, "SNI")[1], "video.example.com");
+    assert_eq!(line_of(client, "ALPN")[1], "h3");
+
+    let params = group(&page, "Transport parameters");
+    assert_eq!(params.title, "Transport parameters (14)");
+    assert_eq!(params.rows[0], ["max_idle_timeout".to_string(), "30000 ms".to_string(), "0x1 · 80007530".to_string()], "in the client's order");
+    for (name, value) in [
+        ("max_udp_payload_size", "1472 bytes"),
+        ("initial_max_data", "15728640 bytes"),
+        ("initial_max_stream_data_bidi_local", "6291456 bytes"),
+        ("initial_max_streams_bidi", "100"),
+        ("initial_max_streams_uni", "103"),
+        ("initial_source_connection_id", "(empty)"),
+        ("max_datagram_frame_size", "65536 bytes"),
+        ("version_information", "chosen 0x00000001; offered 0x00000001, 0x1a2a3a4a (GREASE)"),
+        ("google_connection_options", "ORIG"),
+        ("GREASE", "c3"),
+        ("disable_active_migration", "(set)"),
+    ] {
+        assert_eq!(line_of(params, name)[1], value, "{name}");
+    }
+    assert_eq!(line_of(params, "GREASE")[2], "0x7933 · c3");
+    assert_eq!(line_of(client, "Cipher suites")[1], "3");
+    assert!(line_of(client, "Cipher suites")[2].contains("TLS_AES_128_GCM_SHA256"), "{:?}", line_of(client, "Cipher suites"));
+    assert_eq!(line_of(client, "Extensions")[1], "12");
+    assert!(line_of(client, "Groups")[2].contains("X25519MLKEM768"), "{:?}", line_of(client, "Groups"));
+    let answered = group(&page, "What the proxy answered");
+    assert_eq!(line_of(answered, "ALPN")[1], "h3");
+    assert_eq!(line_of(answered, "Certificates")[1], "2");
+    assert!(line_of(group(&page, "Upstream identity"), "Identity")[1].starts_with("nearest"), "{page:?}");
+    // What is copied is the connection as text, all of it.
+    let (label, copied) = page.copy.as_ref().unwrap();
+    assert_eq!(*label, "Copy text");
+    assert!(copied.contains("=== QUIC") && copied.contains(">>> CLIENT HELLO"), "{copied}");
+    assert!(page.notes.iter().any(|note| note.contains("tls/000007.txt") && note.contains("QUIC")), "{:?}", page.notes);
+
+    // TCP: the text, as before.
+    let tcp = viewers::page(&reader, 4, Some(1), Tab::Tls, &ViewState::default());
+    assert!(text_of(&tcp).contains(">>> CLIENT HELLO") && !text_of(&tcp).contains("=== QUIC"), "{}", text_of(&tcp));
+}
+
+/// A transport parameter's bytes, read as what the parameter is; what does not read as
+/// that is shown as the bytes it is.
+#[test]
+fn quic_transport_parameter_values_are_read_by_their_kind() {
+    for (id, hex, shown) in [
+        (0x01, "25", "37 ms"),
+        (0x01, "4000", "0 ms"),
+        (0x0b, "8000001e", "30 ms"),
+        (0x08, "c000000000000064", "100"),
+        (0x0a, "03", "3"),
+        // A varint with bytes after it, a cut one, and what is no hex: as they came.
+        (0x01, "2501", "2501"),
+        (0x01, "80", "80"),
+        (0x01, "zz", "zz"),
+        (0x00, "8394c8f0", "8394c8f0"),
+        (0x02, "", "(empty)"),
+        (0x3128, "4f52494745434350", "ORIG ECCP"),
+        (0x3128, "4f5249", "4f5249"),
+        (0x11, "00000001", "chosen 0x00000001"),
+        (0x11, "0000000100000001", "chosen 0x00000001; offered 0x00000001"),
+        (0x11, "000001", "000001"),
+        (0x4752, "00000001", "00000001"),
+        (0xff04de1b, "4710", "1808 µs"),
+        (0x2ab2, "", "(set)"),
+        (0x1234, "abcd", "abcd"),
+    ] {
+        assert_eq!(viewers::transport_parameter_value(id, hex), shown, "0x{id:x} {hex}");
+    }
+}
+
+/// For an HTTP/3 exchange the tab that is "HTTP/2" for HTTP/2 lists the packets of its QUIC
+/// connection as they passed (the first 64 each way are on record, then how many more
+/// there were), and says that its HTTP/3 frames are not on record.
+#[test]
+fn the_http3_tab_lists_the_quic_packets_of_the_connection() {
+    let (_tmp, reader) = canned_h3();
+    let view = ViewState::default();
+    let page = viewers::page(&reader, demo::H3_MANIFEST, Some(demo::QUIC_CONN), Tab::Http2, &view);
+    let text = text_of(&page);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 19, "{text}");
+    assert_eq!(lines[0], "10:14:23.990  >>>  initial      1250 bytes");
+    assert!(lines.iter().filter(|line| line.contains(">>>  initial")).count() == 3, "{text}");
+    assert!(text.contains("<<<  handshake    1067 bytes\n"), "{text}");
+    assert!(text.contains("<<<  1rtt         1232 bytes\n"), "{text}");
+    // No handshake event among them: those are the TLS tab's.
+    assert!(!text.contains("client_hello") && !text.contains("certificate"), "{text}");
+    assert_eq!(lines[17], "10:14:25.190  <<<  … 71 more packets, 82.3 KB");
+    assert_eq!(lines[18], "10:14:25.190  >>>  … 23 more packets, 1.2 KB");
+    assert!(page.notes.iter().any(|note| note.contains("connection 7") && note.contains("QUIC")), "{:?}", page.notes);
+    assert!(page.notes.iter().any(|note| note.contains("stream 4") && note.contains("not on record")), "{:?}", page.notes);
+    assert_eq!(page.copy.as_ref().unwrap().1.as_ref(), text);
+
+    // HTTP/2 is as it was; HTTP/1 has no frames.
+    assert!(text_of(&viewers::page(&reader, 4, Some(1), Tab::Http2, &view)).contains("stream 0  SETTINGS"));
+    assert!(matches!(&viewers::page(&reader, 10, Some(4), Tab::Http2, &view).content, Content::Nothing(why) if why.contains("HTTP/1.1")));
+}
+
+/// The Overview of an HTTP/3 exchange says how its request went on to the site — what the
+/// proxy noted when the site answered — beside the protocol the client spoke, and does not
+/// say it again among the notes.
+#[test]
+fn the_overview_of_an_h3_exchange_says_how_it_went_on() {
+    let (_tmp, reader) = canned_h3();
+    let page = viewers::page(&reader, demo::H3_MANIFEST, Some(demo::QUIC_CONN), Tab::Overview, &ViewState::default());
+    let exchange = group(&page, "Exchange");
+    assert_eq!(line_of(exchange, "Protocol")[1], "HTTP/3");
+    assert_eq!(line_of(exchange, "To the site"), &["To the site".to_string(), "over TCP in HTTP/2.0".to_string(), "--h3-upstream h2".to_string()]);
+    let connection = group(&page, "Connection");
+    assert_eq!(line_of(connection, "Connection")[1], "7, stream 4");
+    assert_eq!(line_of(connection, "JA4")[1], demo::QUIC_JA4);
+    let Content::Table(groups) = &page.content else { unreachable!() };
+    assert!(!groups.iter().flat_map(|group| &group.rows).any(|row| row[0] == "Note" && row[1].contains("--h3-upstream")), "{groups:#?}");
+
+    // An HTTP/2 exchange has no such line.
+    let h2 = viewers::page(&reader, 4, Some(1), Tab::Overview, &ViewState::default());
+    assert!(!group(&h2, "Exchange").rows.iter().any(|row| row[0] == "To the site"));
+}

@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 geist-core = { path = "../core" }
+# The names of TLS numbers (cipher suites, groups), for the TLS tab of a QUIC connection.
+geist-fingerprint = { path = "../fingerprint" }
 rune.workspace = true
 rune-kit.workspace = true
 tokio.workspace = true

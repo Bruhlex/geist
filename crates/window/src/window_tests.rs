@@ -1141,3 +1141,16 @@ fn a_proxy_that_does_not_answer_does_not_freeze_the_window() {
     assert!(took < Duration::from_secs(8), "{took:?}");
     runtime.block_on(running.stop());
 }
+
+/// The tab that shows how an exchange travelled on its connection is named after the
+/// protocol: "HTTP/3" for an HTTP/3 exchange (its QUIC packets), "HTTP/2" for every other.
+#[test]
+fn the_frames_tab_is_named_after_the_exchanges_protocol() {
+    assert_eq!(Tab::Http2.title_for("HTTP/3"), "HTTP/3");
+    for proto in ["HTTP/2.0", "HTTP/1.1", "tunnel", ""] {
+        assert_eq!(Tab::Http2.title_for(proto), "HTTP/2", "{proto}");
+    }
+    for tab in Tab::ALL.into_iter().filter(|tab| *tab != Tab::Http2) {
+        assert_eq!(tab.title_for("HTTP/3"), tab.title());
+    }
+}
