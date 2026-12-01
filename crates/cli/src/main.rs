@@ -1203,19 +1203,9 @@ fn export(command: ExportCommand) -> io::Result<()> {
                     out.flush()
                 }
                 Some(path) => {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    // Cookies and passwords in clear text: the user's own, as the session is.
-                    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-                    let mut out = io::BufWriter::new(file);
-                    let written = geist_core::har::export(&reader, seqs.as_deref(), &mut out).and_then(|n| out.flush().map(|()| n));
-                    let n = match written {
-                        Ok(n) => n,
-                        Err(e) => {
-                            drop(out);
-                            let _ = std::fs::remove_file(&path);
-                            return Err(e);
-                        }
-                    };
+                    // Cookies and passwords in clear text: the user's own, as the session is;
+                    // written beside the file and moved into its place when whole.
+                    let n = geist_core::har::export_file(&reader, seqs.as_deref(), &path)?;
                     eprintln!("{n} exchange{} written to {}", if n == 1 { "" } else { "s" }, path.display());
                     Ok(())
                 }
@@ -2772,6 +2762,10 @@ fn exchange_line(index_line: &str) -> Option<String> {
         }
         // An old session the limits removed, or why they could not be applied.
         "auto-save" => {
+            // What the pass at the start removed is said with the other start lines.
+            if entry.get("at_start").and_then(|v| v.as_bool()) == Some(true) {
+                return None;
+            }
             return Some(match entry.get("removed").and_then(|v| v.as_str()) {
                 Some(name) => format!("        auto-save: removed {name} ({}, started {})", autosave::size_said(number("bytes")), text("started")),
                 None => format!("        auto-save: the limits could not be applied: {}", text("error")),
@@ -2914,12 +2908,15 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         }
         say!("session      {}", running.session().dir().display());
         if cfg_auto_save.limited() {
-            let removed = match running.removed_at_start().len() {
+            // The first pass runs beside the listeners, which serve meanwhile: said when it
+            // is done.
+            let removed_at_start = running.removed_at_start().await;
+            let removed = match removed_at_start.len() {
                 0 => String::new(),
                 n => format!("; removed {n} at start"),
             };
             say!("auto-save    {} in {}{removed}", cfg_auto_save.said(), cfg_auto_save.dir.display());
-            for gone in running.removed_at_start() {
+            for gone in &removed_at_start {
                 say!("             removed {} ({}, started {})", gone.dir.display(), autosave::size_said(gone.bytes), gone.started);
             }
         }
@@ -3408,6 +3405,8 @@ mod tests {
         let mirror = r#"{"kind":"mirror","t":"…","ok":false,"to":"/share/s","error":"/share/s: No space left on device"}"#;
         assert_eq!(exchange_line(mirror).unwrap(), "        mirror: copying to /share/s failed: /share/s: No space left on device; recording goes on, and the mirror is tried again");
         assert_eq!(exchange_line(r#"{"kind":"mirror","t":"…","ok":true,"to":"/share/s"}"#).unwrap(), "        mirror: copying to /share/s again");
+        // What the pass at the start removed is said with the start lines, not again.
+        assert_eq!(exchange_line(r#"{"kind":"auto-save","t":"…","removed":"old","bytes":10,"started":"…","at_start":true}"#), None);
     }
 
     // ── `run --system-proxy`, ended from outside ───────────────────────────────────────────

@@ -284,12 +284,17 @@ pub fn origin_tls_for(alpn: &[&str], names: &[&str]) -> TlsOrigin {
 /// Two TLS origins on one port number: the first on `127.0.0.1`, the second on `[::1]`.
 /// Both loopback; which of them a request reached tells which address was connected to.
 pub fn origin_tls_pair(alpn: &[&str]) -> (TlsOrigin, TlsOrigin) {
+    origin_tls_pair_for(alpn, &["localhost", "127.0.0.1"])
+}
+
+/// [`origin_tls_pair`] with certificates for `names`.
+pub fn origin_tls_pair_for(alpn: &[&str], names: &[&str]) -> (TlsOrigin, TlsOrigin) {
     for _ in 0..50 {
         let (v4, addr) = listen();
         let Ok(v6) = std::net::TcpListener::bind(("::1", addr.port())) else { continue };
         v6.set_nonblocking(true).unwrap();
         let v6_addr = v6.local_addr().unwrap();
-        return (origin_tls_on((v4, addr), alpn), origin_tls_on((TcpListener::from_std(v6).unwrap(), v6_addr), alpn));
+        return (origin_tls_with((v4, addr), test_server_config_for(alpn, names)), origin_tls_with((TcpListener::from_std(v6).unwrap(), v6_addr), test_server_config_for(alpn, names)));
     }
     panic!("no port free on both 127.0.0.1 and ::1");
 }

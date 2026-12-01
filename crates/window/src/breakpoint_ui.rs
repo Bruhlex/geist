@@ -553,7 +553,8 @@ impl WinState {
             return;
         }
         (self.held.reading, self.held.stale) = (true, false);
-        self.jobs.run(move || Done::Held { result: list(&control), control });
+        let again = control.clone();
+        self.jobs.run(move || Done::Held { result: list(&control), control }, move |why| Done::Held { control: again, result: Err(why) });
     }
 
     /// Without a proxy nothing is held: whatever pane was open says why it is gone.
@@ -657,7 +658,8 @@ impl WinState {
             if pane.wants_body()
                 && let Some((control, _)) = self.proxy()
             {
-                self.jobs.run(move || Done::HeldBody { result: body_of(&control, id), id, control });
+                let again = control.clone();
+                self.jobs.run(move || Done::HeldBody { result: body_of(&control, id), id, control }, move |why| Done::HeldBody { control: again, id, result: Err(why) });
             }
             self.held.edits.insert(id, pane);
         }
@@ -734,8 +736,11 @@ impl WinState {
                 (pane.busy, pane.error) = (true, String::new());
             }
             self.held.let_go.insert(id);
-            let control = control.clone();
-            self.jobs.run(move || Done::LetGo { result: ask(&control, &command, Some(geist_core::control::REQUEST_TIMEOUT)).map(|_| ()), id, control });
+            let (control, again) = (control.clone(), control.clone());
+            self.jobs.run(
+                move || Done::LetGo { result: ask(&control, &command, Some(geist_core::control::REQUEST_TIMEOUT)).map(|_| ()), id, control },
+                move |why| Done::LetGo { control: again, id, result: Err(why) },
+            );
         }
     }
 

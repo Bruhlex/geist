@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -115,6 +115,8 @@ pub(crate) struct Shared {
     pub auto_save_marker: Option<std::fs::File>,
     /// What the limits removed since the start.
     pub auto_saved: Mutex<crate::autosave::Tally>,
+    /// What the limits' first pass removed, once it is done (`None` until then).
+    pub auto_save_start: tokio::sync::watch::Sender<Option<Vec<crate::autosave::Removed>>>,
     /// The mirror of the session (`--mirror`), when there is one ([`crate::replica`]).
     pub replica: Option<Arc<crate::replica::Replica>>,
     /// The reverse proxies and port forwards, as they listen ([`crate::reverse`]).
@@ -134,13 +136,20 @@ impl Shared {
     /// Whether a client that connected from `peer` is served ([`crate::access::admits`]);
     /// one that is not is counted.
     pub fn admit(&self, peer: SocketAddr) -> bool {
-        #[cfg(test)]
-        let peer = SocketAddr::new(self.seen_as.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(peer.ip()), peer.port());
+        let peer = self.as_seen(peer);
         if crate::access::admits(peer.ip(), &self.allow) {
             return true;
         }
         self.refused.count(peer.ip());
         false
+    }
+
+    /// The client at `peer` as the proxy takes it: itself (in the tests, the address it is
+    /// to be taken for, `seen_as`).
+    pub fn as_seen(&self, peer: SocketAddr) -> SocketAddr {
+        #[cfg(test)]
+        let peer = SocketAddr::new(self.seen_as.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(peer.ip()), peer.port());
+        peer
     }
 
     /// The rule set in force now.
@@ -355,6 +364,34 @@ pub(crate) fn claim_identity(record: &mut ExchangeWriter, identity: Option<&Arc<
 }
 
 impl ConnCtx {
+    /// Whether this connection may be taken to `host:port` when that is on this machine
+    /// (loopback, link-local, unspecified): as `local_ok` says — and, on a reverse proxy,
+    /// to that one's own target, whoever the client is, unless local targets are refused to
+    /// everybody: the operator chose it. Only to it: a request a rule sends elsewhere is
+    /// judged as every client's.
+    pub fn local_ok_at(&self, host: &str, port: u16) -> bool {
+        if self.local_ok {
+            return true;
+        }
+        let Some(listening) = &self.reverse else { return false };
+        let target = &listening.spec.target;
+        let same = |a: &str, b: &str| {
+            let plain = |text: &str| text.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+            let (a, b) = (plain(a), plain(b));
+            match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => a == b,
+            }
+        };
+        self.shared.local_targets != crate::LocalTargets::Never && target.port == port && same(&target.host, host)
+    }
+
+    /// [`ConnCtx::local_ok_at`] for the site `url` names.
+    pub fn local_ok_for(&self, url: &str) -> bool {
+        let scheme = url.split_once("://").map_or("http", |(scheme, _)| scheme).to_ascii_lowercase();
+        self.local_ok || crate::tls::url_target(url, &scheme).is_some_and(|(host, port)| self.local_ok_at(&host, port))
+    }
+
     /// Begins this connection's record ([`Session::connection`]) and has the client's
     /// process looked for, beside the connection: the lookup runs on a thread for blocking
     /// work, nothing here waits for it, and the record is told when the answer is there —
@@ -1291,13 +1328,14 @@ where
     }
     // The response head is not delivered before the throttle's latency has passed since now.
     let hold_head = shaper.as_ref().filter(|shaper| !shaper.latency.is_zero()).map(|shaper| tokio::time::Instant::now() + shaper.latency);
+    let allow_local = ctx.local_ok_for(&url);
     let send = shared.upstream.send(UpstreamRequest {
         method,
         url,
         version: HttpVersion::H1,
         headers,
         body,
-        allow_local: ctx.local_ok,
+        allow_local,
         connect_to,
         identity: ctx.identity.clone(),
     });
@@ -1971,6 +2009,13 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
         Some(shaper) => {
             record.rules(&["throttle".to_string()]);
             record.note(&shaper.note);
+            // A body taken no faster than the throttle lets it holds what has come of it
+            // (its stream's window at most) for that long: not against the connection's
+            // window, as for a body held at a breakpoint — the connection's other streams
+            // go on meanwhile.
+            if shaper.slows_uploads() {
+                recv.park(true);
+            }
             body.map(|body| shaper.upload(body))
         }
         None => body,
@@ -1984,6 +2029,7 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
         record.request_sent();
     }
     let hold_head = shaper.as_ref().filter(|shaper| !shaper.latency.is_zero()).map(|shaper| tokio::time::Instant::now() + shaper.latency);
+    let allow_local = ctx.local_ok_for(&url);
     let upstream_request = UpstreamRequest {
         method,
         url,
@@ -1991,7 +2037,7 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
         // The pseudo-headers are left out by the upstream client's side, not here.
         headers: req_headers,
         body,
-        allow_local: ctx.local_ok,
+        allow_local,
         connect_to,
         identity,
     };

@@ -496,3 +496,151 @@ fn a_har_file_is_read_with_bounds_and_never_writes_outside_its_session() {
     let error = har::import(&file, &root.join("in"), &limits).unwrap_err().to_string();
     assert!(error.contains("not empty"), "{error}");
 }
+
+/// The most memory a process has taken at once so far, in bytes.
+fn max_rss() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) }, 0);
+    let most = unsafe { usage.assume_init() }.ru_maxrss as u64;
+    // Bytes on macOS, kilobytes elsewhere.
+    if cfg!(target_os = "macos") { most } else { most * 1024 }
+}
+
+/// A large HAR file is read as it is parsed, an entry at a time, and what the import does
+/// not use is passed over without being kept: the most memory the import takes is a small
+/// part of the file's size, not a multiple of it. 64 MB of entries full of small objects
+/// in fields nobody reads; measured in a process of its own (this test binary, run again
+/// for this test alone), whose largest size is what the import made it.
+#[test]
+fn a_large_har_is_read_in_bounded_memory() {
+    const CHILD: &str = "GEIST_HAR_MEMORY_FILE";
+    if let Some(file) = std::env::var_os(CHILD) {
+        let file = PathBuf::from(file);
+        let imported = har::import(&file, &file.with_extension("session"), &ImportLimits::default()).unwrap();
+        println!("\nimported={} skipped={} maxrss={}", imported.entries, imported.skipped.len(), max_rss());
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("large.har");
+    {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&file).unwrap());
+        // Objects of the kind that cost a parser into a tree of values most: small, many.
+        let junk = |n: usize| (0..n).map(|i| format!("{{\"a\":{i},\"b\":[true,null],\"c\":\"x\"}}")).collect::<Vec<_>>().join(",");
+        let (small, large) = (junk(20), junk(2000));
+        write!(out, "{{\"log\":{{\"version\":\"1.2\",\"creator\":{{\"name\":\"x\",\"version\":\"1\"}},\"_before\":[{small}],\"entries\":[").unwrap();
+        for n in 0..1000 {
+            if n > 0 {
+                out.write_all(b",").unwrap();
+            }
+            write!(
+                out,
+                "{{\"startedDateTime\":\"2026-11-30T09:15:02.101Z\",\"time\":1,\
+                 \"request\":{{\"method\":\"GET\",\"url\":\"http://a.test/{n}\",\"httpVersion\":\"http/1.1\",\"headers\":[{{\"name\":\"x\",\"value\":\"y\",\"_z\":[{small}]}}],\"_extra\":[{small}]}},\
+                 \"response\":{{\"status\":200,\"httpVersion\":\"http/1.1\",\"headers\":[],\"content\":{{\"size\":2,\"mimeType\":\"text/plain\",\"text\":\"ok\",\"_extra\":[{small}]}},\"_extra\":[{small}]}},\
+                 \"timings\":{{\"send\":0,\"wait\":1,\"receive\":0,\"_extra\":[{small}]}},\"_geist\":{{\"notes\":[\"a note\"],\"_extra\":[{small}]}},\"_junk\":[{large}]}}"
+            )
+            .unwrap();
+        }
+        write!(out, "],\"_after\":[{small}]}}}}").unwrap();
+    }
+    let size = std::fs::metadata(&file).unwrap().len();
+    assert!(size > 60 << 20, "{size}");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_large_har_is_read_in_bounded_memory", "--nocapture", "--test-threads=1"])
+        .env(CHILD, &file)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&child.stdout).into_owned() + &String::from_utf8_lossy(&child.stderr);
+    assert!(child.status.success(), "the import failed: {said}");
+    let line = said.lines().find_map(|line| line.find("imported=").map(|at| &line[at..])).unwrap_or_else(|| panic!("the child said nothing of it: {said}"));
+    let field = |name: &str| line.split(' ').find_map(|part| part.strip_prefix(&format!("{name}="))).unwrap().parse::<u64>().unwrap();
+    assert_eq!((field("imported"), field("skipped")), (1000, 0), "{line}");
+    let most = field("maxrss");
+    eprintln!("importing a HAR of {} MB took {} MB of memory at most", size >> 20, most >> 20);
+    assert!(most < 200 << 20, "importing a HAR of {} MB took {} MB of memory at most", size >> 20, most >> 20);
+}
+
+/// Times out of range in a HAR file — a start in the last second of the year 9999,
+/// durations of 10^300 or 10^15 milliseconds — are no reason to fail: the entry is
+/// imported with what can be taken, and an import never leaves a half-made session.
+#[test]
+fn times_out_of_range_are_taken_and_never_leave_half_a_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = json!({
+        "startedDateTime": "2026-11-30T09:15:02.101Z", "time": 1,
+        "request": {"method": "GET", "url": "http://a.test/", "httpVersion": "http/1.1", "headers": []},
+        "response": {"status": 200, "httpVersion": "http/1.1", "headers": [], "content": {"size": 2, "mimeType": "text/plain", "text": "ok"}},
+        "timings": {"send": 0, "wait": 1, "receive": 0}
+    });
+    let cases: [(&str, &[&str], Value); 4] = [
+        ("start in 9999", &["startedDateTime"], json!("9999-12-31T23:59:59Z")),
+        ("time 1e300", &["time"], json!(1e300)),
+        ("wait 1e300", &["timings", "wait"], json!(1e300)),
+        ("wait 1e15", &["timings", "wait"], json!(1e15)),
+    ];
+    let mut wrong = Vec::new();
+    for (n, (name, at, value)) in cases.into_iter().enumerate() {
+        let mut entry = base.clone();
+        let (last, path) = at.split_last().unwrap();
+        let mut place = &mut entry;
+        for key in path {
+            place = &mut place[*key];
+        }
+        place[*last] = value;
+        let file = tmp.path().join(format!("{n}.har"));
+        std::fs::write(&file, serde_json::to_vec(&json!({"log": {"version": "1.2", "creator": {"name": "x", "version": "1"}, "entries": [entry]}})).unwrap()).unwrap();
+        let dir = tmp.path().join(format!("{n}"));
+        match std::panic::catch_unwind(|| har::import(&file, &dir, &ImportLimits::default())) {
+            Err(_) => wrong.push(format!("{name}: the import panicked{}", if dir.exists() { ", and left a half-made session behind" } else { "" })),
+            Ok(Err(e)) if dir.exists() => wrong.push(format!("{name}: failed ({e}) and left a half-made session behind")),
+            Ok(Err(_)) => {}
+            Ok(Ok(imported)) => {
+                if imported.entries != 1 {
+                    wrong.push(format!("{name}: {} entries imported, {:?} skipped", imported.entries, imported.skipped));
+                    continue;
+                }
+                let reader = Session::open(&dir).unwrap();
+                let raw = reader.raw(reader.entries().unwrap()[0].seq).unwrap();
+                let year = instant(&raw.start).year();
+                if !(1970..9999).contains(&year) {
+                    wrong.push(format!("{name}: recorded as begun {}", raw.start));
+                }
+                let end = raw.end.as_deref().map(instant).map(|end| end.year());
+                if !end.is_some_and(|year| (1970..9999).contains(&year)) {
+                    wrong.push(format!("{name}: recorded as ended {:?}", raw.end));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Exporting exchanges named by number looks each number up once: naming every exchange
+/// of a long session (in reverse, each the last a search would find) takes about as long
+/// as reading its index, not a search of the index per number.
+#[test]
+fn naming_the_exchanges_of_a_long_session_does_not_search_it_for_each() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("long");
+    std::fs::create_dir_all(&dir).unwrap();
+    const N: u64 = 60_000;
+    let mut index = String::new();
+    for seq in 1..=N {
+        index.push_str(&format!("{{\"seq\":{seq},\"t\":\"2026-12-01T10:00:00.000+01:00\",\"kind\":\"http\",\"client\":\"c\",\"host\":\"h\",\"method\":\"GET\",\"url\":\"http://h/\",\"status\":200}}\n"));
+    }
+    std::fs::write(dir.join("index.jsonl"), index).unwrap();
+    let reader = Session::open(&dir).unwrap();
+    let began = Instant::now();
+    assert_eq!(reader.entries().unwrap().len(), N as usize);
+    let read = began.elapsed();
+    // The last number is one the session does not have: refused before anything is
+    // written, once every number before it was looked up.
+    let mut seqs: Vec<u64> = (1..=N).rev().collect();
+    seqs.push(N + 1);
+    let began = Instant::now();
+    let error = har::export(&reader, Some(&seqs), &mut Vec::new()).unwrap_err().to_string();
+    let took = began.elapsed();
+    assert!(error.contains(&format!("no exchange {}", N + 1)), "{error}");
+    assert!(took < read * 3 + Duration::from_secs(1), "naming {N} exchanges took {took:?}; reading the index takes {read:?}");
+}

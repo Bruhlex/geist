@@ -192,7 +192,8 @@ impl WinState {
             return;
         };
         let command = json!({"cmd": "browser", "op": "status"});
-        self.jobs.run(move || Done::Browser { result: ask(&control, &command, Some(control::REQUEST_TIMEOUT)), asked: Asked::Status, control });
+        let again = control.clone();
+        self.jobs.run(move || Done::Browser { result: ask(&control, &command, Some(control::REQUEST_TIMEOUT)), asked: Asked::Status, control }, move |why| Done::Browser { control: again, asked: Asked::Status, result: Err(why) });
     }
 
     /// The sheet's Launch: what was chosen, to the proxy.
@@ -212,7 +213,8 @@ impl WinState {
         };
         (sheet.busy, sheet.error) = (true, String::new());
         // A launch may first end what still runs on the profile: as long as a quit.
-        self.jobs.run(move || Done::Browser { result: ask(&control, &command, Some(QUIT_WITHIN)), asked: Asked::Launch, control });
+        let again = control.clone();
+        self.jobs.run(move || Done::Browser { result: ask(&control, &command, Some(QUIT_WITHIN)), asked: Asked::Launch, control }, move |why| Done::Browser { control: again, asked: Asked::Launch, result: Err(why) });
     }
 
     /// The sheet's Quit browser.
@@ -225,7 +227,8 @@ impl WinState {
         }
         (sheet.busy, sheet.error) = (true, String::new());
         let command = json!({"cmd": "browser", "op": "quit"});
-        self.jobs.run(move || Done::Browser { result: ask(&control, &command, Some(QUIT_WITHIN)), asked: Asked::Quit, control });
+        let again = control.clone();
+        self.jobs.run(move || Done::Browser { result: ask(&control, &command, Some(QUIT_WITHIN)), asked: Asked::Quit, control }, move |why| Done::Browser { control: again, asked: Asked::Quit, result: Err(why) });
     }
 
     /// What the proxy answered.

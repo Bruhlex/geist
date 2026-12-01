@@ -194,6 +194,11 @@ impl Shaper {
         paced(body, self.pair.clone(), true, self.down)
     }
 
+    /// Whether a body from the client to the site is slowed at all.
+    pub(crate) fn slows_uploads(&self) -> bool {
+        self.up > 0.0
+    }
+
     /// A body from the client to the site, passed on as the up bucket lets it.
     pub(crate) fn upload(&self, body: BodyStream) -> BodyStream {
         paced(body, self.pair.clone(), false, self.up)

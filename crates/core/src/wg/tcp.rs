@@ -156,6 +156,9 @@ struct Conn {
     /// The device closed its side (a FIN came): the end of what can be read is an end,
     /// not a reset.
     remote_fin: bool,
+    /// While the proxy's FIN is all it has outstanding: the number the device's last bare
+    /// ACK acknowledged ([`Inner::repeats_an_ack_before_a_fin`]).
+    last_ack: Option<u32>,
 }
 
 /// A connection the proxy has let go of, on its way to its end. It is kept as long as the
@@ -298,7 +301,7 @@ impl Inner {
             return Syn::Wait;
         }
         let handle = self.sockets.add(socket);
-        self.conns.insert(handle, Conn { peer, name: name.clone(), src, dst, born: Instant::now(), _place: place, _share: share, handed: false, released: None, remote_fin: false });
+        self.conns.insert(handle, Conn { peer, name: name.clone(), src, dst, born: Instant::now(), _place: place, _share: share, handed: false, released: None, remote_fin: false, last_ack: None });
         self.by_tuple.insert((src, dst), handle);
         self.fresh = Some(handle);
         Syn::Take
@@ -316,6 +319,9 @@ impl Inner {
     /// queued it would be taken later, and a SYN then finds its socket gone and is answered
     /// with a reset: "connection refused" in the middle of a heavy download.
     pub fn feed(&mut self, packet: Vec<u8>, rst: bool) {
+        if self.repeats_an_ack_before_a_fin(&packet) {
+            return;
+        }
         self.device.rx.push_back(packet);
         self.poll();
         self.device.rx.clear();
@@ -332,6 +338,43 @@ impl Inner {
                 self.remove(handle);
             }
         }
+    }
+
+    /// Whether `packet` is a bare ACK of the device's that repeats the last one, to a
+    /// connection whose own FIN is all it has outstanding (`FIN-WAIT-1`, `CLOSING`,
+    /// `LAST-ACK`, nothing left to send): such a repeat is kept from the stack. `smoltcp`
+    /// (0.14) takes the third repeat for a loss and begins a fast retransmit, which with
+    /// nothing but the FIN outstanding sends nothing and stops the retransmission timer: a
+    /// FIN that was lost would never be sent again, and the device would wait for the end
+    /// of its response, or its tunnel, until the connection is given up. The repeat says
+    /// nothing the stack needs (every byte is acknowledged, and there is nothing left to
+    /// send that a window would matter for); the first one is passed, and an ACK of the FIN
+    /// (another number) always is.
+    fn repeats_an_ack_before_a_fin(&mut self, packet: &[u8]) -> bool {
+        use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
+        let Ok(ip) = Ipv4Packet::new_checked(packet) else { return false };
+        if ip.next_header() != IpProtocol::Tcp || ip.more_frags() || ip.frag_offset() != 0 {
+            return false;
+        }
+        let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else { return false };
+        if !tcp.ack() || tcp.syn() || tcp.fin() || tcp.rst() || !tcp.payload().is_empty() || !tcp.verify_checksum(&IpAddress::Ipv4(ip.src_addr()), &IpAddress::Ipv4(ip.dst_addr())) {
+            return false;
+        }
+        let tuple = (SocketAddrV4::new(ip.src_addr(), tcp.src_port()), SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()));
+        let Some(handle) = self.by_tuple.get(&tuple).copied() else { return false };
+        let socket = self.sockets.get::<tcp::Socket>(handle);
+        let fin_only = matches!(socket.state(), State::FinWait1 | State::Closing | State::LastAck) && socket.send_queue() == 0;
+        let Some(conn) = self.conns.get_mut(&handle) else { return false };
+        if !fin_only {
+            conn.last_ack = None;
+            return false;
+        }
+        let ack = tcp.ack_number().0 as u32;
+        if conn.last_ack == Some(ack) {
+            return true;
+        }
+        conn.last_ack = Some(ack);
+        false
     }
 
     fn remove(&mut self, handle: SocketHandle) {
@@ -623,6 +666,60 @@ mod tests {
         let mut inner = net.lock();
         inner.poll();
         assert_eq!(fin_rst(&mut inner), (false, true), "not reset alone");
+    }
+
+    /// A FIN of the proxy's that is lost is sent again, also when the device's last ACKs
+    /// come over and over meanwhile. (`smoltcp` takes three such repeats for a loss and
+    /// begins a fast retransmit — which, with nothing but the FIN outstanding, sends nothing
+    /// and stops the retransmission timer: the FIN would never be sent again, and the
+    /// device would never learn that the response, or the tunnel, had ended.)
+    #[test]
+    fn a_lost_fin_is_sent_again_whatever_acks_repeat_meanwhile() {
+        let net = Net::new(7);
+        let places = Arc::new(Semaphore::new(8));
+        let stream = handed(&net, &places, 50003);
+        let (src, dst) = (SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 2), 50003), SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 443));
+        let mut inner = net.lock();
+        // What the proxy sent: its sequence numbers, from the SYN-ACK on.
+        let seq_of = |bytes: &[u8]| {
+            let ip = Ipv4Packet::new_checked(bytes).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            (tcp.seq_number(), tcp.payload().len(), tcp.fin())
+        };
+        inner.device.tx.clear();
+        // Some data, sent and acknowledged whole.
+        inner.sockets.get_mut::<tcp::Socket>(stream.handle).send_slice(&[7u8; 300]).unwrap();
+        inner.poll();
+        let sent: Vec<_> = inner.device.tx.drain(..).map(|bytes| seq_of(&bytes)).collect();
+        let (first, _, _) = sent[0];
+        let end = first + sent.iter().map(|(_, len, _)| *len).sum::<usize>();
+        let ack_all = segment(src, dst, TcpControl::None, TcpSeqNumber(1001), Some(end));
+        inner.feed(ack_all.clone(), false);
+        drop(inner);
+        // The proxy lets go of the stream: its FIN goes out, and is lost.
+        drop(stream);
+        let mut inner = net.lock();
+        inner.poll();
+        assert!(inner.device.tx.drain(..).any(|bytes| seq_of(&bytes).2), "no FIN");
+        // The device's ACK of the data comes again, three times and more (it answers data the
+        // proxy sent again, or the network repeats it).
+        for _ in 0..4 {
+            inner.feed(ack_all.clone(), false);
+        }
+        inner.device.tx.clear();
+        drop(inner);
+        // Within a few retransmission timeouts the FIN is sent again.
+        let mut again = false;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut inner = net.lock();
+            inner.poll();
+            again |= inner.device.tx.drain(..).any(|bytes| seq_of(&bytes).2);
+            if again {
+                break;
+            }
+        }
+        assert!(again, "the FIN was never sent again");
     }
 
     /// A SYN that comes while the queue of what the stack sends is full is dropped, as a

@@ -20,12 +20,23 @@
 //! no more than `max_bytes` together. The size of a session is the sum of the sizes of its
 //! files, counted from the files themselves (links are not followed). What is in use counts
 //! and stays; when that alone is over a limit, everything else goes and the limit is left
-//! exceeded.
+//! exceeded. Sessions are sized only for a limit on size (one on their number sizes only
+//! those it removes, for what is said of them), and a session that has ended is sized once
+//! while the proxy runs: it does not change.
 //!
-//! The limits are applied when the proxy starts and then every [`EVERY`] while it runs, not
-//! on every write. Each removal is one line in the running session's index,
-//! `{"kind":"auto-save","t":"…","removed":"2026-11-30T09-12-44-4242","bytes":N,"started":"…"}`,
-//! and `run` prints it.
+//! The limits are applied when the proxy starts — beside its listeners, which serve from
+//! the first moment — and then every [`EVERY`] while it runs, not on every write. Each
+//! removal is one line in the running session's index,
+//! `{"kind":"auto-save","t":"…","removed":"2026-11-30T09-12-44-4242","bytes":N,"started":"…"}`
+//! (with `"at_start":true` for the pass at the start, which `run` prints with its other
+//! start lines), and `run` prints it.
+//!
+//! **A marker is never seen unlocked.** It is written and locked under a temporary name
+//! (`auto-save.json.tmp`, which nothing reads) and only then given its name; the limits
+//! lock a session's marker themselves before they remove it, and keep it locked while they
+//! do, so a session another proxy has begun to use is never taken for one nobody uses.
+//! (The lock is `flock`: it holds between processes of one machine. On a sessions directory
+//! that several machines share, a lock taken on one is not seen on another.)
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -33,6 +44,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
 
 use serde_json::json;
 use time::OffsetDateTime;
@@ -139,12 +151,6 @@ pub struct Tally {
 }
 
 impl Tally {
-    pub(crate) fn of(removed: &[Removed]) -> Tally {
-        let mut tally = Tally::default();
-        tally.add(removed);
-        tally
-    }
-
     fn add(&mut self, removed: &[Removed]) {
         self.removed += removed.len() as u64;
         self.bytes += removed.iter().map(|r| r.bytes).sum::<u64>();
@@ -152,16 +158,30 @@ impl Tally {
 }
 
 /// The limits applied once, on a thread for blocking work: what was removed is written to
-/// the running session's index, a line each, and returned; why nothing could be, in one
-/// line (`"error"`) and in `tally`.
-async fn apply_once(session: &Arc<Session>, auto_save: &AutoSave, tally: Option<&Mutex<Tally>>) -> Vec<Removed> {
+/// the running session's index, a line each (`at_start` for the pass at the start), and
+/// returned; why nothing could be, in one line (`"error"`) and in `tally`. `sizes` is what
+/// is known of the sessions' sizes, kept from one pass to the next.
+async fn apply_once(session: &Arc<Session>, auto_save: &AutoSave, tally: &Mutex<Tally>, sizes: &mut Sizes, at_start: bool) -> Vec<Removed> {
     let (dir, running, keep, max_bytes) = (auto_save.dir.clone(), session.dir().to_path_buf(), auto_save.keep, auto_save.max_bytes);
-    let done = tokio::task::spawn_blocking(move || prune(&dir, Some(&running), keep, max_bytes)).await;
+    let mut known = std::mem::take(sizes);
+    let done = tokio::task::spawn_blocking(move || {
+        let pruned = prune_with(&dir, Some(&running), keep, max_bytes, &mut known);
+        (pruned, known)
+    })
+    .await;
     let t = crate::render::index_time(session.now());
-    match done.map_err(io::Error::other).and_then(|found| found) {
+    let done = done.map_err(io::Error::other).and_then(|(found, known)| {
+        *sizes = known;
+        found
+    });
+    match done {
         Ok(Pruned { removed, failed }) => {
             for gone in &removed {
-                let _ = session.append(&gone.index_line(&t), false);
+                let mut line = gone.index_line(&t);
+                if at_start {
+                    line["at_start"] = true.into();
+                }
+                let _ = session.append(&line, false);
             }
             let error = (!failed.is_empty()).then(|| {
                 failed.iter().map(|(dir, why)| format!("{} could not be removed: {why}", dir.display())).collect::<Vec<_>>().join("; ")
@@ -169,39 +189,42 @@ async fn apply_once(session: &Arc<Session>, auto_save: &AutoSave, tally: Option<
             if let Some(error) = &error {
                 let _ = session.append(&json!({"kind": "auto-save", "t": t, "error": error}), false);
             }
-            if let Some(tally) = tally {
-                let mut tally = tally.lock().unwrap_or_else(|e| e.into_inner());
-                tally.add(&removed);
-                tally.error = error;
-            }
+            let mut tally = tally.lock().unwrap_or_else(|e| e.into_inner());
+            tally.add(&removed);
+            tally.error = error;
             removed
         }
         Err(e) => {
             let error = format!("{}: {e}", auto_save.dir.display());
             let _ = session.append(&json!({"kind": "auto-save", "t": t, "error": error}), false);
-            if let Some(tally) = tally {
-                tally.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);
-            }
+            tally.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);
             Vec::new()
         }
     }
 }
 
-/// The limits applied when the proxy starts.
-pub(crate) async fn apply(session: &Arc<Session>, auto_save: &AutoSave) -> Vec<Removed> {
-    apply_once(session, auto_save, None).await
-}
-
-/// The limits applied every [`AutoSave::every`] while the proxy runs, among its tasks (a
-/// stop ends it).
+/// The limits applied when the proxy starts, once its listeners serve — what that pass
+/// removed is told to `shared.auto_save_start` — and then every [`AutoSave::every`] while it
+/// runs, among its tasks (a stop ends it).
 pub(crate) fn spawn(shared: &Arc<Shared>) {
     let weak = Arc::downgrade(shared);
     let every = shared.auto_save.every;
     shared.tasks.spawn(async move {
+        let mut sizes = Sizes::default();
+        let mut at_start = true;
         loop {
-            tokio::time::sleep(every).await;
             let Some(shared) = weak.upgrade() else { return };
-            apply_once(&shared.session, &shared.auto_save, Some(&shared.auto_saved)).await;
+            #[cfg(test)]
+            if let Some(hold) = tests::held(&shared.auto_save.dir).filter(|_| at_start) {
+                let _ = hold.acquire().await;
+            }
+            let removed = apply_once(&shared.session, &shared.auto_save, &shared.auto_saved, &mut sizes, at_start).await;
+            if at_start {
+                shared.auto_save_start.send_replace(Some(removed));
+                at_start = false;
+            }
+            drop(shared);
+            tokio::time::sleep(every).await;
         }
     });
 }
@@ -228,13 +251,39 @@ pub(crate) fn status(shared: &Shared) -> serde_json::Value {
 /// Marks `session_dir` as a session the proxy made in its own sessions directory, started
 /// at `started` (RFC 3339). Returns the marker, open and locked: a session whose marker is
 /// locked is in use, and is not removed. The lock goes with the file.
+///
+/// The marker is made, locked and written under a temporary name first, and given its own
+/// name only then (a second name for the same file, the temporary one then let go of): it
+/// is never there to be seen unlocked, or half written. A marker that is there already is
+/// an error, as it was made anew.
 pub fn mark(session_dir: &Path, started: &str) -> io::Result<File> {
     let path = session_dir.join(MARKER);
-    let mut file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
-    let mut text = serde_json::to_vec(&json!({"version": 1, "started": started, "pid": std::process::id()})).map_err(crate::session::json_error)?;
-    text.push(b'\n');
-    file.write_all(&text)?;
-    file.try_lock().map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
+    let tmp = session_dir.join(format!("{MARKER}.tmp"));
+    let said = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let _ = fs::remove_file(&tmp);
+    let mut file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&tmp).map_err(said)?;
+    let locked = (|| {
+        // Nobody else knows the temporary name; should anything hold it all the same, it is
+        // waited for a moment.
+        let mut tries = 0;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(io::Error::other(e.to_string())),
+            }
+        }
+        let mut text = serde_json::to_vec(&json!({"version": 1, "started": started, "pid": std::process::id()})).map_err(crate::session::json_error)?;
+        text.push(b'\n');
+        file.write_all(&text)?;
+        // Its own name, only if it has none yet: the lock is the file's, whatever its name.
+        fs::hard_link(&tmp, &path)
+    })();
+    let _ = fs::remove_file(&tmp);
+    locked.map_err(said)?;
     Ok(file)
 }
 
@@ -248,14 +297,53 @@ pub struct Pruned {
     pub failed: Vec<(PathBuf, String)>,
 }
 
+/// What is known of the sizes of sessions that have ended, kept from one application of
+/// the limits to the next: a session that nobody records into does not change. By the
+/// directory, which must still be the same one (device and inode).
+#[derive(Debug, Default)]
+pub struct Sizes {
+    known: std::collections::HashMap<PathBuf, (u64, u64, u64)>,
+}
+
+impl Sizes {
+    /// The size of the session in `dir`: counted when it is in use (it grows), or not
+    /// known yet; else as it was counted before.
+    fn of(&mut self, dir: &Path, in_use: bool) -> u64 {
+        use std::os::unix::fs::MetadataExt as _;
+        let id = fs::symlink_metadata(dir).map(|meta| (meta.dev(), meta.ino())).ok();
+        if !in_use
+            && let (Some((dev, ino)), Some((known_dev, known_ino, bytes))) = (id, self.known.get(dir))
+            && (dev, ino) == (*known_dev, *known_ino)
+        {
+            return *bytes;
+        }
+        let bytes = size(dir, 0);
+        match id {
+            Some((dev, ino)) if !in_use => {
+                self.known.insert(dir.to_path_buf(), (dev, ino, bytes));
+            }
+            _ => {
+                self.known.remove(dir);
+            }
+        }
+        bytes
+    }
+}
+
 /// Applies the limits to the sessions in `sessions_dir`. `running` is this run's session,
 /// which is never removed (wherever it is). An error only when the directory cannot be read.
 pub fn prune(sessions_dir: &Path, running: Option<&Path>, keep: Option<usize>, max_bytes: Option<u64>) -> io::Result<Pruned> {
+    prune_with(sessions_dir, running, keep, max_bytes, &mut Sizes::default())
+}
+
+/// [`prune`], with what is known of the sessions' sizes from an earlier application.
+pub fn prune_with(sessions_dir: &Path, running: Option<&Path>, keep: Option<usize>, max_bytes: Option<u64>, sizes: &mut Sizes) -> io::Result<Pruned> {
     let mut pruned = Pruned::default();
     if keep.is_none() && max_bytes.is_none() {
         return Ok(pruned);
     }
     let running = running.and_then(|dir| fs::canonicalize(dir).ok());
+    let is_running = |dir: &Path| running.as_deref().is_some_and(|running| fs::canonicalize(dir).is_ok_and(|dir| dir == running));
     let mut found: Vec<Found> = Vec::new();
     for entry in fs::read_dir(sessions_dir)? {
         let Ok(entry) = entry else { continue };
@@ -265,12 +353,16 @@ pub fn prune(sessions_dir: &Path, running: Option<&Path>, keep: Option<usize>, m
             continue;
         }
         let Some((started, sort)) = marked(&dir) else { continue };
-        let protected = running.as_deref().is_some_and(|running| fs::canonicalize(&dir).is_ok_and(|dir| dir == running)) || in_use(&dir);
-        found.push(Found { bytes: size(&dir, 0), dir, started, sort, protected });
+        let protected = is_running(&dir) || in_use(&dir);
+        // Sized only for a limit on size.
+        let bytes = max_bytes.map(|_| sizes.of(&dir, protected));
+        found.push(Found { bytes, dir, started, sort, protected });
     }
+    // What is known of directories that are gone is let go of.
+    sizes.known.retain(|dir, _| found.iter().any(|f| f.dir == *dir));
     // The oldest first; two started at the same moment by their names.
     found.sort_by(|a, b| a.sort.cmp(&b.sort).then_with(|| a.dir.cmp(&b.dir)));
-    let (mut count, mut total) = (found.len(), found.iter().map(|f| f.bytes).sum::<u64>());
+    let (mut count, mut total) = (found.len(), found.iter().filter_map(|f| f.bytes).sum::<u64>());
     let over = |count: usize, total: u64| keep.is_some_and(|keep| count > keep) || max_bytes.is_some_and(|max| total > max);
     for session in found {
         if !over(count, total) {
@@ -279,17 +371,22 @@ pub fn prune(sessions_dir: &Path, running: Option<&Path>, keep: Option<usize>, m
         if session.protected {
             continue;
         }
-        // Looked at once more just before: still a directory with its marker.
-        if marked(&session.dir).is_none() || !fs::symlink_metadata(&session.dir).is_ok_and(|meta| meta.is_dir()) {
+        // Looked at once more just before, and held: still a directory with its marker,
+        // still not this run's, and its marker locked by the limits themselves while the
+        // session goes, so that nobody can have begun to use it meanwhile.
+        if marked(&session.dir).is_none() || !fs::symlink_metadata(&session.dir).is_ok_and(|meta| meta.is_dir()) || is_running(&session.dir) {
             continue;
         }
+        let Some(_held) = hold(&session.dir) else { continue };
+        let bytes = session.bytes.unwrap_or_else(|| sizes.of(&session.dir, false));
         if let Err(e) = remove(&session.dir) {
             pruned.failed.push((session.dir, e.to_string()));
             continue;
         }
+        sizes.known.remove(&session.dir);
         count -= 1;
-        total -= session.bytes;
-        pruned.removed.push(Removed { dir: session.dir, bytes: session.bytes, started: session.started });
+        total -= session.bytes.unwrap_or(0);
+        pruned.removed.push(Removed { dir: session.dir, bytes, started: session.started });
     }
     Ok(pruned)
 }
@@ -312,7 +409,8 @@ fn remove(dir: &Path) -> io::Result<()> {
 /// A session of the proxy's own, as the limits see it.
 struct Found {
     dir: PathBuf,
-    bytes: u64,
+    /// Its size, when there is a limit on size.
+    bytes: Option<u64>,
     started: String,
     /// When it was started, as a number that sorts.
     sort: i128,
@@ -348,8 +446,20 @@ fn in_use(dir: &Path) -> bool {
     }
 }
 
+/// The marker of the session in `dir`, locked by the limits themselves; `None` when it is
+/// in use (or gone).
+fn hold(dir: &Path) -> Option<File> {
+    let file = File::open(dir.join(MARKER)).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
 /// The sizes of the files under `dir`, links not followed, [`MAX_DEPTH`] deep at most.
 fn size(dir: &Path, depth: usize) -> u64 {
+    #[cfg(test)]
+    if depth == 0 {
+        tests::SIZED.with(|sized| sized.set(sized.get() + 1));
+    }
     let Ok(entries) = fs::read_dir(dir) else { return 0 };
     let mut total = 0;
     for entry in entries.flatten() {
@@ -366,6 +476,118 @@ fn size(dir: &Path, depth: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many sessions were sized on this thread.
+        pub(super) static SIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Start passes that wait, by sessions directory, until they are let go.
+    static HOLD: Mutex<Vec<(PathBuf, Arc<tokio::sync::Semaphore>)>> = Mutex::new(Vec::new());
+
+    pub(super) fn held(dir: &Path) -> Option<Arc<tokio::sync::Semaphore>> {
+        HOLD.lock().unwrap().iter().find(|(held, _)| held == dir).map(|(_, hold)| hold.clone())
+    }
+
+    fn sized() -> usize {
+        SIZED.with(|sized| sized.replace(0))
+    }
+
+    /// Sessions are sized only for a limit on size: a limit on their number removes the
+    /// oldest without looking into the others (the ones it removes are sized, for what is
+    /// said of them).
+    #[test]
+    fn sessions_are_sized_only_for_a_limit_on_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        for (name, minutes) in [("a", 1), ("b", 2), ("c", 3)] {
+            session(&sessions, name, minutes, 1000, false);
+        }
+        let (running, _lock) = session(&sessions, "running", 4, 1000, true);
+        sized();
+        assert!(prune(&sessions, Some(&running), Some(10), None).unwrap().removed.is_empty());
+        assert_eq!(sized(), 0, "sessions were sized for a limit on their number");
+        let removed = prune(&sessions, Some(&running), Some(2), None).unwrap().removed;
+        assert_eq!(removed_names(&removed), ["a", "b"]);
+        assert_eq!(removed[0].bytes, size_of_removed(1000));
+        sized();
+        assert_eq!(names(&sessions), ["c", "running"]);
+
+        // For a limit on size every session is sized; the next time only what may have
+        // grown since: the running session, and one another proxy records into.
+        let (_other, _other_lock) = session(&sessions, "another", 5, 1000, true);
+        let mut sizes = Sizes::default();
+        assert!(prune_with(&sessions, Some(&running), None, Some(u64::MAX), &mut sizes).unwrap().removed.is_empty());
+        assert_eq!(sized(), 3);
+        assert!(prune_with(&sessions, Some(&running), None, Some(u64::MAX), &mut sizes).unwrap().removed.is_empty());
+        assert_eq!(sized(), 2, "an ended session was sized again");
+        // And what is known of it is right: it goes when the limit says so.
+        let removed = prune_with(&sessions, Some(&running), None, Some(dir_size(&running) + dir_size(&sessions.join("another"))), &mut sizes).unwrap().removed;
+        assert_eq!(removed_names(&removed), ["c"]);
+        assert_eq!(removed[0].bytes, size_of_removed(1000));
+    }
+
+    /// The pass made when the proxy starts does not hold up its listeners: the proxy serves
+    /// while it runs, and what it removed is had once it is done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_start_pass_does_not_hold_up_the_listeners() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        session(&sessions, "a", 1, 10, false);
+        session(&sessions, "b", 2, 10, false);
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        HOLD.lock().unwrap().push((sessions.clone(), hold.clone()));
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site_addr = site.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = site.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = tcp.read(&mut buf).await;
+                    let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                });
+            }
+        });
+        let mut cfg = crate::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            socks: None,
+            ca_dir: tmp.path().join("ca"),
+            session_dir: sessions.join("running"),
+            upstream: crate::UpstreamConfig { connect_timeout: Duration::from_secs(5), ..crate::UpstreamConfig::default() },
+            passthrough: Vec::new(),
+            focus: Vec::new(),
+            probe: crate::Probe::Rustls,
+            control: crate::Control::Off,
+            limits: crate::Limits::default(),
+            local_targets: crate::LocalTargets::default(),
+            api: None,
+            bridge: None,
+            rules: None,
+            breakpoint_timeout: None,
+            wireguard: None,
+            quic: crate::QuicConfig::default(),
+            auto_save: AutoSave { dir: sessions.clone(), own: true, keep: Some(1), ..AutoSave::default() },
+            mirror: None,
+            reverse: Vec::new(),
+            forward: Vec::new(),
+            allow: Vec::new(),
+        };
+        cfg.local_targets = crate::LocalTargets::Always;
+        let running = tokio::time::timeout(Duration::from_secs(5), crate::Proxy::start(cfg)).await.expect("the proxy did not start while its start-up pass was held").unwrap();
+        let mut tcp = tokio::net::TcpStream::connect(running.http_addr()).await.unwrap();
+        tcp.write_all(format!("GET http://{site_addr}/ HTTP/1.1\r\nHost: {site_addr}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut answer)).await.expect("the proxy did not serve while its start-up pass was held").unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&answer));
+        assert_eq!(names(&sessions), ["a", "b", "running"]);
+        // Let go, the pass removes what it is to, and says so.
+        hold.add_permits(1);
+        let removed = tokio::time::timeout(Duration::from_secs(5), running.removed_at_start()).await.expect("the start-up pass never ended");
+        assert_eq!(removed_names(&removed), ["a", "b"]);
+        assert_eq!(names(&sessions), ["running"]);
+        running.stop().await;
+    }
 
     /// A session as the proxy makes it in `sessions`: a directory with its marker (started
     /// `minutes` after a fixed time) and one file of `bytes` bytes. Returns its directory
@@ -496,6 +718,53 @@ mod tests {
         let removed = prune(&sessions, Some(&tmp.path().join("given-by-path")), Some(1), None).unwrap().removed;
         assert_eq!(removed_names(&removed), ["running"]);
         assert_eq!(names(&sessions), ["x"]);
+    }
+
+    /// A session that is being marked is never taken for one that is not in use: a proxy
+    /// that applies the limits beside one that is starting (here: over and over, keeping
+    /// none) neither removes the new session nor makes its marking fail.
+    #[test]
+    fn a_session_being_marked_is_never_taken_for_one_not_in_use() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let pruners: Vec<_> = (0..2)
+            .map(|_| {
+                let (sessions, stop) = (sessions.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut removed = Vec::new();
+                    while !stop.load(Ordering::SeqCst) {
+                        if let Ok(pruned) = prune(&sessions, None, Some(0), None) {
+                            removed.extend(removed_names(&pruned.removed));
+                        }
+                    }
+                    removed
+                })
+            })
+            .collect();
+        let (mut wrong, mut held) = (Vec::new(), Vec::new());
+        for n in 0..1000 {
+            let dir = sessions.join(format!("s{n:03}"));
+            fs::create_dir_all(dir.join("raw")).unwrap();
+            match mark(&dir, "2026-12-01T10:00:00.000+01:00") {
+                Ok(lock) => {
+                    if !dir.join(MARKER).is_file() {
+                        wrong.push(format!("{n}: removed while it was being marked"));
+                    }
+                    held.push(lock);
+                }
+                Err(e) => wrong.push(format!("{n}: not marked: {e}")),
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        let removed: Vec<String> = pruners.into_iter().flat_map(|pruner| pruner.join().unwrap()).collect();
+        assert!(wrong.is_empty() && removed.is_empty(), "{} wrong: {:#?}\nremoved: {removed:?}", wrong.len(), &wrong[..wrong.len().min(5)]);
+        // Each marker is whole, and no temporary file is left beside it.
+        let marker: serde_json::Value = serde_json::from_slice(&fs::read(sessions.join("s000").join(MARKER)).unwrap()).unwrap();
+        assert_eq!(marker["started"], "2026-12-01T10:00:00.000+01:00");
+        assert!(fs::read_dir(sessions.join("s000")).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
     }
 
     #[test]

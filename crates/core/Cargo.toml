@@ -46,8 +46,9 @@ quinn.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
 ring.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
+# The system's calls std has no word for: the mirror's directory-relative file operations
+# (`openat` and its kin, links never followed) everywhere; on macOS also the peer's user of
+# the control socket, the processes behind connections, the machine's addresses.
 libc.workspace = true
 
 [dev-dependencies]

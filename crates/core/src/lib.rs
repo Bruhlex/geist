@@ -427,10 +427,8 @@ impl Proxy {
                 return Err(io::Error::new(e.kind(), format!("the session's marker ({}): {e}", autosave::MARKER)));
             }
         };
-        // The limits, once now: what goes is said in the index, and by `run`.
-        let removed_at_start = if cfg.auto_save.limited() { autosave::apply(&session, &cfg.auto_save).await } else { Vec::new() };
         // From here on every file written into the session is copied as well.
-        let replica = cfg.mirror.as_ref().map(|mirror| replica::start(&session, mirror));
+        let replica = cfg.mirror.as_ref().and_then(|mirror| replica::start(&session, mirror));
 
         let alpn = upstream.alpn();
         let holds = rules::Holds::new(session.clone(), cfg.breakpoint_timeout.unwrap_or(rules::BREAKPOINT_TIMEOUT));
@@ -473,7 +471,8 @@ impl Proxy {
             throttles: throttle::Hosts::default(),
             auto_save: cfg.auto_save.clone(),
             auto_save_marker: marker,
-            auto_saved: std::sync::Mutex::new(autosave::Tally::of(&removed_at_start)),
+            auto_saved: std::sync::Mutex::new(autosave::Tally::default()),
+            auto_save_start: tokio::sync::watch::channel(None).0,
             replica,
             reverse: reverse_listeners.iter().map(|(listening, _)| listening.clone()).collect(),
             forward: forward_listeners.iter().map(|(forwarding, _)| forwarding.clone()).collect(),
@@ -514,10 +513,12 @@ impl Proxy {
             let stack = Arc::new(wg::Stack::start(endpoint, shared.clone(), host));
             *shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()) = Some(stack);
         }
+        // The limits, once now — beside the listeners, which serve meanwhile: what goes is
+        // said in the index, and by `run` — and then while the proxy runs.
         if shared.auto_save.limited() {
             autosave::spawn(&shared);
         }
-        Ok(RunningProxy { shared, api_addr, removed_at_start })
+        Ok(RunningProxy { shared, api_addr })
     }
 }
 
@@ -585,8 +586,6 @@ pub(crate) async fn shutdown_then(shared: &Arc<Shared>, last: impl Future<Output
 pub struct RunningProxy {
     shared: Arc<Shared>,
     api_addr: Option<SocketAddr>,
-    /// What the auto-save limits removed when the proxy started.
-    removed_at_start: Vec<autosave::Removed>,
 }
 
 impl RunningProxy {
@@ -629,9 +628,18 @@ impl RunningProxy {
     }
 
     /// The old sessions the auto-save limits removed when the proxy started, the oldest
-    /// first ([`autosave`]). Those removed later are said in the index.
-    pub fn removed_at_start(&self) -> &[autosave::Removed] {
-        &self.removed_at_start
+    /// first ([`autosave`]), once that first pass is done: it runs beside the listeners,
+    /// which serve meanwhile. Nothing without limits, or when the proxy stops first. Those
+    /// removed later are said in the index.
+    pub async fn removed_at_start(&self) -> Vec<autosave::Removed> {
+        if !self.shared.auto_save.limited() {
+            return Vec::new();
+        }
+        let (mut done, mut stopped) = (self.shared.auto_save_start.subscribe(), self.shared.stopped.subscribe());
+        tokio::select! {
+            removed = done.wait_for(Option::is_some) => removed.ok().and_then(|removed| removed.clone()).unwrap_or_default(),
+            _ = stopped.wait_for(|stopped| *stopped) => Vec::new(),
+        }
     }
 
     /// The client certificates (`--client-cert`): each one's host pattern, and what the

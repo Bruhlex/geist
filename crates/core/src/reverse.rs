@@ -224,11 +224,14 @@ fn target_is_local(shared: &Shared, host: &str) -> bool {
 
 /// The context of a connection to one of these listeners. The target is the operator's
 /// choice, not the client's: it is reached when it is on this machine whoever the client is
-/// (unless local targets are refused to everybody); anything else, as for every client.
+/// (unless local targets are refused to everybody); anything else, as for every client. A
+/// port forward reaches its destination and nothing else, so the connection may; a reverse
+/// proxy's request may be sent elsewhere by a rule, so each is judged by where it goes
+/// ([`ConnCtx::local_ok_at`]): its own target, or what the client may reach.
 fn context(tcp: &TcpStream, peer: SocketAddr, shared: &Arc<Shared>, target_host: &str, reverse: Option<Arc<Listening>>) -> ConnCtx {
     let local_ok = match shared.local_targets {
         LocalTargets::Never => false,
-        policy => crate::tls::local_targets_allowed(policy, peer.ip()) || target_is_local(shared, target_host),
+        policy => crate::tls::local_targets_allowed(policy, shared.as_seen(peer).ip()) || (reverse.is_none() && target_is_local(shared, target_host)),
     };
     ConnCtx {
         shared: shared.clone(),

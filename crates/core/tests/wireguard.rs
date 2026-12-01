@@ -478,12 +478,20 @@ async fn http_get<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(io: 
 /// A "site" that is not HTTP: it sends `down` to whoever connects, expects as many bytes
 /// as `up` back, and reports what it got.
 async fn raw_site(down: Vec<u8>, up_len: usize) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+    let (addr, arriving, _) = raw_site_counting(down, up_len).await;
+    (addr, arriving)
+}
+
+/// [`raw_site`], and how many bytes of requests it has read so far.
+async fn raw_site_counting(down: Vec<u8>, up_len: usize) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>, impl Fn() -> u64) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (got, arriving) = tokio::sync::mpsc::unbounded_channel();
+    let read_so_far = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counting = read_so_far.clone();
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            let (down, got) = (down.clone(), got.clone());
+            let (down, got, counting) = (down.clone(), got.clone(), counting.clone());
             tokio::spawn(async move {
                 let (mut r, mut w) = tcp.into_split();
                 let sending = tokio::spawn(async move {
@@ -491,15 +499,24 @@ async fn raw_site(down: Vec<u8>, up_len: usize) -> (SocketAddr, tokio::sync::mps
                     w
                 });
                 let mut up = vec![0u8; up_len];
-                let read = r.read_exact(&mut up).await;
-                let _ = got.send(if read.is_ok() { up } else { Vec::new() });
+                let mut at = 0;
+                while at < up_len {
+                    match r.read(&mut up[at..]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            at += n;
+                            counting.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
+                let _ = got.send(if at == up_len { up } else { Vec::new() });
                 // Open until the other side closes.
                 let _w = sending.await;
                 let _ = r.read(&mut [0u8; 1]).await;
             });
         }
     });
-    (addr, arriving)
+    (addr, arriving, move || read_so_far.load(Ordering::Relaxed))
 }
 
 /// Sends `up` and reads `down_len` bytes, both at once, as two apps' worth of traffic.
@@ -632,8 +649,13 @@ async fn a_server_that_speaks_first_is_heard_at_once_through_the_tunnel() {
 #[tokio::test(flavor = "multi_thread")]
 async fn streams_survive_loss_reordering_and_duplication() {
     const MIB: usize = 1024 * 1024;
+    // How long a stream may make no progress at all before it is taken to have stalled:
+    // more than three of the longest retransmission timeouts of the TCP in use (60 s).
+    // On this network the timeout backs off to that often: a retransmission that is lost
+    // again then costs a minute. (Each such round still moves the stream on.)
+    const STALL: Duration = Duration::from_secs(200);
     let (up, down) = (payload(MIB, 1), payload(MIB, 2));
-    let (site, mut got) = raw_site(down.clone(), MIB).await;
+    let (site, mut got, at_site_now) = raw_site_counting(down.clone(), MIB).await;
     let tunnel = Tunnel::start(|_| {}).await;
     // 5 % lost, 5 % twice, and what is held back arrives up to three datagrams late —
     // each way, from the first handshake message on.
@@ -646,16 +668,35 @@ async fn streams_survive_loss_reordering_and_duplication() {
     // way at a time. (Both at once would be a test of something else. The TCP of the
     // stack in use counts only ACKs without data as duplicates, so with bulk data both
     // ways at once no loss is ever repaired before a retransmission timeout of a second
-    // or more: correct, and minutes long.)
+    // or more: correct, and minutes long.) What is waited for is progress, not an end by
+    // a given time: on this network a transfer takes from under a minute to several.
     let mut stream = phone.connect_within(site, Duration::from_secs(60)).await.expect("no connection through the bad network");
     stream.write_all(&up[..16]).await.unwrap();
-    let mut arrived = vec![0u8; MIB];
-    tokio::time::timeout(Duration::from_secs(240), stream.read_exact(&mut arrived)).await.expect("the download stalled").unwrap();
+    let mut arrived = Vec::with_capacity(MIB);
+    let mut buf = vec![0u8; 64 * 1024];
+    while arrived.len() < MIB {
+        let want = (MIB - arrived.len()).min(buf.len());
+        let n = tokio::time::timeout(STALL, stream.read(&mut buf[..want])).await.expect("the download stalled: nothing came for longer than three of the longest retransmission timeouts").unwrap();
+        assert!(n > 0, "the download ended after {} bytes", arrived.len());
+        arrived.extend_from_slice(&buf[..n]);
+    }
     assert!(arrived == down, "what the site sent did not arrive whole and in order");
-    tokio::time::timeout(Duration::from_secs(240), stream.write_all(&up[16..])).await.expect("the upload stalled").unwrap();
-    let at_site = tokio::time::timeout(Duration::from_secs(240), got.recv()).await.expect("the upload stalled").unwrap();
+    let mut sent = 16;
+    while sent < MIB {
+        sent += tokio::time::timeout(STALL, stream.write(&up[sent..])).await.expect("the upload stalled: nothing was taken for longer than three of the longest retransmission timeouts").unwrap();
+    }
+    // What is still on its way, as the site takes it.
+    let (mut seen, mut moved) = (at_site_now(), std::time::Instant::now());
+    let at_site = loop {
+        if let Ok(whole) = tokio::time::timeout(Duration::from_secs(1), got.recv()).await {
+            break whole.unwrap();
+        }
+        if at_site_now() != seen {
+            (seen, moved) = (at_site_now(), std::time::Instant::now());
+        }
+        assert!(moved.elapsed() < STALL, "the upload stalled at the site after {seen} bytes");
+    };
     assert!(at_site == up, "what the phone sent did not arrive whole and in order ({} bytes)", at_site.len());
-    drop(stream);
 
     // The network was as bad as it was meant to be.
     let count = |n: &std::sync::atomic::AtomicU64| n.load(Ordering::Relaxed);
@@ -664,20 +705,29 @@ async fn streams_survive_loss_reordering_and_duplication() {
     // What WireGuard was shown twice it dropped; nothing else was wrong with any datagram.
     let dropped = tunnel.stack().monitor().dropped();
     assert!(dropped.replayed > 0 && dropped.total() == dropped.replayed, "{dropped:?}");
-    // And the tunnel's record is of all of it. (It is written when the connection has
-    // ended, and on this network the closing takes its time too: a FIN that is lost is
-    // sent again after a second, then two, then four.)
+
+    // The phone closes; once the proxy has its FIN (the phone sees it acknowledged — on
+    // this network that can take a retransmission or two), the proxy ends the tunnel and
+    // writes its record, at once.
+    stream.shutdown().await.unwrap();
+    let closing = std::time::Instant::now();
+    while matches!(stream.state(), smoltcp::socket::tcp::State::Established | smoltcp::socket::tcp::State::FinWait1) {
+        assert!(closing.elapsed() < STALL, "the phone's FIN was not acknowledged: {}", stream.state());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let acknowledged = std::time::Instant::now();
     let mut lines = Vec::new();
-    for _ in 0..1200 {
+    while acknowledged.elapsed() < Duration::from_secs(10) {
         lines = tunnel.lines("tunnel");
         if !lines.is_empty() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(lines.len(), 1, "the tunnel did not end: {lines:?}");
+    assert_eq!(lines.len(), 1, "the tunnel did not end once the proxy had the phone's FIN: {lines:?}");
     let line = &lines[0];
     assert_eq!((line["up_bytes"].as_u64(), line["down_bytes"].as_u64()), (Some(MIB as u64), Some(MIB as u64)), "{line}");
+    drop(stream);
 }
 
 #[tokio::test(flavor = "multi_thread")]

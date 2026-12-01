@@ -101,7 +101,7 @@ ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your
 | `--forward LISTEN=HOST:PORT` | Port forwarding: every TCP connection to `LISTEN` is passed through to `HOST:PORT` unread and recorded as a tunnel. Repeatable. See "A reverse proxy and port forwarding". |
 | `--client-cert HOST_PATTERN=CERT.pem,KEY.pem` | A client certificate for the sites whose host matches (exact name or `*.suffix`), sent when one asks. The key must be PKCS#8 and `0600`, or the start is refused. Repeatable. See "Client certificates". |
 | `--allow CIDR` | Serve clients from the network only from these ranges (`192.168.1.0/24`, or one address); others are closed before a byte is answered, and counted. This machine and WireGuard devices are always served. Repeatable. See "Who may connect". |
-| `--mirror DIR` | Also write every file of the session into `DIR/<session name>` as it is written: a shared folder, a second disk. Recording never waits for it; a mirror that fails is said once and tried again. See "Keeping sessions". |
+| `--mirror DIR` | Also write every file of the session into `DIR/<session name>` as it is written: a shared folder, a second disk. Recording never waits for it; a mirror that fails is said once and tried again. `DIR/<session name>` that is there already and holds anything is refused: a copy is never merged into another. See "Keeping sessions". |
 | `--ca-dir DIR`, `--control PATH` | The CA directory; the control socket. Default socket: `geist-<port>.sock` in `$TMPDIR` (on macOS the user's own temporary directory, mode 0700) when it is a directory only this user can enter and the path fits a Unix socket's 103 bytes, else in the default configuration directory; never in `/tmp`. At the control path only a stale socket of this user's is ever replaced: any other file there, or a socket of another user, is an error and is left alone. |
 
 Stop it with Ctrl-C, or from another terminal:
@@ -612,7 +612,9 @@ nothing else: not a byte, not the order of a byte.
   passed on a piece at a time (a twentieth of a second's worth, 512 bytes to 16 KiB) and
   nothing more is taken from the side that sends it than may go on: a throttled 1 GB
   download holds a piece, not the body, and the site is slowed down by it as by a slow
-  network.
+  network. A throttled HTTP/2 upload holds at most its stream's window (256 KiB) of what
+  has come, and none of its connection's: the other streams of the connection go on at
+  their own pace meanwhile.
 - **Latency** is added once per request, before the first byte of its response: the
   response head is not delivered earlier than `latency_ms` after the request was sent (Chrome
   DevTools' "minimum latency from request sent to response headers received"). A site
@@ -860,8 +862,11 @@ its next connections closed unanswered, each one `tunnel` line saying so.
 is the asking — and `run` warns on stderr that anyone who can reach it can reach the
 target through this machine. The target is the operator's choice, not the client's: it is
 reached even when it is a service on this machine and the client came over the network
-(the local-target rule of "Opening it to the network" is not applied to it; anything
-else a rule might send such a request to is judged as for every network client).
+(the local-target rule of "Opening it to the network" is not applied to it). Only the
+target itself, request by request: a request a rule sends elsewhere (Map Remote to
+another port of this machine, say) is judged as every network client's is, and refused
+when that is a service of this machine. A port forward reaches its destination and
+nothing else.
 `status` lists them (`reverse`, `forward`), and so does the window's Menu → Listeners….
 
 ### Timeouts and limits
@@ -1468,7 +1473,12 @@ On the device:
 
 No privileges. The proxy is a WireGuard endpoint and a TCP/IP stack **in user space**,
 behind one UDP socket: there is no network interface, no route and no firewall rule, and
-nothing to undo afterwards. The phone must be able to send UDP to this machine at the
+nothing to undo afterwards. (The stack is `smoltcp` 0.14. On a lossy network its
+retransmission timeout backs off to as much as a minute, and a lost segment can then cost
+that long; and once a connection's FIN is all it has outstanding, it would take three
+repeats of a device's last ACK for a loss and stop retransmitting the FIN: those repeats
+are kept from it, so that a FIN that was lost is sent again and the device learns of the
+end.) The phone must be able to send UDP to this machine at the
 port — the same Wi-Fi, or a forwarded port. (macOS may ask whether `geist` may
 accept incoming connections; it must.)
 
@@ -1987,13 +1997,28 @@ and the oldest are removed until no more than `N` are left and they take no more
 GB together, the running one counted. A session's size is the sum of its files' sizes,
 read from the files. When what is in use is over a limit by itself, everything else goes
 and the limit stays exceeded. A session that cannot be removed whole loses its marker
-last, so it is tried again the next time. The limits are applied when the proxy starts
-and then once a minute, not on every write; each removal is one line in the running
-session's index, `{"kind":"auto-save","t":"…","removed":"<name>","bytes":N,"started":"…"}`,
-and `run` prints it (`auto-save: removed …`); a time they could not be applied is a line
-with `"error"`. `status` says how they stand (`auto_save`: the limits, how many were
-removed and their bytes, the last error), and the window's status line shows them
-(`Auto-save: keep 10 · 20 GB`).
+last, so it is tried again the next time. Sessions are sized only for `--auto-save-max-gb`
+(with `--auto-save-keep` alone only the ones removed are, for what is said of them), and a
+session that has ended is sized once while the proxy runs. The limits are applied when the
+proxy starts — beside its listeners, which serve from the first moment; `run` prints the
+`auto-save` start lines when that first pass is done — and then once a minute, not on every
+write; each removal is one line in the running session's index,
+`{"kind":"auto-save","t":"…","removed":"<name>","bytes":N,"started":"…"}` (with
+`"at_start":true` for the first pass), and `run` prints it (`auto-save: removed …`; the
+first pass's with the start lines); a time they could not be applied is a line with
+`"error"`. `status` says how they stand (`auto_save`: the limits, how many were removed and
+their bytes, the last error), and the window's status line shows them (`Auto-save: keep 10
+· 20 GB`).
+
+**In use is a lock of this machine's.** A running proxy holds its marker locked (`flock`);
+the marker is written and locked under a temporary name before it gets its own, and the
+limits lock a marker themselves while they remove its session, so a session is never seen
+unlocked by them while it is being begun or recorded into. The lock holds between the
+processes of one machine only: a sessions directory that several machines share (a
+network volume as `GEIST_SESSIONS`) gets no such protection — a proxy on one machine does
+not see the lock of another's, and with limits may remove the session it is recording.
+Give each machine a sessions directory of its own; share copies with `--mirror` (a copy
+has no marker, and is never taken for a session of the proxy's own).
 
 **The mirror.** Every file the session gets is also written into `DIR/<session name>`,
 under the same path: the index, `raw/` (bodies, records, connection records and event
@@ -2008,7 +2033,18 @@ at the session's top level every two seconds. When the proxy stops, a last pass 
 the copy whole (it is given ten seconds). The copy is private like the session
 (directories 0700, files 0600). `DIR` may not be inside the session, and the session not
 inside its copy (nor the copy the session itself: `--mirror` naming the sessions
-directory): refused at start.
+directory): refused at start. The session's `auto-save.json` is not copied.
+
+**A copy of its own, nothing through a link.** `DIR/<session name>` is a directory the
+mirror makes: one that is there already and holds anything (an earlier session of the same
+name was mirrored there) is refused at start, as is a link in its place and a session path
+without a name of its own (`--session .`); an empty directory is taken. Others may write
+into a shared folder, so the mirror holds its copy's directory open and does everything
+relative to it, never following a link inside it: a file written whole goes to a temporary
+name made anew (whatever had that name is removed first — a link as a link), a file that is
+appended to is appended to only when it is a regular file with no other name (else it is
+replaced whole), and a directory of the copy that has been replaced by a link stops the
+mirror, which then fails as below, says so, and writes nothing there.
 
 **A mirror that fails costs the recording nothing.** When a copy fails (the share went
 away, its disk is full) the index says so once, `{"kind":"mirror","t":"…","ok":false,"to":"…","error":"…"}`,
@@ -2055,7 +2091,11 @@ one entry per exchange (a tunnel is not one and is left out) in the order of the
   whole duration (`ms`), and the response body as it came over the wire (`body_as_received`)
   where `content` has it decoded. A WebSocket has Chrome's `_webSocketMessages`.
 - A body over 64 MiB is not written into the file; the entry says so (`_omitted`). The file
-  holds cookies and passwords in clear text, as the session does (`-o` writes it 0600).
+  holds cookies and passwords in clear text, as the session does: `-o` (and the window's
+  Export HAR…) writes it to a new file beside the one named, mode 0600, and moves it into
+  its place when it is whole — a file that was there is replaced (whatever its permissions
+  were; a link as the link, not what it points to), and when the export fails it is left as
+  it was.
 
 **Import** makes a new session directory (not there yet, or empty) with one exchange per
 entry: its `client` is `imported`, a note says which program wrote the file, the times and
@@ -2067,8 +2107,16 @@ decoded, which the record says where the headers name a content coding. It is bo
 file over 512 MiB is not read, one of more than 200,000 entries is refused, a body over
 64 MiB is left out (and said to be), and nothing in the file is taken for a path — the
 exchanges are written by the session's own writer under their new numbers, into the new
-directory and nowhere else. WebSocket messages are not imported. `geist_core::har::{export,
-import}` do the same in another program.
+directory and nowhere else. The file is read as it is parsed, one entry at a time, and
+what the import does not use is passed over unkept: the memory it takes grows with its
+largest entry, not with the file (it is read twice: first to see that it is a HAR, who
+wrote it and how many entries it has, before anything is made). A file with two `log` objects, or a log with two
+`entries` lists, is refused. A field of another type than HAR's is taken as absent. A start
+outside the years 1970–9998 is taken as the time of the import, and a timing or a duration
+of 10⁹ ms or more (11½ days) as not known; the exchange's notes say so. An import that
+fails after it has begun (the file changed between the two readings) leaves nothing of its
+session behind. WebSocket messages are not imported. `geist_core::har::{export,
+export_file, import}` do the same in another program.
 
 **cURL**: `geist export curl` prints the request as recorded — its header lines in order
 but for the pseudo-headers and `content-length` (curl counts the body), `--http2` or
@@ -2585,7 +2633,9 @@ site. So on the first connection to each host it makes **one TLS handshake of it
 the site (rustls, offering `h2` and `http/1.1`, no request, closed at once), remembers the
 answer for the run, and offers the client only what the site speaks. **That one
 ClientHello is not a browser's**, and a site that fingerprints handshakes sees it once per
-host per run. It goes through the upstream proxy when one is configured.
+host per run. It goes through the upstream proxy when one is configured. What was learned
+(the probe's answers, and what sites chose for mirrored hellos) is forgotten when the `dns`
+rules change: under other rules a name may be another site, and it is asked again.
 
 A probe that fails is not remembered; the client is then offered both versions, and every
 exchange on that connection carries a note saying the probe failed and why.

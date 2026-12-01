@@ -2317,6 +2317,22 @@ fn export_har_and_import_har_work_on_session_directories() {
     // A number the session does not have, or a tunnel's, is refused.
     let out = geist(&["export", "har", session, "3"]);
     assert!(!out.status.success() && stderr(&out).contains("3"), "{out:?}");
+    // A file that is there is replaced by one that is the user's alone (it holds cookies
+    // and passwords), whatever its permissions were; an export that fails leaves it as it
+    // was, and nothing beside it.
+    use std::os::unix::fs::PermissionsExt as _;
+    let there = tmp.path().join("there.har");
+    std::fs::write(&there, b"what was there").unwrap();
+    std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = geist(&["export", "har", session, "99", "-o", there.to_str().unwrap()]);
+    assert!(!out.status.success() && stderr(&out).contains("99"), "{out:?}");
+    assert_eq!(std::fs::read(&there).unwrap(), b"what was there", "a failed export changed the file that was there");
+    assert_eq!(std::fs::metadata(&there).unwrap().permissions().mode() & 0o777, 0o644);
+    let out = geist(&["export", "har", session, "2", "-o", there.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(std::fs::metadata(&there).unwrap().permissions().mode() & 0o777, 0o600, "the HAR kept the permissions of the file it replaced");
+    let beside: Vec<String> = std::fs::read_dir(tmp.path()).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).filter(|name| name.contains("there")).collect();
+    assert_eq!(beside, ["there.har"]);
 
     // Read back in: a new session, said where; read-only, as `show` reads any.
     let all = tmp.path().join("all.har");

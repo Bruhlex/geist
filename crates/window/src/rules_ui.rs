@@ -993,7 +993,8 @@ impl WinState {
             return;
         }
         self.rules.reading = true;
-        self.jobs.run(move || Done::Rules { rules: get(&control), refused: None, set: false, control });
+        let again = control.clone();
+        self.jobs.run(move || Done::Rules { rules: get(&control), refused: None, set: false, control }, move |why| Done::Rules { control: again, rules: Err(why), refused: None, set: false });
     }
 
     /// Asks the proxy to make one change to its rules, on a worker.
@@ -1008,10 +1009,14 @@ impl WinState {
         }
         self.rules.busy = true;
         self.rules.error.clear();
-        self.jobs.run(move || {
-            let (rules, refused) = change(&control, &wanted);
-            Done::Rules { rules, refused, set: true, control }
-        });
+        let again = control.clone();
+        self.jobs.run(
+            move || {
+                let (rules, refused) = change(&control, &wanted);
+                Done::Rules { rules, refused, set: true, control }
+            },
+            move |why| Done::Rules { control: again, rules: Err(why.clone()), refused: Some(why), set: true },
+        );
     }
 
     /// Says why a change was not made: in the rule editor when one is open (whatever was

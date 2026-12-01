@@ -259,6 +259,46 @@ async fn throttling_limits_both_directions_to_the_rate() {
     }
 }
 
+/// How long each part of [`latency_is_added_once_per_request`] took, by what it is.
+struct LatencyRun {
+    h1: Vec<Duration>,
+    h2_a: Duration,
+    h2_b: Duration,
+    h2_both: Duration,
+    tunnel_first: Duration,
+    tunnel_later: Duration,
+}
+
+/// Three requests on one HTTP/1 connection, two streams at once on one HTTP/2 connection,
+/// and a tunnel's first byte and a later one, each timed.
+async fn latency_run(proxy: &TestProxy, origin: &RawOrigin, tls: &TlsOrigin, site: SocketAddr) -> LatencyRun {
+    let mut client = proxy.connect().await;
+    let mut h1 = Vec::new();
+    for n in 0..3 {
+        let began = Instant::now();
+        client.write_all(format!("GET {} HTTP/1.1\r\nHost: {}\r\n\r\n", origin.url(&format!("/{n}")), origin.authority()).as_bytes()).await.unwrap();
+        let answer = read_response(&mut client, "GET").await.unwrap();
+        assert_eq!(answer.body, pattern(65536));
+        h1.push(began.elapsed());
+    }
+    let send = h2_connection(proxy, tls).await;
+    let (url_a, url_b) = (tls.url("/a"), tls.url("/b"));
+    let began = Instant::now();
+    let (a, b) = tokio::join!(h2_exchange(&send, "GET", &url_a, Vec::new()), h2_exchange(&send, "GET", &url_b, Vec::new()));
+    let h2_both = began.elapsed();
+    let mut tunnel = connect_through(proxy.addr, &site.to_string()).await;
+    let began = Instant::now();
+    tunnel.write_all(b"ex").await.unwrap();
+    let mut echoed = [0u8; 1];
+    tunnel.read_exact(&mut echoed).await.unwrap();
+    let tunnel_first = began.elapsed();
+    let began = Instant::now();
+    tunnel.write_all(b"y").await.unwrap();
+    tunnel.read_exact(&mut echoed).await.unwrap();
+    let tunnel_later = began.elapsed();
+    LatencyRun { h1, h2_a: a.0, h2_b: b.0, h2_both, tunnel_first, tunnel_later }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn latency_is_added_once_per_request() {
     const LATENCY: f64 = 0.4;
@@ -269,45 +309,37 @@ async fn latency_is_added_once_per_request() {
     origin.respond_with(answer);
     let tls = origin_tls(&["h2", "http/1.1"]);
     let site = pipe_site().await;
-    let rules = json!({"version": 1, "throttle": {"on": true, "latency_ms": 400}});
+    let rules = json!({"version": 1, "throttle": {"on": false, "latency_ms": 400}});
     let roots = tls.root_pem.clone();
     let proxy = proxy_with(rules, |cfg| cfg.upstream.extra_roots_pem = Some(roots)).await;
-    let once = |took: Duration, what: &str| assert!(took.as_secs_f64() >= LATENCY - 0.01 && took.as_secs_f64() < LATENCY + 0.35, "{what}: {took:?}");
+    // The same, first without the latency and then with it: what the latency added is the
+    // difference, whatever else this machine is busy with. Added once: at least the latency,
+    // and well short of it twice over.
+    let without = latency_run(&proxy, &origin, &tls, site).await;
+    let mut on = proxy.running().rules();
+    on.throttle.on = true;
+    proxy.running().set_rules(on).unwrap();
+    let with = latency_run(&proxy, &origin, &tls, site).await;
+    let once = |took: Duration, baseline: Duration, what: &str| {
+        let added = took.as_secs_f64() - baseline.as_secs_f64();
+        assert!(took.as_secs_f64() >= LATENCY - 0.01 && added < LATENCY * 1.75, "{what}: {took:?} with the latency, {baseline:?} without");
+    };
 
     // HTTP/1: three requests on one connection, each once.
-    let mut client = proxy.connect().await;
-    for n in 0..3 {
-        let began = Instant::now();
-        client.write_all(format!("GET {} HTTP/1.1\r\nHost: {}\r\n\r\n", origin.url(&format!("/{n}")), origin.authority()).as_bytes()).await.unwrap();
-        let answer = read_response(&mut client, "GET").await.unwrap();
-        assert_eq!(answer.body, pattern(65536));
-        once(began.elapsed(), &format!("HTTP/1 request {n}"));
+    for (n, (took, baseline)) in with.h1.iter().zip(&without.h1).enumerate() {
+        once(*took, *baseline, &format!("HTTP/1 request {n}"));
     }
-
     // HTTP/2: two streams at once each wait for their own, not one after the other.
-    let send = h2_connection(&proxy, &tls).await;
-    let (url_a, url_b) = (tls.url("/a"), tls.url("/b"));
-    let began = Instant::now();
-    let (a, b) = tokio::join!(h2_exchange(&send, "GET", &url_a, Vec::new()), h2_exchange(&send, "GET", &url_b, Vec::new()));
-    once(a.0, "HTTP/2 a");
-    once(b.0, "HTTP/2 b");
-    once(began.elapsed(), "HTTP/2, both");
-
+    once(with.h2_a, without.h2_a, "HTTP/2 a");
+    once(with.h2_b, without.h2_b, "HTTP/2 b");
+    once(with.h2_both, without.h2_both, "HTTP/2, both");
     // A tunnel: its first byte from the site waits, the later ones do not.
-    let mut tunnel = connect_through(proxy.addr, &site.to_string()).await;
-    let began = Instant::now();
-    tunnel.write_all(b"ex").await.unwrap();
-    let mut echoed = [0u8; 1];
-    tunnel.read_exact(&mut echoed).await.unwrap();
-    once(began.elapsed(), "tunnel, first byte");
-    let began = Instant::now();
-    tunnel.write_all(b"y").await.unwrap();
-    tunnel.read_exact(&mut echoed).await.unwrap();
-    assert!(began.elapsed() < Duration::from_millis(150), "tunnel, a later byte: {:?}", began.elapsed());
-    drop(tunnel);
+    once(with.tunnel_first, without.tunnel_first, "tunnel, first byte");
+    let added = with.tunnel_later.as_secs_f64() - without.tunnel_later.as_secs_f64();
+    assert!(added < LATENCY / 2.0, "tunnel, a later byte: {:?} with the latency, {:?} without", with.tunnel_later, without.tunnel_later);
 
-    let entries = proxy.entries(6).await;
-    let raw = proxy.reader().raw(entries[0].seq).unwrap();
+    let entries = proxy.entries(12).await;
+    let raw = proxy.reader().raw(entries.iter().filter(|entry| entry.kind == "http").nth(5).unwrap().seq).unwrap();
     assert!(raw.notes.iter().any(|n| n == "throttle: down not limited, up not limited, 400 ms latency, for this client connection"), "{:?}", raw.notes);
     // What the site took is recorded as it was: the latency is not the site's.
     assert!(raw.timings.wait.unwrap() < 200.0, "{:?}", raw.timings);
@@ -434,21 +466,26 @@ async fn throttling_only_the_matching_hosts() {
     fast.respond_with(big_answer());
     let site = pipe_site().await;
     let other_site = pipe_site().await;
-    let rules = json!({"version": 1, "throttle": {"on": true, "down_kbps": DOWN, "match": [{"host": "127.0.0.1", "port": slow.addr.port()}, {"host": "127.0.0.1", "port": site.port()}]}});
+    // Slow enough that what is not slowed is told from what is by a wide margin, however
+    // busy this machine is: N bytes take two seconds at this rate.
+    const SLOW: u64 = 800;
+    let rules = json!({"version": 1, "throttle": {"on": true, "down_kbps": SLOW, "match": [{"host": "127.0.0.1", "port": slow.addr.port()}, {"host": "127.0.0.1", "port": site.port()}]}});
     let proxy = proxy_with(rules, |_| {}).await;
     let get = |origin: &RawOrigin| format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", origin.url("/x"), origin.authority());
+    // Not slowed: done in less than half the time the throttle takes.
+    let not_slowed = Duration::from_secs_f64(expected(N, SLOW) / 2.0);
 
     let began = Instant::now();
     assert_eq!(raw_exchange(proxy.addr, "GET", get(&slow).as_bytes()).await.body, pattern(N));
-    assert_paced(began.elapsed(), N, DOWN, "the host it matches");
+    assert_paced(began.elapsed(), N, SLOW, "the host it matches");
     let began = Instant::now();
     assert_eq!(raw_exchange(proxy.addr, "GET", get(&fast).as_bytes()).await.body, pattern(N));
-    assert!(began.elapsed() < Duration::from_millis(250), "a host it does not match: {:?}", began.elapsed());
+    assert!(began.elapsed() < not_slowed, "a host it does not match: {:?}", began.elapsed());
     // Tunnels likewise, by host and port.
     let (_, down) = both_ways(connect_through(proxy.addr, &site.to_string()).await, connect_through(proxy.addr, &site.to_string()).await).await;
-    assert_paced(down, N, DOWN, "a tunnel it matches");
+    assert_paced(down, N, SLOW, "a tunnel it matches");
     let (up, down) = both_ways(connect_through(proxy.addr, &other_site.to_string()).await, connect_through(proxy.addr, &other_site.to_string()).await).await;
-    assert!(up < Duration::from_millis(250) && down < Duration::from_millis(250), "a tunnel it does not match: {up:?} {down:?}");
+    assert!(up < not_slowed && down < not_slowed, "a tunnel it does not match: {up:?} {down:?}");
 
     // Only what it slowed says so.
     let entries = proxy.entries(6).await;
@@ -541,5 +578,34 @@ async fn no_throttle_changes_nothing() {
             let keys = |proxy: &TestProxy| serde_json::from_str::<Value>(&proxy.reader().raw_json(seq).unwrap()).unwrap().as_object().unwrap().keys().cloned().collect::<Vec<_>>();
             assert_eq!(keys(proxy), keys(&proxies[0]));
         }
+    }
+}
+
+/// Throttled HTTP/2 uploads hold what has come of their bodies for as long as the throttle
+/// takes, at most their streams' own windows — never the connection's: an upload on the
+/// same connection that is not throttled goes at once. (Four bodies of 256 KiB each, held,
+/// are the proxy's whole connection window.)
+#[tokio::test(flavor = "multi_thread")]
+async fn throttled_uploads_do_not_hold_up_the_other_streams_of_their_connection() {
+    let tls = origin_tls(&["h2", "http/1.1"]);
+    let rules = json!({"version": 1, "throttle": {"on": true, "up_kbps": 64, "match": [{"path": "/slow"}]}});
+    let roots = tls.root_pem.clone();
+    let proxy = proxy_with(rules, |cfg| cfg.upstream.extra_roots_pem = Some(roots)).await;
+    let send = h2_connection(&proxy, &tls).await;
+    let slow_url = tls.url("/slow");
+    let mut slow = Vec::new();
+    for _ in 0..4 {
+        let (send, url) = (send.clone(), slow_url.clone());
+        slow.push(tokio::spawn(async move { h2_exchange(&send, "POST", &url, pattern(300 * 1024)).await }));
+    }
+    // Until the slow bodies have filled what they may of the proxy's windows.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let began = Instant::now();
+    let fast = tokio::time::timeout(Duration::from_secs(20), h2_exchange(&send, "POST", &tls.url("/fast"), pattern(300 * 1024))).await.expect("the upload that is not throttled never ended");
+    assert!(began.elapsed() < Duration::from_secs(5), "an upload that is not throttled waited {:?} behind throttled ones on its connection", began.elapsed());
+    assert!(fast.1 < Duration::from_secs(5), "{:?}", fast.1);
+    assert!(tls.seen().iter().any(|seen| seen.target == "/fast"));
+    for task in slow {
+        task.abort();
     }
 }

@@ -54,13 +54,14 @@ async fn a_proxy_marks_its_own_session_and_keeps_to_the_limits_at_start_and_whil
     })
     .await;
 
-    // At the start the oldest went: two are kept, the running one among them.
-    assert_eq!(names(&sessions), ["2026-11-28T10-00-00-12", "2026-12-01T10-00-00-13", "given"]);
-    let gone: Vec<String> = proxy.running().removed_at_start().iter().map(|r| r.dir.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    // At the start (beside the listeners, which serve meanwhile) the oldest went: two are
+    // kept, the running one among them.
+    let gone: Vec<String> = proxy.running().removed_at_start().await.iter().map(|r| r.dir.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert_eq!(gone, ["2026-11-27T10-00-00-11"]);
+    assert_eq!(names(&sessions), ["2026-11-28T10-00-00-12", "2026-12-01T10-00-00-13", "given"]);
     let lines = auto_save_lines(&running);
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0]["removed"], "2026-11-27T10-00-00-11");
+    assert_eq!((&lines[0]["removed"], &lines[0]["at_start"]), (&serde_json::json!("2026-11-27T10-00-00-11"), &serde_json::json!(true)));
     assert!(lines[0]["bytes"].as_u64().unwrap() > 100, "{}", lines[0]);
     assert_eq!(lines[0]["started"], "2026-11-27T10:00:00.000+01:00");
     // Its own session is marked, and in use while it runs.
@@ -85,6 +86,7 @@ async fn a_proxy_marks_its_own_session_and_keeps_to_the_limits_at_start_and_whil
     let lines = auto_save_lines(&running);
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[1]["removed"], "2026-11-28T10-00-00-12");
+    assert!(lines[1].get("at_start").is_none(), "{}", lines[1]);
     assert_eq!(proxy.entries(1).await[0].json["status"], 200);
 }
 
@@ -103,6 +105,7 @@ async fn a_session_given_by_path_is_not_marked_and_one_of_the_proxys_own_must_be
     })
     .await;
     assert!(!given.join(MARKER).exists(), "a session given by path was marked");
+    proxy.running().removed_at_start().await;
     assert_eq!(names(&sessions), ["b"]);
     drop(proxy);
 

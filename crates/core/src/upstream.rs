@@ -620,11 +620,13 @@ impl Upstream {
             None => None,
         };
         let certs = cfg.client_certs.iter().map(load).collect::<Result<Vec<_>, _>>()?;
+        // What is learned of sites is learned under the `dns` rules of this resolver.
+        let resolver: Arc<crate::spoof::Resolver> = Arc::default();
         let upstream = Upstream {
             certs,
             clients: Mutex::new(VecDeque::new()),
             rehearsed: Mutex::new(VecDeque::new()),
-            alpn: Arc::default(),
+            alpn: Arc::new(crate::tls::AlpnCache::new(resolver.clone())),
             roots,
             #[cfg(test)]
             failing_rehearsals: std::sync::atomic::AtomicUsize::new(0),
@@ -637,7 +639,7 @@ impl Upstream {
                 Make::Plain,
             )),
             cfg: cfg.clone(),
-            resolver: Arc::default(),
+            resolver,
             // The proxy is named, its credentials are not: this goes into every record.
             label: match cfg.proxy.as_deref().and_then(crate::tls::via_label) {
                 Some(via) => format!("{label} via {via}"),

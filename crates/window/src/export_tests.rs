@@ -137,6 +137,27 @@ fn export_har_writes_the_session_the_selection_or_what_the_filter_shows() {
     s.export_har(HarScope::Session, tmp.path().join("no such dir").join("x.har"));
     pump_until(&mut s, "the export", |s| !s.har_busy);
     assert!(s.status.error.contains("no such dir"), "{}", s.status.error);
+
+    // A file that is there is replaced by one that is the user's alone, whatever its
+    // permissions were; an export that fails (here: a record of the session went missing)
+    // leaves it as it was, and nothing beside it.
+    use std::os::unix::fs::PermissionsExt as _;
+    let there = tmp.path().join("there.har");
+    std::fs::write(&there, b"what was there").unwrap();
+    std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o644)).unwrap();
+    s.export_har(HarScope::Selection, there.clone());
+    pump_until(&mut s, "the export", |s| !s.har_busy);
+    assert_eq!(seqs_of(&there), [3, 4]);
+    assert_eq!(std::fs::metadata(&there).unwrap().permissions().mode() & 0o777, 0o600, "the HAR kept the permissions of the file it replaced");
+    std::fs::write(&there, b"what was there").unwrap();
+    std::fs::remove_file(dir.join("raw/000004.json")).unwrap();
+    s.status.error.clear();
+    s.export_har(HarScope::Selection, there.clone());
+    pump_until(&mut s, "the export", |s| !s.har_busy);
+    assert!(s.status.error.contains("there.har"), "{}", s.status.error);
+    assert_eq!(std::fs::read(&there).unwrap(), b"what was there", "a failed export changed the file that was there");
+    let beside: Vec<String> = std::fs::read_dir(tmp.path()).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).filter(|name| name.contains("there")).collect();
+    assert_eq!(beside, ["there.har"]);
 }
 
 #[test]
@@ -168,4 +189,55 @@ fn open_har_opens_an_imported_session_read_only() {
     pump_until(&mut s, "the import", |s| !s.har_busy);
     assert!(s.status.error.contains("bad.har"), "{}", s.status.error);
     assert_eq!(s.model.dir(), opened);
+}
+
+/// A HAR file whose times are out of range (a start in the last second of the year 9999)
+/// opens as any other; and the menu is never left "busy".
+#[test]
+fn open_har_takes_times_out_of_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("session");
+    demo::canned(&dir).unwrap();
+    let file = tmp.path().join("late.har");
+    let entry = serde_json::json!({
+        "startedDateTime": "9999-12-31T23:59:59Z", "time": 1e300,
+        "request": {"method": "GET", "url": "http://a.test/", "httpVersion": "http/1.1", "headers": []},
+        "response": {"status": 200, "httpVersion": "http/1.1", "headers": [], "content": {"size": 2, "mimeType": "text/plain", "text": "ok"}},
+        "timings": {"send": 0, "wait": 1e15, "receive": 0}
+    });
+    std::fs::write(&file, serde_json::to_vec(&serde_json::json!({"log": {"version": "1.2", "creator": {"name": "x", "version": "1"}, "entries": [entry]}})).unwrap()).unwrap();
+    let mut s = WinState::of_session(&dir).unwrap();
+    s.imports_dir = Some(tmp.path().join("imports"));
+    s.open_har(file);
+    pump_until(&mut s, "the import", |s| !s.har_busy);
+    assert_eq!(s.status.error, "");
+    assert_eq!(s.model.len(), 1);
+}
+
+/// A worker that fails — a panic, whatever its cause — still hands back what it was for:
+/// the window is not left waiting for it, and no flag stays set (here: the HAR menu's
+/// "busy"). Nor does a worker that could not be started.
+#[test]
+fn a_worker_that_panics_leaves_nothing_stuck() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("session");
+    demo::canned(&dir).unwrap();
+    let mut s = WinState::of_session(&dir).unwrap();
+    s.har_busy = true;
+    s.jobs.run(|| panic!("a worker that fails"), |why| crate::actions::Done::HarOpened { file: "x.har".into(), result: Err(why) });
+    pump_until(&mut s, "the worker's end", |s| !s.har_busy);
+    assert!(s.status.error.contains("a worker that fails"), "{}", s.status.error);
+    // What an export and an import hand back when they fail: each lets go of the menu.
+    for (n, file) in ["x.har", "y.har"].into_iter().enumerate() {
+        s.status.error.clear();
+        s.har_busy = true;
+        let path = tmp.path().join(file);
+        if n == 0 {
+            s.jobs.run(|| panic!("an export that fails"), move |why| crate::actions::Done::HarExported { result: Err(format!("{}: {why}", path.display())) });
+        } else {
+            s.jobs.run(|| panic!("an import that fails"), move |why| crate::actions::Done::HarOpened { result: Err(why), file: path });
+        }
+        pump_until(&mut s, "the worker's end", |s| !s.har_busy);
+        assert!(s.status.error.contains("that fails"), "{}", s.status.error);
+    }
 }

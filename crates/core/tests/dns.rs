@@ -233,3 +233,47 @@ async fn a_dns_rule_that_is_off_spoofs_nothing_and_a_set_takes_effect_at_once() 
     assert!(proxy.reader().raw(entries[0].seq).unwrap().rules.is_empty());
     assert!(noted(&proxy, &entries[1], "dns#0"), "{}", entries[1].line);
 }
+
+async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+/// What the proxy learned of a site — the HTTP versions its probe was answered, the version
+/// it chose for a mirrored hello — is forgotten when the `dns` rules change: under them the
+/// same name may be another site. Two sites answer to one name on one port, one on each
+/// loopback address; a rule sends the name to the first, then to the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_learned_of_a_site_is_forgotten_when_the_dns_rules_change() {
+    let (v4, v6) = origin_tls_pair_for(&["http/1.1"], &["shop.spoofed.test"]);
+    let port = v4.addr.port();
+    let roots = format!("{}{}", v4.root_pem, v6.root_pem);
+    let proxy = proxy_with(json!({"version": 1, "dns": [{"on": true, "host": "shop.spoofed.test", "to": "127.0.0.1"}]}), |cfg| cfg.upstream.extra_roots_pem = Some(roots)).await;
+    let get = || async {
+        let tcp = connect_through(proxy.addr, &format!("shop.spoofed.test:{port}")).await;
+        let mut tls = BufReader::new(tls_connect(tcp, &proxy.ca_pem(), "shop.spoofed.test", &["http/1.1"]).await.unwrap());
+        tls.write_all(format!("GET /who HTTP/1.1\r\nHost: shop.spoofed.test:{port}\r\n\r\n").as_bytes()).await.unwrap();
+        let res = read_response(&mut tls, "GET").await.unwrap();
+        let _ = tls.shutdown().await;
+        res.status
+    };
+    assert_eq!(get().await, 200);
+    assert_eq!(get().await, 200);
+    assert_eq!((v4.seen().len(), v6.seen().len()), (2, 0));
+    // Probed once: the second connection had the answer.
+    eventually("the probe closing", || v4.idle_handshakes() == 1).await;
+
+    let mut rules = proxy.running().rules();
+    rules.dns[0].to = "::1".to_string();
+    proxy.running().set_rules(rules).unwrap();
+    assert_eq!(get().await, 200);
+    assert_eq!((v4.seen().len(), v6.seen().len()), (2, 1));
+    // The new site was asked what it speaks: nothing learned of the old one stood in.
+    eventually("the probe of the new site", || v6.idle_handshakes() == 1).await;
+    assert_eq!(v4.idle_handshakes(), 1);
+}

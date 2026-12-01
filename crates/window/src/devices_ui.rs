@@ -401,7 +401,8 @@ impl WinState {
             return;
         }
         self.devices.reading = true;
-        self.jobs.run(move || Done::Wireguard { result: read(&control), asked: Asked::Read, control });
+        let again = control.clone();
+        self.jobs.run(move || Done::Wireguard { result: read(&control), asked: Asked::Read, control }, move |why| Done::Wireguard { control: again, asked: Asked::Read, result: Err(why) });
     }
 
     /// One change to the proxy's WireGuard, on a worker.
@@ -412,7 +413,8 @@ impl WinState {
             return;
         };
         self.devices.error.clear();
-        self.jobs.run(move || Done::Wireguard { result: ask(&control, &command, Some(control::REQUEST_TIMEOUT)), asked, control });
+        let (again, asked_again) = (control.clone(), asked.clone());
+        self.jobs.run(move || Done::Wireguard { result: ask(&control, &command, Some(control::REQUEST_TIMEOUT)), asked, control }, move |why| Done::Wireguard { control: again, asked: asked_again, result: Err(why) });
     }
 
     /// Says why a change was not made: on the page that asked for it, else in the panel.
@@ -451,7 +453,8 @@ impl WinState {
             return;
         };
         let name = name.to_string();
-        self.jobs.run(move || Done::Profile { result: fetch_profile(&control, &name), name, control });
+        let (again, name_again) = (control.clone(), name.clone());
+        self.jobs.run(move || Done::Profile { result: fetch_profile(&control, &name), name, control }, move |why| Done::Profile { control: again, name: name_again, result: Err(why) });
     }
 
     /// A profile arrived: taken by the page of that device's code when it is still open and

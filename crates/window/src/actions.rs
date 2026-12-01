@@ -157,18 +157,57 @@ impl Default for Jobs {
     }
 }
 
+/// What a job hands back when it cannot hand back what it was for: made from why, and
+/// sent when it is let go of without having been told the job is done — the job panicked,
+/// or no thread could be started for it.
+struct Lost<F: FnOnce(String) -> Done> {
+    send: Sender<Done>,
+    waker: Option<Waker>,
+    lost: Option<F>,
+}
+
+impl<F: FnOnce(String) -> Done> Lost<F> {
+    fn say(&mut self, done: Done) {
+        let _ = self.send.send(done);
+        if let Some(wake) = &self.waker {
+            wake();
+        }
+    }
+
+    fn lost(&mut self, why: String) {
+        if let Some(lost) = self.lost.take() {
+            let done = lost(why);
+            self.say(done);
+        }
+    }
+}
+
+impl<F: FnOnce(String) -> Done> Drop for Lost<F> {
+    fn drop(&mut self) {
+        self.lost("no worker could be started for it".to_string());
+    }
+}
+
+/// What a panic said, as text.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic.downcast_ref::<&str>().map(|said| said.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_else(|| "no reason given".to_string())
+}
+
 impl Jobs {
     /// Runs `job` on a thread of its own; what it returns is taken by the window when it
-    /// next wakes.
-    pub(crate) fn run(&self, job: impl FnOnce() -> Done + Send + 'static) {
-        let (send, waker) = (self.send.clone(), self.waker.clone());
-        let spawned = std::thread::Builder::new().name("geist-ask".into()).spawn(move || {
-            let _ = send.send(job());
-            if let Some(wake) = waker {
-                wake();
+    /// next wakes. Every job hands something back: one that panics, or that no thread
+    /// could be started for, hands back what `lost` makes of why — so that nothing the
+    /// window set while it waits for the job (a "busy", a "reading") stays set.
+    pub(crate) fn run(&self, job: impl FnOnce() -> Done + Send + 'static, lost: impl FnOnce(String) -> Done + Send + 'static) {
+        let mut guard = Lost { send: self.send.clone(), waker: self.waker.clone(), lost: Some(lost) };
+        let spawned = std::thread::Builder::new().name("geist-ask".into()).spawn(move || match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+            Ok(done) => {
+                guard.lost = None;
+                guard.say(done);
             }
+            Err(panic) => guard.lost(format!("it failed: {}", panic_text(panic.as_ref()))),
         });
-        // Without a thread nothing is asked; the window says nothing came of it.
+        // Without a thread the job is dropped here, and with it the guard: it says so.
         let _ = spawned;
     }
 }
@@ -176,15 +215,20 @@ impl Jobs {
 impl Jobs {
     /// Tells the proxy on `control` to record or not, on a worker.
     pub(crate) fn record(&self, control: PathBuf, on: bool) {
-        self.run(move || {
-            let result = ask(&control, &json!({"cmd": "record", "on": on}), Some(control::REQUEST_TIMEOUT)).map(|reply| reply["recording"].as_bool().unwrap_or(on));
-            Done::Recording { control, result }
-        });
+        let again = control.clone();
+        self.run(
+            move || {
+                let result = ask(&control, &json!({"cmd": "record", "on": on}), Some(control::REQUEST_TIMEOUT)).map(|reply| reply["recording"].as_bool().unwrap_or(on));
+                Done::Recording { control, result }
+            },
+            move |why| Done::Recording { control: again, result: Err(why) },
+        );
     }
 
     /// Asks the proxy on `control` for its `status`, on a worker.
     pub(crate) fn status(&self, control: PathBuf) {
-        self.run(move || Done::Status { result: ask(&control, &json!({"cmd": "status"}), Some(control::REQUEST_TIMEOUT)), control });
+        let again = control.clone();
+        self.run(move || Done::Status { result: ask(&control, &json!({"cmd": "status"}), Some(control::REQUEST_TIMEOUT)), control }, move |why| Done::Status { control: again, result: Err(why) });
     }
 }
 
@@ -303,18 +347,26 @@ impl WinState {
             // Not the proxy's to send: its bridge hands the request to the extension, and
             // answers when Chrome has an answer (or has not, in time).
             self.set_answer(id, AnswerState::Sending, session.clone(), None);
-            return self.jobs.run(move || {
-                let result = draft.to_request().and_then(|request| through_chrome(&control, request.to_json()));
-                Done::SentThroughChrome { draft: id, snapshot: Box::new(draft), session, result }
-            });
+            let (snapshot, again) = (Box::new(draft.clone()), session.clone());
+            return self.jobs.run(
+                move || {
+                    let result = draft.to_request().and_then(|request| through_chrome(&control, request.to_json()));
+                    Done::SentThroughChrome { draft: id, snapshot: Box::new(draft), session, result }
+                },
+                move |why| Done::SentThroughChrome { draft: id, snapshot, session: again, result: Err(why) },
+            );
         }
         let (identity, from, said) = draft.wire_identity(&session);
         self.set_answer(id, AnswerState::Sending, session.clone(), said.clone());
-        self.jobs.run(move || {
-            // A body that is a file is read here, not on the window's thread.
-            let result = draft.to_request().and_then(|request| compose(&control, request.to_json(), identity, from));
-            Done::Sent { draft: id, snapshot: Box::new(draft), session, said, result }
-        });
+        let (snapshot, again, said_again) = (Box::new(draft.clone()), session.clone(), said.clone());
+        self.jobs.run(
+            move || {
+                // A body that is a file is read here, not on the window's thread.
+                let result = draft.to_request().and_then(|request| compose(&control, request.to_json(), identity, from));
+                Done::Sent { draft: id, snapshot: Box::new(draft), session, said, result }
+            },
+            move |why| Done::Sent { draft: id, snapshot, session: again, said: said_again, result: Err(why) },
+        );
     }
 
     /// Headers, Use Chrome's cookies: asks the extension which cookies Chrome would send
@@ -335,7 +387,7 @@ impl WinState {
             self.compose.notice = "Chrome's cookies could not be had: no proxy is running here, and Chrome is asked through the proxy.".into();
             return;
         };
-        self.jobs.run(move || Done::Cookies { draft: id, result: chrome_cookies(&control, &url) });
+        self.jobs.run(move || Done::Cookies { draft: id, result: chrome_cookies(&control, &url) }, move |why| Done::Cookies { draft: id, result: Err(why) });
     }
 
     /// Sends the requests of these exchanges again, in the order they were recorded in:
@@ -359,7 +411,7 @@ impl WinState {
                     }
                 }
                 Done::Repeated { began, error: None }
-            });
+            }, |why| Done::Repeated { began: Vec::new(), error: Some(why) });
             return;
         }
         // Nobody to ask: a proxy first, and then these requests as composed ones, since a
@@ -537,12 +589,18 @@ impl WinState {
                 Ok(said)
             };
             Done::SystemProxy { result: switched().map_err(|e| e.to_string()) }
-        });
+        }, |why| Done::SystemProxy { result: Err(why) });
     }
 
     fn launch(&mut self, then: Pending) {
         let Some(launcher) = self.launcher.clone() else { return };
-        self.jobs.run(move || Done::Launched { result: launcher(), then });
+        // When the launch is lost, what was to follow is not done: the draft that waited
+        // for it is told why; repeats are said in the status line.
+        let lost = match &then {
+            Pending::Send(id) => Pending::Send(*id),
+            _ => Pending::Show,
+        };
+        self.jobs.run(move || Done::Launched { result: launcher(), then }, move |why| Done::Launched { result: Err(io::Error::other(why)), then: lost });
     }
 
     /// Shows the proxy a launcher got, in place of what was shown.
@@ -682,7 +740,7 @@ impl WinState {
                                 if requests.len() == 1 { "The request is".to_string() } else { format!("The {} requests are", requests.len()) },
                                 if requests.len() == 1 { "" } else { "s" },
                             ));
-                            self.jobs.run(move || compose_paced(&control, &session, requests, concurrency, delay_ms));
+                            self.jobs.run(move || compose_paced(&control, &session, requests, concurrency, delay_ms), |why| Done::Repeated { began: Vec::new(), error: Some(why) });
                         }
                         (Err(e), Pending::Send(id)) => self.set_answer(id, AnswerState::Refused(format!("No proxy is running here, and none could be started to send this: {e}")), PathBuf::new(), None),
                         (Err(e), Pending::Compose { .. }) => self.status.error = format!("no proxy is running here, and none could be started: {e}"),

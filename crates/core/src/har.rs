@@ -59,6 +59,8 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
@@ -500,8 +502,10 @@ pub fn export(reader: &SessionReader, seqs: Option<&[u64]>, out: &mut dyn Write)
     let chosen: Vec<u64> = match seqs {
         None => entries.iter().filter(|entry| entry.kind == "http").map(|entry| entry.seq).collect(),
         Some(seqs) => {
+            // Looked up, not searched for: each number once.
+            let by_seq: HashMap<u64, &crate::session::IndexEntry> = entries.iter().map(|entry| (entry.seq, entry)).collect();
             for seq in seqs {
-                match entries.iter().find(|entry| entry.seq == *seq) {
+                match by_seq.get(seq) {
                     None => return Err(io::Error::new(io::ErrorKind::NotFound, format!("no exchange {seq} in {}", reader.dir().display()))),
                     Some(entry) if entry.kind != "http" => {
                         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{seq} is a {} of {}, not an exchange: a HAR has no place for it", entry.kind, reader.dir().display())));
@@ -533,20 +537,312 @@ pub fn export(reader: &SessionReader, seqs: Option<&[u64]>, out: &mut dyn Write)
     Ok(chosen.len())
 }
 
-// ── Import ──────────────────────────────────────────────────────────────────────────────────
+/// [`export`] into the file `path`. The HAR is written to a new file beside it, the user's
+/// alone (0600: like the session, it holds cookies and passwords in clear text), and moved
+/// into its place when it is whole: what was at `path` (a file of other permissions, a
+/// link) is replaced, never written through, and a reader never meets half a file. When
+/// the export fails, what was at `path` is left as it was and the new file goes.
+pub fn export_file(reader: &SessionReader, seqs: Option<&[u64]>, path: &Path) -> io::Result<usize> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let name = path.file_name().ok_or_else(|| named(io::Error::new(io::ErrorKind::InvalidInput, "no file name")))?.to_string_lossy().into_owned();
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut attempts = 0;
+    let (beside, file) = loop {
+        let beside = dir.join(format!(".{name}.{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&beside) {
+            Ok(file) => break (beside, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 100 => attempts += 1,
+            Err(e) => return Err(named(e)),
+        }
+    };
+    let mut out = io::BufWriter::new(file);
+    let written = export(reader, seqs, &mut out).and_then(|n| {
+        let file = out.into_inner().map_err(|e| named(e.into_error()))?;
+        file.sync_all().map_err(named)?;
+        std::fs::rename(&beside, path).map_err(named)?;
+        Ok(n)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    written
+}
 
-fn str_of<'a>(object: &'a Value, key: &str) -> Option<&'a str> {
-    object.get(key).and_then(Value::as_str)
+// ── Import ──────────────────────────────────────────────────────────────────────────────────
+//
+// The file is read as it is parsed, an entry at a time: an entry is taken as the fields the
+// import uses ([`Entry`]) and everything else in it is passed over unread, never kept. A
+// field of another type than the one wanted is as good as absent: an odd field costs its
+// entry what it would have said, never the entry or the file. The file is read twice: once
+// to see that it is a HAR, who wrote it and how many entries it has, before anything is
+// made; then to import its entries, one by one.
+
+/// A value of the file's: taken when it is of the kind wanted, and nothing otherwise.
+struct Loose<T>(Option<T>);
+
+/// What a value of the file's can be taken as. Whatever is not wanted is nothing.
+trait FromAny: Sized {
+    fn from_str(_: &str) -> Option<Self> {
+        None
+    }
+    fn from_u64(_: u64) -> Option<Self> {
+        None
+    }
+    fn from_i64(_: i64) -> Option<Self> {
+        None
+    }
+    fn from_f64(_: f64) -> Option<Self> {
+        None
+    }
+    fn from_bool(_: bool) -> Option<Self> {
+        None
+    }
+    fn from_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Option<Self>, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn from_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<Option<Self>, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct LooseVisitor<T>(std::marker::PhantomData<T>);
+
+impl<'de, T: FromAny> Visitor<'de> for LooseVisitor<T> {
+    type Value = Loose<T>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Loose<T>, E> {
+        Ok(Loose(T::from_bool(v)))
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Loose<T>, E> {
+        Ok(Loose(T::from_i64(v)))
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Loose<T>, E> {
+        Ok(Loose(T::from_u64(v)))
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Loose<T>, E> {
+        Ok(Loose(T::from_f64(v)))
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Loose<T>, E> {
+        Ok(Loose(T::from_str(v)))
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Loose<T>, E> {
+        Ok(Loose(None))
+    }
+    fn visit_none<E: de::Error>(self) -> Result<Loose<T>, E> {
+        Ok(Loose(None))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Loose<T>, A::Error> {
+        Ok(Loose(T::from_seq(seq)?))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Loose<T>, A::Error> {
+        Ok(Loose(T::from_map(map)?))
+    }
+}
+
+impl<'de, T: FromAny> Deserialize<'de> for Loose<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(LooseVisitor(std::marker::PhantomData))
+    }
+}
+
+impl FromAny for String {
+    fn from_str(v: &str) -> Option<Self> {
+        Some(v.to_string())
+    }
+}
+
+/// A number, as `Value::as_f64` takes one.
+impl FromAny for f64 {
+    fn from_u64(v: u64) -> Option<Self> {
+        Some(v as f64)
+    }
+    fn from_i64(v: i64) -> Option<Self> {
+        Some(v as f64)
+    }
+    fn from_f64(v: f64) -> Option<Self> {
+        Some(v)
+    }
+}
+
+/// A whole number of no sign, as `Value::as_u64` takes one.
+impl FromAny for u64 {
+    fn from_u64(v: u64) -> Option<Self> {
+        Some(v)
+    }
+}
+
+impl FromAny for bool {
+    fn from_bool(v: bool) -> Option<Self> {
+        Some(v)
+    }
+}
+
+/// A list: its members of the kind wanted, in order; the others left out.
+impl<T: FromAny> FromAny for Vec<T> {
+    fn from_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Option<Self>, A::Error> {
+        let mut out = Vec::new();
+        while let Some(Loose(item)) = seq.next_element::<Loose<T>>()? {
+            out.extend(item);
+        }
+        Ok(Some(out))
+    }
+}
+
+/// An object of the file's as the fields wanted: `name: Type = "key"`. A key named twice
+/// is taken as the last one says (as a parser into values takes it); any other key is
+/// passed over.
+macro_rules! loose_object {
+    ($(#[$meta:meta])* struct $name:ident { $($field:ident: $ty:ty = $key:literal),* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Default)]
+        struct $name {
+            $($field: Option<$ty>,)*
+        }
+
+        impl FromAny for $name {
+            fn from_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<Option<Self>, A::Error> {
+                let mut out = $name::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        $($key => out.$field = map.next_value::<Loose<$ty>>()?.0,)*
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Some(out))
+            }
+        }
+    };
+}
+
+loose_object! {
+    /// `{"name": …, "value": …}`: a header, a form field.
+    struct Pair { name: String = "name", value: String = "value" }
+}
+
+/// A member of `postData.params`: any value is one (what is no object is an empty one).
+#[derive(Default)]
+struct Param(Pair);
+
+impl FromAny for Param {
+    fn from_str(_: &str) -> Option<Self> {
+        Some(Param::default())
+    }
+    fn from_u64(_: u64) -> Option<Self> {
+        Some(Param::default())
+    }
+    fn from_i64(_: i64) -> Option<Self> {
+        Some(Param::default())
+    }
+    fn from_f64(_: f64) -> Option<Self> {
+        Some(Param::default())
+    }
+    fn from_bool(_: bool) -> Option<Self> {
+        Some(Param::default())
+    }
+    fn from_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Option<Self>, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Some(Param::default()))
+    }
+    fn from_map<'de, A: MapAccess<'de>>(map: A) -> Result<Option<Self>, A::Error> {
+        Ok(Some(Param(Pair::from_map(map)?.unwrap_or_default())))
+    }
+}
+
+/// `[name, value]`, a header line of a record's (a `_geist` field): both text, or none.
+struct Line(String, String);
+
+impl FromAny for Line {
+    fn from_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Option<Self>, A::Error> {
+        let name = seq.next_element::<Loose<String>>()?.and_then(|Loose(name)| name);
+        let value = seq.next_element::<Loose<String>>()?.and_then(|Loose(value)| value);
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(name.zip(value).map(|(name, value)| Line(name, value)))
+    }
+}
+
+loose_object! {
+    struct PostData { encoding_ours: String = "_encoding", encoding: String = "encoding", text: String = "text", params: Vec<Param> = "params" }
+}
+
+loose_object! {
+    struct Request { method: String = "method", url: String = "url", version: String = "httpVersion", headers: Vec<Pair> = "headers", post: PostData = "postData" }
+}
+
+loose_object! {
+    struct Content { text: String = "text", encoding: String = "encoding" }
+}
+
+loose_object! {
+    struct Response { version: String = "httpVersion", status: u64 = "status", headers: Vec<Pair> = "headers", content: Content = "content", error: String = "_error" }
+}
+
+loose_object! {
+    struct TimingsSaid {
+        blocked: f64 = "blocked", dns: f64 = "dns", connect: f64 = "connect", ssl: f64 = "ssl",
+        send: f64 = "send", wait: f64 = "wait", receive: f64 = "receive",
+    }
+}
+
+loose_object! {
+    struct AsReceived { text: String = "text" }
+}
+
+loose_object! {
+    struct MarksSaid { bookmark: bool = "bookmark", highlight: String = "highlight", strike: bool = "strike" }
+}
+
+loose_object! {
+    /// `_geist`: what only this program writes.
+    struct Ours {
+        proto: String = "proto",
+        req_headers_normalised: bool = "req_headers_normalised",
+        notes: Vec<String> = "notes",
+        rules: Vec<String> = "rules",
+        identity: String = "identity",
+        body_as_received: AsReceived = "body_as_received",
+        request_trailers: Vec<Line> = "request_trailers",
+        response_trailers: Vec<Line> = "response_trailers",
+        ms: f64 = "ms",
+        error: String = "error",
+        outcome: String = "outcome",
+        marks: MarksSaid = "marks",
+    }
+}
+
+loose_object! {
+    /// One entry of `log.entries`, as far as the import uses it.
+    struct Entry {
+        request: Request = "request",
+        response: Response = "response",
+        ours: Ours = "_geist",
+        started: String = "startedDateTime",
+        timings: TimingsSaid = "timings",
+        server_ip: String = "serverIPAddress",
+        time: f64 = "time",
+    }
+}
+
+loose_object! {
+    struct Creator { name: String = "name", version: String = "version" }
 }
 
 /// A HAR's header list as a record's: names and values as text.
-fn headers_of(list: &Value) -> Vec<Header> {
-    list.as_array().into_iter().flatten().filter_map(|pair| Some(Header::new(str_of(pair, "name")?, str_of(pair, "value").unwrap_or_default().as_bytes()))).collect()
+fn headers_of(list: &[Pair]) -> Vec<Header> {
+    list.iter().filter_map(|pair| Some(Header::new(pair.name.as_deref()?, pair.value.as_deref().unwrap_or_default().as_bytes()))).collect()
 }
 
-/// A record's header list (`[[name, value], …]`) out of a `_geist` field.
-fn lines_of(list: &Value) -> Vec<Header> {
-    list.as_array().into_iter().flatten().filter_map(|pair| Some(Header::new(pair.get(0)?.as_str()?, pair.get(1)?.as_str()?.as_bytes()))).collect()
+/// A record's header list out of a `_geist` field.
+fn lines_of(list: &[Line]) -> Vec<Header> {
+    list.iter().map(|Line(name, value)| Header::new(name, value.as_bytes())).collect()
 }
 
 /// A body given as text, base64 when `base64`: its bytes, or why they are not taken.
@@ -569,32 +865,60 @@ fn body_of(text: &str, base64: bool, cap: u64, what: &str) -> Result<Vec<u8>, St
     }
 }
 
-/// Milliseconds of a HAR's timing: `None` for -1 (or what is no number).
-fn ms(timings: &Value, key: &str) -> Option<f64> {
-    timings.get(key).and_then(Value::as_f64).filter(|ms| *ms >= 0.0 && ms.is_finite())
+/// The longest a timing or an exchange may take in milliseconds (about 11½ days): a
+/// file that says more is not believed, and the timing is taken as not known.
+const MAX_MS: f64 = 1e9;
+
+/// Milliseconds of a HAR's timing: `None` for -1 (or what is no number), and for what is
+/// beyond [`MAX_MS`], which `out_of_range` then names.
+fn ms(said: Option<f64>, what: &str, out_of_range: &mut Vec<String>) -> Option<f64> {
+    let said = said.filter(|ms| *ms >= 0.0 && !ms.is_nan())?;
+    if said.is_finite() && said < MAX_MS {
+        return Some(said);
+    }
+    out_of_range.push(format!("{what} {said}"));
+    None
+}
+
+/// Whether a time an entry says it began at is one a request can have been made at; a
+/// time outside these years (the last second of the year 9999, say) is not taken.
+fn believable(at: OffsetDateTime) -> bool {
+    (1970..9999).contains(&at.year())
 }
 
 /// One entry into the session; the new exchange's number and its marks.
-fn import_entry(session: &Arc<Session>, now: &Mutex<OffsetDateTime>, entry: &Value, creator: &str, limits: &ImportLimits) -> Result<(u64, Option<crate::marks::Mark>), String> {
-    let request = entry.get("request").filter(|request| request.is_object()).ok_or("it has no request")?;
-    let method = str_of(request, "method").map(str::trim).filter(|method| !method.is_empty() && method.len() <= 64 && method.bytes().all(|b| b.is_ascii_graphic())).ok_or("its request has no method")?;
-    let url = str_of(request, "url").map(|url| url.split('#').next().unwrap_or_default().trim()).filter(|url| !url.is_empty()).ok_or("its request has no URL")?;
-    let response = entry.get("response").cloned().unwrap_or(Value::Null);
-    let ours = entry.get("_geist").filter(|ours| ours.is_object()).cloned().unwrap_or(Value::Null);
-    let version = [str_of(request, "httpVersion"), str_of(&response, "httpVersion"), str_of(&ours, "proto")].into_iter().flatten().find_map(record_version).unwrap_or("HTTP/1.1");
-    let started = str_of(entry, "startedDateTime").and_then(parse_time).unwrap_or_else(OffsetDateTime::now_utc).to_offset(crate::session::local_offset());
+fn import_entry(session: &Arc<Session>, now: &Mutex<OffsetDateTime>, entry: &Entry, creator: &str, limits: &ImportLimits) -> Result<(u64, Option<crate::marks::Mark>), String> {
+    let request = entry.request.as_ref().ok_or("it has no request")?;
+    let method = request.method.as_deref().map(str::trim).filter(|method| !method.is_empty() && method.len() <= 64 && method.bytes().all(|b| b.is_ascii_graphic())).ok_or("its request has no method")?;
+    let url = request.url.as_deref().map(|url| url.split('#').next().unwrap_or_default().trim()).filter(|url| !url.is_empty()).ok_or("its request has no URL")?;
+    let (no_response, no_ours) = (Response::default(), Ours::default());
+    let response = entry.response.as_ref().unwrap_or(&no_response);
+    let ours = entry.ours.as_ref().unwrap_or(&no_ours);
+    let version = [request.version.as_deref(), response.version.as_deref(), ours.proto.as_deref()].into_iter().flatten().find_map(record_version).unwrap_or("HTTP/1.1");
+    // When it began, as the file says it, as long as that is a time a request can have
+    // been made at; else when it is imported.
+    let said_start = entry.started.as_deref().and_then(parse_time);
+    let local = crate::session::local_offset();
+    let believed = said_start.filter(|at| believable(*at)).and_then(|at| at.checked_to_offset(local));
+    let started = believed.unwrap_or_else(|| OffsetDateTime::now_utc().checked_to_offset(local).unwrap_or_else(OffsetDateTime::now_utc));
     let set_now = |at: OffsetDateTime| *now.lock().unwrap_or_else(|e| e.into_inner()) = at;
-    let timings_said = entry.get("timings").cloned().unwrap_or(Value::Null);
+    let mut out_of_range = Vec::new();
+    let no_timings = TimingsSaid::default();
+    let said = entry.timings.as_ref().unwrap_or(&no_timings);
     let given = Timings {
-        blocked: ms(&timings_said, "blocked"),
-        dns: ms(&timings_said, "dns"),
-        connect: ms(&timings_said, "connect"),
-        tls: ms(&timings_said, "ssl"),
-        send: ms(&timings_said, "send"),
-        wait: ms(&timings_said, "wait"),
-        receive: ms(&timings_said, "receive"),
+        blocked: ms(said.blocked, "blocked", &mut out_of_range),
+        dns: ms(said.dns, "dns", &mut out_of_range),
+        connect: ms(said.connect, "connect", &mut out_of_range),
+        tls: ms(said.ssl, "ssl", &mut out_of_range),
+        send: ms(said.send, "send", &mut out_of_range),
+        wait: ms(said.wait, "wait", &mut out_of_range),
+        receive: ms(said.receive, "receive", &mut out_of_range),
     };
-    let after = |parts: &[Option<f64>]| started + time::Duration::seconds_f64(parts.iter().map(|ms| ms.unwrap_or(0.0)).sum::<f64>() / 1000.0);
+    // `started` and less than seven times MAX_MS after it: never out of range.
+    let after = |parts: &[Option<f64>]| {
+        let ms = parts.iter().map(|ms| ms.unwrap_or(0.0)).sum::<f64>();
+        time::Duration::checked_seconds_f64(ms / 1000.0).and_then(|later| started.checked_add(later)).unwrap_or(started)
+    };
 
     let meta = ExchangeMeta {
         client: "imported".to_string(),
@@ -603,8 +927,8 @@ fn import_entry(session: &Arc<Session>, now: &Mutex<OffsetDateTime>, entry: &Val
         url: url.to_string(),
         proto: version.to_string(),
         upstream: format!("imported: {creator}"),
-        req_headers: headers_of(&request["headers"]),
-        req_headers_normalised: ours["req_headers_normalised"] == true,
+        req_headers: headers_of(request.headers.as_deref().unwrap_or_default()),
+        req_headers_normalised: ours.req_headers_normalised == Some(true),
         req_head_raw: None,
         conn: None,
         stream: None,
@@ -613,23 +937,27 @@ fn import_entry(session: &Arc<Session>, now: &Mutex<OffsetDateTime>, entry: &Val
     let mut record = session.begin_repeat(meta, None).map_err(|e| e.to_string())?;
     let seq = record.seq();
     record.note(&format!("imported from a HAR file written by {creator}: what is recorded is what the file says; no connection was made, and none is on record"));
-    for note in ours["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).take(1000) {
+    if let (Some(text), None) = (entry.started.as_deref().filter(|_| said_start.is_some()), believed) {
+        let text: String = text.chars().filter(|c| !c.is_control()).take(64).collect();
+        record.note(&format!("the file says it began at {text}, which is no time a request was made at: the time it was imported is recorded in its place"));
+    }
+    for note in ours.notes.iter().flatten().take(1000) {
         record.note(note);
     }
-    let rules: Vec<String> = ours["rules"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|id| id.len() <= 64).map(str::to_string).collect();
+    let rules: Vec<String> = ours.rules.iter().flatten().filter(|id| id.len() <= 64).cloned().collect();
     record.rules(&rules);
-    if let Some(identity) = str_of(&ours, "identity") {
+    if let Some(identity) = &ours.identity {
         record.identity(identity);
     }
     record.set_timings(given);
 
     // The request body: `postData`, its `text` as text or base64; a form given only as
     // `params` is written as a form.
-    if let Some(post) = request.get("postData").filter(|post| post.is_object()) {
-        let base64 = [str_of(post, "_encoding"), str_of(post, "encoding")].into_iter().flatten().any(|said| said.eq_ignore_ascii_case("base64"));
-        let text = match str_of(post, "text") {
-            Some(text) => text.to_string(),
-            None => post["params"].as_array().into_iter().flatten().map(|p| format!("{}={}", str_of(p, "name").unwrap_or_default(), str_of(p, "value").unwrap_or_default())).collect::<Vec<_>>().join("&"),
+    if let Some(post) = &request.post {
+        let base64 = [post.encoding_ours.as_deref(), post.encoding.as_deref()].into_iter().flatten().any(|said| said.eq_ignore_ascii_case("base64"));
+        let text = match &post.text {
+            Some(text) => text.clone(),
+            None => post.params.iter().flatten().map(|Param(p)| format!("{}={}", p.name.as_deref().unwrap_or_default(), p.value.as_deref().unwrap_or_default())).collect::<Vec<_>>().join("&"),
         };
         match body_of(&text, base64, limits.max_body, "request body") {
             Ok(body) => {
@@ -641,24 +969,25 @@ fn import_entry(session: &Arc<Session>, now: &Mutex<OffsetDateTime>, entry: &Val
     record.upstream_called();
     record.request_sent();
 
-    let status = response.get("status").and_then(Value::as_u64).filter(|status| (100..=999).contains(status)).map(|status| status as u16);
-    if let Some(addr) = str_of(entry, "serverIPAddress").and_then(|ip| ip.trim_matches(['[', ']']).parse::<IpAddr>().ok()) {
+    let status = response.status.filter(|status| (100..=999).contains(status)).map(|status| status as u16);
+    if let Some(addr) = entry.server_ip.as_deref().and_then(|ip| ip.trim_matches(['[', ']']).parse::<IpAddr>().ok()) {
         let port = crate::tls::url_target(url, if url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:")) { "https" } else { "http" }).map_or(80, |(_, port)| port);
         record.remote_addr(SocketAddr::new(addr, port));
     }
     if let Some(status) = status {
         set_now(after(&[given.blocked, given.dns, given.connect, given.send, given.wait]));
-        let res_headers = headers_of(&response["headers"]);
+        let res_headers = headers_of(response.headers.as_deref().unwrap_or_default());
         let coding = header_text(&res_headers, "content-encoding").filter(|coding| !coding.trim().is_empty() && !coding.trim().eq_ignore_ascii_case("identity"));
         record.response_head(status, res_headers);
-        let content = &response["content"];
+        let no_content = Content::default();
+        let content = response.content.as_ref().unwrap_or(&no_content);
         // The body as it came over the wire, where the file has it (this program's own);
         // else what `content` has.
-        let as_received = ours.get("body_as_received").and_then(|body| str_of(body, "text"));
-        let body = match (as_received, str_of(content, "text")) {
+        let as_received = ours.body_as_received.as_ref().and_then(|body| body.text.as_deref());
+        let body = match (as_received, content.text.as_deref()) {
             (Some(raw), _) => Some(body_of(raw, true, limits.max_body, "response body")),
             (None, Some(text)) => {
-                let base64 = str_of(content, "encoding").is_some_and(|said| said.eq_ignore_ascii_case("base64"));
+                let base64 = content.encoding.as_deref().is_some_and(|said| said.eq_ignore_ascii_case("base64"));
                 if let Some(coding) = coding.as_deref().filter(|_| !text.is_empty()) {
                     record.note(&format!(
                         "the response's headers say content-encoding {coding}; the HAR file has the body decoded, as browsers save it, and that is what is recorded: the body is not under that coding"
@@ -675,14 +1004,17 @@ fn import_entry(session: &Arc<Session>, now: &Mutex<OffsetDateTime>, entry: &Val
             Some(Err(why)) => record.note(&why),
             None => {}
         }
-        record.request_trailers(lines_of(&ours["request_trailers"]));
-        record.response_trailers(lines_of(&ours["response_trailers"]));
+        record.request_trailers(lines_of(ours.request_trailers.as_deref().unwrap_or_default()));
+        record.response_trailers(lines_of(ours.response_trailers.as_deref().unwrap_or_default()));
         record.response_done();
     }
-    let total = [ours.get("ms"), entry.get("time")].into_iter().flatten().find_map(Value::as_f64).filter(|ms| *ms >= 0.0 && ms.is_finite());
-    set_now(started + time::Duration::seconds_f64(total.unwrap_or(0.0) / 1000.0));
-    let error = str_of(&ours, "error").or(str_of(&response, "_error")).filter(|error| !error.is_empty()).map(str::to_string);
-    let outcome = match (str_of(&ours, "outcome"), status, error) {
+    let total = ms(ours.ms.or(entry.time), "time", &mut out_of_range);
+    if !out_of_range.is_empty() {
+        record.note(&format!("the file says {} ms: more than {MAX_MS} ms, which is not believed and taken as not known", out_of_range.join(" ms, ")));
+    }
+    set_now(after(&[total]));
+    let error = ours.error.as_deref().or(response.error.as_deref()).filter(|error| !error.is_empty()).map(str::to_string);
+    let outcome = match (ours.outcome.as_deref(), status, error) {
         (Some("complete"), ..) => Outcome::Complete,
         (Some("incomplete" | crate::session::IN_FLIGHT), ..) => Outcome::Incomplete,
         (Some("failed"), _, error) => Outcome::Failed(error.unwrap_or_else(|| "failed".to_string())),
@@ -691,54 +1023,333 @@ fn import_entry(session: &Arc<Session>, now: &Mutex<OffsetDateTime>, entry: &Val
         (_, Some(_), None) => Outcome::Complete,
     };
     let _ = record.finish(outcome);
-    let mark = ours.get("marks").map(|said| crate::marks::Mark {
-        bookmark: said["bookmark"] == true,
-        highlight: str_of(said, "highlight").filter(|colour| crate::marks::COLOURS.contains(colour)).map(str::to_string),
-        strike: said["strike"] == true,
+    let mark = ours.marks.as_ref().map(|said| crate::marks::Mark {
+        bookmark: said.bookmark == Some(true),
+        highlight: said.highlight.clone().filter(|colour| crate::marks::COLOURS.contains(&colour.as_str())),
+        strike: said.strike == Some(true),
     });
     Ok((seq, mark.filter(|mark| !mark.is_empty())))
+}
+
+/// What is done with the entries of `log.entries` as the file is read.
+trait OnEntries {
+    fn entries<'de, A: SeqAccess<'de>>(&mut self, seq: A, found: &mut Found) -> Result<(), A::Error>;
+}
+
+/// What a pass over the file found of its shape.
+#[derive(Default)]
+struct Found {
+    /// `log` objects, and `log.entries` lists.
+    logs: usize,
+    lists: usize,
+    /// Who wrote the file (`log.creator`).
+    creator: Option<Creator>,
+    /// Why the pass was broken off, when it was for a reason of its own (not the JSON's).
+    refused: Option<String>,
+}
+
+/// Counts the entries, and breaks off past `most`.
+struct Count {
+    entries: usize,
+    most: usize,
+}
+
+impl OnEntries for Count {
+    fn entries<'de, A: SeqAccess<'de>>(&mut self, mut seq: A, found: &mut Found) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            self.entries += 1;
+            if self.entries > self.most {
+                found.refused = Some(format!("it has more than {} entries, the most that is read from one file", self.most));
+                return Err(de::Error::custom("too many entries"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Takes each entry as it is read: `take` is given its index and the entry.
+struct Take<F: FnMut(usize, Option<Entry>)> {
+    taken: usize,
+    most: usize,
+    take: F,
+}
+
+impl<F: FnMut(usize, Option<Entry>)> OnEntries for Take<F> {
+    fn entries<'de, A: SeqAccess<'de>>(&mut self, mut seq: A, found: &mut Found) -> Result<(), A::Error> {
+        while let Some(Loose(entry)) = seq.next_element::<Loose<Entry>>()? {
+            if self.taken >= self.most {
+                found.refused = Some(format!("it has more than {} entries, the most that is read from one file", self.most));
+                return Err(de::Error::custom("too many entries"));
+            }
+            (self.take)(self.taken, entry);
+            self.taken += 1;
+        }
+        Ok(())
+    }
+}
+
+/// The top of the file, `{"log": {…}}`; whatever else is in it is passed over.
+struct Top<'a, W> {
+    on: &'a mut W,
+    found: &'a mut Found,
+}
+
+/// A value of the file's that is passed over, whatever it is.
+macro_rules! passed_over {
+    ($value:ty) => {
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<$value, E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<$value, E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<$value, E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<$value, E> {
+            Ok(())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<$value, E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<$value, E> {
+            Ok(())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<$value, E> {
+            Ok(())
+        }
+    };
+}
+
+impl<'de, W: OnEntries> DeserializeSeed<'de> for Top<'_, W> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, W: OnEntries> Visitor<'de> for Top<'_, W> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a HAR file")
+    }
+    passed_over!(());
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "log" {
+                map.next_value_seed(Log { on: &mut *self.on, found: &mut *self.found })?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `log`: who wrote the file, and its entries.
+struct Log<'a, W> {
+    on: &'a mut W,
+    found: &'a mut Found,
+}
+
+impl<'de, W: OnEntries> DeserializeSeed<'de> for Log<'_, W> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, W: OnEntries> Visitor<'de> for Log<'_, W> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a HAR log")
+    }
+    passed_over!(());
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        self.found.logs += 1;
+        if self.found.logs > 1 {
+            self.found.refused = Some("not a HAR file: it has more than one \"log\"".to_string());
+            return Err(de::Error::custom("two logs"));
+        }
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "creator" => self.found.creator = map.next_value::<Loose<Creator>>()?.0,
+                "entries" => map.next_value_seed(Entries { on: &mut *self.on, found: &mut *self.found })?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `log.entries`.
+struct Entries<'a, W> {
+    on: &'a mut W,
+    found: &'a mut Found,
+}
+
+impl<'de, W: OnEntries> DeserializeSeed<'de> for Entries<'_, W> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, W: OnEntries> Visitor<'de> for Entries<'_, W> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a list of entries")
+    }
+    passed_over!(());
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        self.found.lists += 1;
+        if self.found.lists > 1 {
+            self.found.refused = Some("not a HAR file: its log has more than one \"entries\" list".to_string());
+            return Err(de::Error::custom("two lists"));
+        }
+        self.on.entries(seq, self.found)
+    }
+}
+
+/// A file read to no more than `most` bytes; how many were read.
+struct Bounded<R> {
+    inner: R,
+    read: u64,
+    most: u64,
+}
+
+impl<R: Read> Read for Bounded<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // One byte past the bound is read, to know that there is more.
+        let room = usize::try_from((self.most + 1).saturating_sub(self.read)).unwrap_or(usize::MAX);
+        let len = buf.len().min(room);
+        let n = self.inner.read(&mut buf[..len])?;
+        self.read += n as u64;
+        if self.read > self.most {
+            return Err(io::Error::other(format!("it grew past {} bytes while it was read", self.most)));
+        }
+        Ok(n)
+    }
+}
+
+/// One pass over the HAR file `file`: what `on` is given of its entries, and what was
+/// found of its shape. An error says why it is not a HAR file, or could not be read.
+fn pass<W: OnEntries>(file: &Path, limits: &ImportLimits, on: &mut W) -> Result<Found, String> {
+    let opened = crate::files::open_regular(file).map_err(|e| e.to_string())?;
+    let mut reader = Bounded { inner: io::BufReader::with_capacity(64 * 1024, opened), read: 0, most: limits.max_file };
+    let mut found = Found::default();
+    let mut de = serde_json::Deserializer::from_reader(&mut reader);
+    let read = Top { on, found: &mut found }.deserialize(&mut de).and_then(|()| de.end());
+    if let Some(refused) = found.refused.take() {
+        return Err(refused);
+    }
+    if reader.read > limits.max_file {
+        return Err(format!("it grew past {} bytes while it was read", limits.max_file));
+    }
+    read.map_err(|e| if e.is_io() { e.to_string() } else { format!("not JSON: {e}") })?;
+    if found.logs == 0 {
+        return Err("not a HAR file: there is no \"log\" object".to_string());
+    }
+    if found.lists == 0 {
+        return Err("not a HAR file: its log has no \"entries\" list".to_string());
+    }
+    Ok(found)
+}
+
+/// A session being made by an import: taken away again, whole, while `armed` — from the
+/// moment the session is made until the import has got to its end — also when it is
+/// broken off by a panic. Declared before the session, it is dropped after it: the
+/// session's writer is done with the directory when it is taken away.
+struct Making<'a> {
+    dir: &'a Path,
+    /// The directory was there (empty) before: only what is in it goes.
+    existed: bool,
+    armed: bool,
+}
+
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self.existed {
+            // Not followed when it is a link: the link goes.
+            let _ = std::fs::remove_dir_all(self.dir);
+            return;
+        }
+        for entry in std::fs::read_dir(self.dir).into_iter().flatten().flatten() {
+            let _ = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
+                _ => std::fs::remove_file(entry.path()),
+            };
+        }
+    }
 }
 
 /// Reads the HAR file `file` into a new session in `dir`, which must not hold anything yet.
 /// What is wrong with the file as a whole (too large, not a HAR, too many entries) is an
 /// error before anything is made; an entry that cannot be taken is skipped and said in
-/// [`Imported::skipped`].
+/// [`Imported::skipped`]. An import that fails after all (the file changed between the two
+/// passes, the disk is full) leaves nothing of the session behind.
+///
+/// The file is read as it is parsed, never whole into memory: one entry at a time, and only
+/// the fields the import uses.
 pub fn import(file: &Path, dir: &Path, limits: &ImportLimits) -> io::Result<Imported> {
     let named = |why: String| invalid(format!("{}: {why}", file.display()));
     let size = crate::files::open_regular(file).and_then(|f| f.metadata()).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.display())))?.len();
     if size > limits.max_file {
         return Err(named(format!("it is {size} bytes, more than {}, the most a HAR file is read to", limits.max_file)));
     }
-    let mut bytes = Vec::with_capacity(size as usize);
-    crate::files::open_regular(file)?.take(limits.max_file + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limits.max_file {
-        return Err(named(format!("it grew past {} bytes while it was read", limits.max_file)));
-    }
-    let har: Value = serde_json::from_slice(&bytes).map_err(|e| named(format!("not JSON: {e}")))?;
-    drop(bytes);
-    let log = har.get("log").filter(|log| log.is_object()).ok_or_else(|| named("not a HAR file: there is no \"log\" object".to_string()))?;
-    let entries = log.get("entries").and_then(Value::as_array).ok_or_else(|| named("not a HAR file: its log has no \"entries\" list".to_string()))?;
-    if entries.len() > limits.max_entries {
-        return Err(named(format!("it has {} entries, more than {}, the most that is read from one file", entries.len(), limits.max_entries)));
-    }
-    let short = |text: &str| text.chars().filter(|c| !c.is_control()).take(80).collect::<String>();
-    let (name, version) = (short(str_of(&log["creator"], "name").unwrap_or("an unknown program")), short(str_of(&log["creator"], "version").unwrap_or("")));
+    // First what the file is, before anything is made.
+    let found = pass(file, limits, &mut Count { entries: 0, most: limits.max_entries }).map_err(named)?;
+    let short = |text: Option<&str>, otherwise: &str| text.unwrap_or(otherwise).chars().filter(|c| !c.is_control()).take(80).collect::<String>();
+    let said = found.creator.unwrap_or_default();
+    let (name, version) = (short(said.name.as_deref(), "an unknown program"), short(said.version.as_deref(), ""));
     let creator = if version.is_empty() { name.clone() } else { format!("{name} {version}") };
 
+    // Armed once the session is made: a directory that is refused (it holds something) is
+    // never touched.
+    let mut making = Making { dir, existed: dir.exists(), armed: false };
     let now = Arc::new(Mutex::new(OffsetDateTime::now_utc().to_offset(crate::session::local_offset())));
     let clock = now.clone();
     let session = Session::create_with_clock(dir, Box::new(move || *clock.lock().unwrap_or_else(|e| e.into_inner())))?;
+    making.armed = true;
     let (mut count, mut skipped, mut marks) = (0, Vec::new(), Vec::new());
-    for (n, entry) in entries.iter().enumerate() {
-        match import_entry(&session, &now, entry, &creator, limits) {
-            Ok((seq, mark)) => {
-                count += 1;
-                marks.extend(mark.map(|mark| (seq, mark)));
+    let mut take = Take {
+        taken: 0,
+        most: limits.max_entries,
+        take: |n: usize, entry: Option<Entry>| {
+            let imported = match &entry {
+                Some(entry) => import_entry(&session, &now, entry, &creator, limits),
+                None => Err("it has no request".to_string()),
+            };
+            match imported {
+                Ok((seq, mark)) => {
+                    count += 1;
+                    marks.extend(mark.map(|mark| (seq, mark)));
+                }
+                Err(why) => skipped.push(format!("entry {n}: {why}")),
             }
-            Err(why) => skipped.push(format!("entry {n}: {why}")),
-        }
-    }
+        },
+    };
+    let read = pass(file, limits, &mut take);
+    drop(take);
     drop(session);
+    read.map_err(named)?;
     if !marks.is_empty() {
         crate::marks::update(dir, |all| all.entries.extend(marks))?;
     }
@@ -751,5 +1362,48 @@ pub fn import(file: &Path, dir: &Path, limits: &ImportLimits) -> io::Result<Impo
     let mut text = serde_json::to_vec_pretty(&said).map_err(crate::session::json_error)?;
     text.push(b'\n');
     crate::session::private_file(&dir.join(IMPORTED_FILE))?.write_all(&text)?;
+    making.armed = false;
     Ok(Imported { dir: dir.to_path_buf(), entries: count, skipped })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session an import was making is taken away when the import does not get to its
+    /// end (an error, a panic): whole when the import made its directory, its contents
+    /// alone when the directory was there (empty) before. One that got to its end, or a
+    /// directory the import never made a session in, stays.
+    #[test]
+    fn an_import_that_does_not_end_leaves_nothing_of_its_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fill = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("raw")).unwrap();
+            std::fs::write(dir.join("index.jsonl"), b"{}\n").unwrap();
+            std::fs::write(dir.join("raw/000001.res"), b"x").unwrap();
+        };
+        let made = tmp.path().join("made");
+        fill(&made);
+        drop(Making { dir: &made, existed: false, armed: true });
+        assert!(!made.exists());
+
+        let given = tmp.path().join("given");
+        fill(&given);
+        drop(Making { dir: &given, existed: true, armed: true });
+        assert!(given.is_dir() && std::fs::read_dir(&given).unwrap().next().is_none());
+
+        // A panic on the way is the same.
+        let panicked = tmp.path().join("panicked");
+        fill(&panicked);
+        let unwound = std::panic::catch_unwind(|| {
+            let _making = Making { dir: &panicked, existed: false, armed: true };
+            panic!("an import that fails");
+        });
+        assert!(unwound.is_err() && !panicked.exists());
+
+        let done = tmp.path().join("done");
+        fill(&done);
+        drop(Making { dir: &done, existed: false, armed: false });
+        assert!(done.join("raw/000001.res").is_file());
+    }
 }

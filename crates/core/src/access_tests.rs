@@ -148,3 +148,36 @@ async fn a_client_not_allowed_learns_nothing() {
     assert_eq!(connections.load(Ordering::SeqCst), 6);
     running.stop().await;
 }
+
+/// A reverse proxy whose target is on this machine reaches that target for a client from
+/// the network — the operator chose it — and only it: a request a Map Remote rule sends
+/// elsewhere on this machine is judged as every network client's is, and refused. A client
+/// on this machine is taken there, as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reverse_proxy_reaches_its_own_local_target_and_no_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (target, _) = site().await;
+    let (other, others) = site().await;
+    let mut cfg = config(tmp.path());
+    cfg.reverse = vec![Reverse::parse(&format!("127.0.0.1:0=http://{target}")).unwrap()];
+    let rules = tmp.path().join("rules.json");
+    std::fs::write(&rules, serde_json::json!({"version": 1, "map_remote": [{"match": {"path": "/elsewhere"}, "to": format!("http://{other}")}]}).to_string()).unwrap();
+    cfg.rules = Some(rules);
+    let running = Proxy::start(cfg).await.unwrap();
+    let shared = running.shared.clone();
+    let reverse = running.reverse_addrs()[0];
+    let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+
+    *shared.seen_as.lock().unwrap() = Some(ip("192.0.2.9"));
+    let answer = what_comes_back(reverse, get("/r").as_bytes()).await;
+    assert!(answer.starts_with(b"HTTP/1.1 200 OK"), "its own target: {}", String::from_utf8_lossy(&answer));
+    let answer = what_comes_back(reverse, get("/elsewhere").as_bytes()).await;
+    assert!(!answer.starts_with(b"HTTP/1.1 200"), "a rule took a client from the network to another service of this machine: {}", String::from_utf8_lossy(&answer));
+    assert_eq!(others.load(Ordering::SeqCst), 0, "the other service was reached");
+
+    *shared.seen_as.lock().unwrap() = None;
+    let answer = what_comes_back(reverse, get("/elsewhere").as_bytes()).await;
+    assert!(answer.starts_with(b"HTTP/1.1 200 OK"), "a client on this machine: {}", String::from_utf8_lossy(&answer));
+    assert_eq!(others.load(Ordering::SeqCst), 1);
+    running.stop().await;
+}

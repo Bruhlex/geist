@@ -18,6 +18,7 @@ use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr};
 use tokio::net::UdpSocket;
 
+
 /// A peer profile, read back from its text as a WireGuard app reads it.
 #[derive(Clone)]
 pub struct Profile {
@@ -266,7 +267,7 @@ use std::task::{Context, Poll};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
-use smoltcp::wire::{HardwareAddress, IpCidr};
+use smoltcp::wire::{HardwareAddress, IpCidr, IpEndpoint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 
@@ -540,8 +541,35 @@ impl quinn::AsyncUdpSocket for PhoneUdp {
     }
 }
 
+/// Whether `packet` is a bare ACK that repeats the last one to a socket of the phone's
+/// whose own FIN is all it has outstanding: kept from it. A device's TCP sends a FIN it
+/// lost again; `smoltcp` (0.14) does not once three such repeats have made it begin a fast
+/// retransmit, which with nothing but the FIN outstanding sends nothing and stops the
+/// retransmission timer. The proxy's stack keeps the same repeats from itself
+/// (`geist_core::wg::tcp`); the phone, which stands in for a device, does here.
+fn repeats_an_ack_before_a_fin(inner: &PhoneInner, packet: &[u8], last_acks: &mut std::collections::HashMap<SocketHandle, u32>) -> bool {
+    let Ok(ip) = Ipv4Packet::new_checked(packet) else { return false };
+    let Ok(tcp) = smoltcp::wire::TcpPacket::new_checked(ip.payload()) else { return false };
+    if !tcp.ack() || tcp.syn() || tcp.fin() || tcp.rst() || !tcp.payload().is_empty() {
+        return false;
+    }
+    let from = IpEndpoint::new(IpAddress::Ipv4(ip.src_addr()), tcp.src_port());
+    let found = inner.sockets.iter().find_map(|(handle, socket)| match socket {
+        smoltcp::socket::Socket::Tcp(socket) if socket.local_endpoint().is_some_and(|local| local.port == tcp.dst_port()) && socket.remote_endpoint() == Some(from) => Some((handle, socket)),
+        _ => None,
+    });
+    let Some((handle, socket)) = found else { return false };
+    if !matches!(socket.state(), tcp::State::FinWait1 | tcp::State::Closing | tcp::State::LastAck) || socket.send_queue() > 0 {
+        last_acks.remove(&handle);
+        return false;
+    }
+    let ack = tcp.ack_number().0 as u32;
+    last_acks.insert(handle, ack) == Some(ack)
+}
+
 async fn drive(mut link: Link, net: Arc<PhoneNet>, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
     let mut buf = vec![0u8; 65535];
+    let mut last_acks = std::collections::HashMap::new();
     loop {
         let (out, delay) = {
             let mut inner = net.lock();
@@ -576,7 +604,11 @@ async fn drive(mut link: Link, net: Arc<PhoneNet>, mut cmds: mpsc::UnboundedRece
                 if let Some(fin) = fin_of(&packet) {
                     net.fins.lock().unwrap().push(fin);
                 }
-                net.lock().device.rx.push_back(packet);
+                let mut inner = net.lock();
+                if repeats_an_ack_before_a_fin(&inner, &packet, &mut last_acks) {
+                    continue;
+                }
+                inner.device.rx.push_back(packet);
             } else if let Some(socket) = udp_port_of(&packet).and_then(|port| net.udp.lock().unwrap().get(&port).cloned()) {
                 let _ = socket.send(packet);
             } else {

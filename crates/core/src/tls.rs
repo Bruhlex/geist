@@ -270,9 +270,13 @@ pub(crate) fn is_localhost_name(host: &str) -> bool {
 
 /// Which HTTP versions each site speaks, for the life of the proxy: what the probe was
 /// answered, asked once per `host:port` (connections that arrive while the answer is on its
-/// way wait for it), and what sites chose for the hellos of mirrored clients.
+/// way wait for it), and what sites chose for the hellos of mirrored clients. All of it is
+/// forgotten when the `dns` rules change: under other rules a name may be another site.
 #[derive(Default)]
 pub(crate) struct AlpnCache {
+    /// Whose rules what is known was learned under, and their generation then.
+    resolver: Arc<crate::spoof::Resolver>,
+    generation: std::sync::atomic::AtomicU64,
     sites: Mutex<HashMap<String, Arc<OnceCell<Vec<String>>>>>,
     /// The version a site chose when a mirrored client's hello offered it an ALPN list, by
     /// site and that list (the names joined by commas): the last choice seen.
@@ -283,6 +287,21 @@ pub(crate) struct AlpnCache {
 const MAX_CHOSEN: usize = 4096;
 
 impl AlpnCache {
+    /// A cache of what is learned under the `dns` rules of `resolver`.
+    pub fn new(resolver: Arc<crate::spoof::Resolver>) -> AlpnCache {
+        let generation = std::sync::atomic::AtomicU64::new(resolver.generation());
+        AlpnCache { resolver, generation, ..AlpnCache::default() }
+    }
+
+    /// Forgets everything when the rules changed since it was learned.
+    fn current(&self) {
+        let now = self.resolver.generation();
+        if self.generation.swap(now, std::sync::atomic::Ordering::SeqCst) != now {
+            self.sites.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.chosen.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
     /// A site as this cache knows it: `host:port`, or, when a client chose the address `at`
     /// for it, `host@at:port` (the answer is then that address's, and kept apart).
     pub fn site(host: &str, at: &str, port: u16) -> String {
@@ -297,6 +316,7 @@ impl AlpnCache {
     /// `at` is where to connect: `host` itself, or the address a client chose for it.
     #[allow(clippy::too_many_arguments)]
     pub async fn get(&self, resolver: &crate::spoof::Resolver, host: &str, at: &str, port: u16, via: Option<&str>, allow_local: bool, timeout: Duration) -> io::Result<Vec<String>> {
+        self.current();
         let cell = {
             let mut sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
             sites.entry(AlpnCache::site(host, at, port)).or_default().clone()
@@ -313,6 +333,7 @@ impl AlpnCache {
     /// `site` (see [`AlpnCache::site`]) answered a mirrored hello that offered `offered` in
     /// `version`.
     pub fn chose(&self, site: &str, offered: &str, version: crate::upstream::HttpVersion) {
+        self.current();
         let mut chosen = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
         if chosen.len() >= MAX_CHOSEN {
             chosen.clear();
@@ -322,6 +343,7 @@ impl AlpnCache {
 
     /// The version `site` chose the last time a mirrored hello offered it `offered`.
     pub fn chosen(&self, site: &str, offered: &str) -> Option<crate::upstream::HttpVersion> {
+        self.current();
         self.chosen.lock().unwrap_or_else(|e| e.into_inner()).get(&(site.to_string(), offered.to_string())).copied()
     }
 }
@@ -764,7 +786,7 @@ async fn tunnel<IO: Io>(io: IO, host: &str, port: u16, reason: &str, carried: Ca
         guard.reason = reason.clone();
     }
     let reason = reason.as_str();
-    match tokio::time::timeout(shared.connect_timeout, dial(shared.upstream.resolver(), host, port, shared.upstream_proxy.as_deref(), ctx.local_ok)).await {
+    match tokio::time::timeout(shared.connect_timeout, dial(shared.upstream.resolver(), host, port, shared.upstream_proxy.as_deref(), ctx.local_ok_at(host, port))).await {
         Ok(Ok(site)) => copy_both(io, site, &guard.up, &guard.down, None, shaper.as_ref(), hold_until).await,
         Ok(Err(e)) => guard.reason = format!("{reason}; connect failed: {e}"),
         Err(_) => guard.reason = format!("{reason}; connect timed out"),
@@ -832,7 +854,7 @@ async fn first_bytes<IO: Io>(io: &mut IO, first: &mut BytesMut, early: Option<(&
                     // A site that cannot be reached now is no site that speaks first: the
                     // client is waited for as before, and what serves it says why.
                     dialing = Some(Box::pin(async move {
-                        tokio::time::timeout(shared.connect_timeout, dial(shared.upstream.resolver(), host, port, shared.upstream_proxy.as_deref(), ctx.local_ok)).await.ok()?.ok()
+                        tokio::time::timeout(shared.connect_timeout, dial(shared.upstream.resolver(), host, port, shared.upstream_proxy.as_deref(), ctx.local_ok_at(host, port))).await.ok()?.ok()
                     }));
                 }
             }
@@ -1135,7 +1157,7 @@ async fn site_speaks(ctx: &ConnCtx, site: &str, at: &str, port: u16, offered: Op
     match (chose, shared.probe) {
         (Some(crate::upstream::HttpVersion::H2), _) => (Some(vec![H2.to_string(), HTTP11.to_string()]), None),
         (Some(crate::upstream::HttpVersion::H1), _) => (Some(vec![HTTP11.to_string()]), None),
-        (None, Probe::Rustls) => match shared.alpn.get(shared.upstream.resolver(), site, at, port, shared.upstream_proxy.as_deref(), ctx.local_ok, shared.connect_timeout).await {
+        (None, Probe::Rustls) => match shared.alpn.get(shared.upstream.resolver(), site, at, port, shared.upstream_proxy.as_deref(), ctx.local_ok_at(site, port), shared.connect_timeout).await {
             Ok(speaks) => (Some(speaks), None),
             // Every exchange on this connection is told: what the client was offered was
             // a guess.
@@ -1570,7 +1592,7 @@ pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, mut head: RequestHead, sc
         let (host, port) = url_target(&url, scheme).ok_or_else(|| other(format!("no host in {url:?}")))?;
         // At the address the client chose for the name, when it chose one.
         let at = ctx.chosen_for(&url).map_or_else(|| host.clone(), |addr| addr.ip().to_string());
-        let tcp = tokio::time::timeout(shared.connect_timeout, dial(shared.upstream.resolver(), &at, port, shared.upstream_proxy.as_deref(), ctx.local_ok))
+        let tcp = tokio::time::timeout(shared.connect_timeout, dial(shared.upstream.resolver(), &at, port, shared.upstream_proxy.as_deref(), ctx.local_ok_at(&host, port)))
             .await
             .map_err(|_| other("connect timed out"))??;
         let reached = tcp.peer_addr().ok();
@@ -1719,6 +1741,19 @@ mod tests {
         // The last choice seen counts.
         cache.chose(&site, "h2,http/1.1", HttpVersion::H2);
         assert_eq!(cache.chosen(&site, "h2,http/1.1"), Some(HttpVersion::H2));
+
+        // Learned under `dns` rules, forgotten when they change: the name may be another
+        // site now. Rules set again unchanged are no change.
+        let resolver = Arc::new(crate::spoof::Resolver::default());
+        let cache = AlpnCache::new(resolver.clone());
+        cache.chose(&site, "h2,http/1.1", HttpVersion::H1);
+        cache.sites.lock().unwrap().insert(site.clone(), Arc::default());
+        resolver.set(Vec::new());
+        assert_eq!(cache.chosen(&site, "h2,http/1.1"), Some(HttpVersion::H1));
+        let rules = crate::rules::Rules::from_json(&serde_json::json!({"version": 1, "dns": [{"host": "shop.test", "to": "127.0.0.1"}]})).unwrap();
+        resolver.set(crate::rules::Active::compile(rules).unwrap().dns().to_vec());
+        assert_eq!(cache.chosen(&site, "h2,http/1.1"), None);
+        assert!(cache.sites.lock().unwrap().is_empty());
     }
 
     /// Every address of this machine is one of its own services' addresses: a device

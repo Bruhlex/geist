@@ -46,23 +46,15 @@ pub struct HarExport {
     pub scope: HarScope,
 }
 
-/// Writes the HAR of `seqs` of the session in `dir` to `path`, or says why not. A file left
-/// half written is taken away.
+/// Writes the HAR of `seqs` of the session in `dir` to `path`, or says why not: written
+/// beside it, the user's alone, and moved into its place when whole; a file that was there
+/// is left as it was when the export fails ([`geist_core::har::export_file`]).
 fn write_har(dir: &Path, seqs: &[u64], path: &Path) -> Result<usize, String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let reader = session::Session::open(dir).map_err(|e| e.to_string())?;
-    // Cookies and passwords in clear text, as in the session: the user's own to read.
-    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut out = std::io::BufWriter::new(file);
-    match geist_core::har::export(&reader, Some(seqs), &mut out).and_then(|n| out.flush().map(|()| n)) {
-        Ok(n) => Ok(n),
-        Err(e) => {
-            drop(out);
-            let _ = std::fs::remove_file(path);
-            Err(format!("{}: {e}", path.display()))
-        }
-    }
+    geist_core::har::export_file(&reader, Some(seqs), path).map_err(|e| {
+        let said = e.to_string();
+        if said.starts_with(&path.display().to_string()) { said } else { format!("{}: {said}", path.display()) }
+    })
 }
 
 /// A directory for a session read from a HAR, under `base`: named by the time, as recorded
@@ -116,10 +108,14 @@ impl WinState {
         }
         self.har_busy = true;
         let dir = self.model.dir().to_path_buf();
-        self.jobs.run(move || {
-            let result = write_har(&dir, &seqs, &path).map(|n| (n, path));
-            Done::HarExported { result }
-        });
+        let shown = path.display().to_string();
+        self.jobs.run(
+            move || {
+                let result = write_har(&dir, &seqs, &path).map(|n| (n, path));
+                Done::HarExported { result }
+            },
+            move |why| Done::HarExported { result: Err(format!("{shown}: {why}")) },
+        );
     }
 
     /// Menu, "Open HAR…": the file read into a new session directory (beside the recorded
@@ -131,13 +127,20 @@ impl WinState {
         }
         self.har_busy = true;
         let base = self.imports_dir.clone().unwrap_or_else(session::default_sessions_dir);
-        self.jobs.run(move || {
-            let dir = new_import_dir(&base, &file);
-            let result = geist_core::har::import(&file, &dir, &geist_core::har::ImportLimits::default())
-                .map(|imported| (imported.dir, imported.entries, imported.skipped))
-                .map_err(|e| format!("{} could not be opened: {e}", file.display()));
-            Done::HarOpened { file, result }
-        });
+        let again = file.clone();
+        self.jobs.run(
+            move || {
+                let dir = new_import_dir(&base, &file);
+                let result = geist_core::har::import(&file, &dir, &geist_core::har::ImportLimits::default())
+                    .map(|imported| (imported.dir, imported.entries, imported.skipped))
+                    .map_err(|e| format!("{} could not be opened: {e}", file.display()));
+                Done::HarOpened { file, result }
+            },
+            move |why| {
+                let result = Err(format!("{} could not be opened: {why}", again.display()));
+                Done::HarOpened { file: again, result }
+            },
+        );
     }
 
     pub(crate) fn har_exported(&mut self, result: Result<(usize, PathBuf), String>) {
