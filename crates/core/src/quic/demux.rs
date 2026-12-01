@@ -30,15 +30,19 @@ use tokio::sync::mpsc;
 use geist_fingerprint::ClientHello;
 use geist_fingerprint::quic::{self as initial, CryptoAssembler, InitialKeys, VERSION_1};
 
-use super::QuicSide;
+use super::{QuicSide, Source};
 use crate::connstore::ConnRecord;
 use crate::session::Session;
 use crate::wg::PeerId;
 use crate::wg::udp;
 
-/// How many flows a demux may be deciding about at once; a new one beyond is dropped (its
-/// client sends again).
+/// How many flows a demux may be deciding about at once, and of one client (a device, an
+/// address at the listener); a new one beyond is dropped (its client sends again).
 pub(crate) const MAX_DECIDING: usize = 1024;
+pub(crate) const MAX_DECIDING_PER_SOURCE: usize = MAX_DECIDING / 4;
+/// The least a datagram that carries a client's Initial is: shorter, a server discards it
+/// (RFC 9000 14.1), and so does the proxy, before anything is decided or kept of it.
+pub(crate) const MIN_INITIAL: usize = 1200;
 /// How many datagrams of one flow are held while its ClientHello is not whole, and how many
 /// bytes. A browser's hello takes two datagrams.
 const MAX_HELD: usize = 16;
@@ -98,9 +102,35 @@ impl Back {
     }
 }
 
+impl Source {
+    pub(crate) fn of(via: &Via, client: SocketAddr) -> Source {
+        match via {
+            Via::Tunnel { peer, .. } => Source::Peer(*peer),
+            Via::Listener(_) => Source::Address(client.ip()),
+        }
+    }
+
+    fn of_back(back: &Back) -> Source {
+        match back {
+            Back::Tunnel { peer, .. } => Source::Peer(*peer),
+            Back::Listener { client, .. } => Source::Address(client.ip()),
+        }
+    }
+
+    /// Who it is, in words.
+    pub(crate) fn said(&self) -> &'static str {
+        match self {
+            Source::Peer(_) => "this device",
+            Source::Address(_) => "this address",
+        }
+    }
+}
+
 /// One client address's way back, and the connection whose packets pass there.
 pub(crate) struct Route {
     back: Back,
+    /// Whose way back it is, for that client's share of them.
+    source: Source,
     wire: Mutex<Option<Arc<Wire>>>,
     /// When a datagram last passed, either way.
     last: Mutex<Instant>,
@@ -115,36 +145,36 @@ pub(crate) struct Route {
 /// no more than three times what came from it goes to it (RFC 9000 8.1). `quinn` lets one
 /// datagram more through when any of that is left (quinn-rs/quinn#1082); here a datagram
 /// that would go beyond is not sent (`quinn` sends again, when more has come). An address
-/// is proven by a Handshake or 1-RTT packet from it (only who got the proxy's Initial can
-/// make one), or by an Initial with a token after a Retry went to it.
+/// is proven only by what `quinn` has validated ([`Route::prove`]): the handshake is
+/// through, or the client's token after a Retry checked. Header bits prove nothing: they are
+/// not protected, and anybody who sends from an address can set them.
 #[derive(Default)]
 struct Budget {
     proven: bool,
     received: u64,
     sent: u64,
-    retried: bool,
 }
 
 impl Route {
     pub(crate) fn new(back: Back, wire: Option<Arc<Wire>>, first_dcid: Vec<u8>) -> Route {
         // The way of a client that moved: `quinn` proves the new address itself.
         let proven = first_dcid.is_empty();
-        Route { back, wire: Mutex::new(wire), last: Mutex::new(Instant::now()), first_dcid, budget: Mutex::new(Budget { proven, ..Budget::default() }) }
+        let source = Source::of_back(&back);
+        Route { back, source, wire: Mutex::new(wire), last: Mutex::new(Instant::now()), first_dcid, budget: Mutex::new(Budget { proven, ..Budget::default() }) }
     }
 
-    /// A datagram from the client: what it adds to the budget, and whether it proves the
-    /// address.
+    /// A datagram from the client: what it adds to the budget.
     pub(crate) fn received(&self, datagram: &[u8]) {
         let mut budget = self.budget.lock().unwrap_or_else(|e| e.into_inner());
-        if budget.proven {
-            return;
+        if !budget.proven {
+            budget.received += datagram.len() as u64;
         }
-        budget.received += datagram.len() as u64;
-        let proves = packets(datagram).iter().any(|(kind, _)| matches!(*kind, "handshake" | "1rtt"))
-            || (budget.retried && initial_token_len(datagram).is_some_and(|len| len > 0));
-        if proves {
-            budget.proven = true;
-        }
+    }
+
+    /// The address is proven: `quinn` has validated it (the handshake is through, or the
+    /// client's token after a Retry checked). From now on nothing is held back.
+    pub(crate) fn prove(&self) {
+        self.budget.lock().unwrap_or_else(|e| e.into_inner()).proven = true;
     }
 
     /// Whether a datagram may go to the client now; it is counted when it may.
@@ -157,9 +187,6 @@ impl Route {
             return false;
         }
         budget.sent += datagram.len() as u64;
-        if packets(datagram).iter().any(|(kind, _)| *kind == "retry") {
-            budget.retried = true;
-        }
         true
     }
 
@@ -188,20 +215,75 @@ impl Route {
 /// Every way back, by client and the address it sent to.
 #[derive(Default)]
 pub(crate) struct Routes {
-    map: Mutex<HashMap<RouteKey, Arc<Route>>>,
+    map: Mutex<RouteMap>,
+}
+
+/// The ways back, and how many of them each client has.
+#[derive(Default)]
+pub(crate) struct RouteMap {
+    routes: HashMap<RouteKey, Arc<Route>>,
+    per_source: HashMap<Source, usize>,
+}
+
+impl RouteMap {
+    pub(crate) fn get(&self, key: &RouteKey) -> Option<&Arc<Route>> {
+        self.routes.get(key)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.routes.len()
+    }
+
+    /// How many ways back `source` has.
+    pub(crate) fn of(&self, source: &Source) -> usize {
+        self.per_source.get(source).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&RouteKey, &Arc<Route>)> {
+        self.routes.iter()
+    }
+
+    fn uncount(per_source: &mut HashMap<Source, usize>, route: &Route) {
+        if let Some(count) = per_source.get_mut(&route.source) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                per_source.remove(&route.source);
+            }
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: RouteKey, route: Arc<Route>) {
+        *self.per_source.entry(route.source.clone()).or_default() += 1;
+        if let Some(old) = self.routes.insert(key, route) {
+            Self::uncount(&mut self.per_source, &old);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &RouteKey) {
+        if let Some(old) = self.routes.remove(key) {
+            Self::uncount(&mut self.per_source, &old);
+        }
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&RouteKey, &Arc<Route>) -> bool) {
+        let per_source = &mut self.per_source;
+        self.routes.retain(|key, route| {
+            let kept = keep(key, route);
+            if !kept {
+                Self::uncount(per_source, route);
+            }
+            kept
+        });
+    }
 }
 
 impl Routes {
-    pub(crate) fn lock(&self) -> MutexGuard<'_, HashMap<RouteKey, Arc<Route>>> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, RouteMap> {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn get(&self, key: &RouteKey) -> Option<Arc<Route>> {
         self.lock().get(key).cloned()
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.lock().len()
     }
 }
 
@@ -356,20 +438,6 @@ fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
     let rest = bytes.get(*at + 1..*at + len)?;
     *at += len;
     Some(rest.iter().fold(u64::from(first & 0x3f), |v, b| v << 8 | u64::from(*b)))
-}
-
-/// The length of the token of the long-header Initial a datagram begins with.
-fn initial_token_len(datagram: &[u8]) -> Option<usize> {
-    let first = *datagram.first()?;
-    if first & 0x80 == 0 || (first >> 4) & 0x03 != 0 {
-        return None;
-    }
-    let mut at = 5;
-    let dcid = usize::from(*datagram.get(at)?);
-    at += 1 + dcid;
-    let scid = usize::from(*datagram.get(at)?);
-    at += 1 + scid;
-    usize::try_from(varint(datagram, &mut at)?).ok()
 }
 
 /// The whole length of the long-header packet `packet` begins with, by its Length field.
@@ -583,6 +651,7 @@ pub(crate) struct Opened {
 
 struct Deciding {
     began: Instant,
+    source: Source,
     held: Vec<Vec<u8>>,
     bytes: usize,
     /// The Initial's keys and what was read of it, once an Initial came.
@@ -600,12 +669,32 @@ enum Verdict {
 pub(crate) struct Demux {
     side: Arc<QuicSide>,
     deciding: HashMap<FlowKey, Deciding>,
+    /// How many of `deciding` each client has.
+    deciding_of: HashMap<Source, usize>,
     passing: HashMap<FlowKey, Instant>,
+}
+
+/// Whether a datagram carries a client's Initial of version 1 and is shorter than a client
+/// must make it ([`MIN_INITIAL`]).
+fn short_initial(datagram: &[u8]) -> bool {
+    datagram.len() < MIN_INITIAL && matches!(initial::version_and_dcid(datagram), Some((VERSION_1, _))) && datagram[0] & 0x30 == 0
 }
 
 impl Demux {
     pub(crate) fn new(side: Arc<QuicSide>) -> Demux {
-        Demux { side, deciding: HashMap::new(), passing: HashMap::new() }
+        Demux { side, deciding: HashMap::new(), deciding_of: HashMap::new(), passing: HashMap::new() }
+    }
+
+    /// The flow is decided: it is no longer one of its client's flows being decided about.
+    fn stop_deciding(&mut self, flow: &FlowKey) -> Option<Deciding> {
+        let deciding = self.deciding.remove(flow)?;
+        if let Some(count) = self.deciding_of.get_mut(&deciding.source) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.deciding_of.remove(&deciding.source);
+            }
+        }
+        Some(deciding)
     }
 
     /// One datagram from `client` to `local`, which came by `via`.
@@ -633,6 +722,11 @@ impl Demux {
                 None => Routed::Dropped,
             };
         }
+        // Discarded as a server discards it, whoever sends it: nothing is held, decided,
+        // admitted or said of it.
+        if short_initial(&payload) {
+            return Routed::Dropped;
+        }
         if !self.deciding.contains_key(&flow) {
             match initial::version_and_dcid(&payload) {
                 None => return self.decided(via, flow, vec![payload], Verdict::Pass(not_a_beginning(), None)),
@@ -644,10 +738,12 @@ impl Demux {
                 }
                 Some(_) => {}
             }
-            if self.deciding.len() >= MAX_DECIDING {
+            let source = Source::of(via, client);
+            if self.deciding.len() >= MAX_DECIDING || self.deciding_of.get(&source).copied().unwrap_or(0) >= MAX_DECIDING_PER_SOURCE {
                 return Routed::Dropped;
             }
-            self.deciding.insert(flow, Deciding { began: Instant::now(), held: Vec::new(), bytes: 0, initial: None });
+            *self.deciding_of.entry(source.clone()).or_default() += 1;
+            self.deciding.insert(flow, Deciding { began: Instant::now(), source, held: Vec::new(), bytes: 0, initial: None });
         }
         let verdict = {
             let deciding = self.deciding.get_mut(&flow).expect("inserted above");
@@ -669,7 +765,7 @@ impl Demux {
         if matches!(verdict, Verdict::Hold) {
             return Routed::Held;
         }
-        let held = self.deciding.remove(&flow).map(|d| d.held).unwrap_or_default();
+        let held = self.stop_deciding(&flow).map(|d| d.held).unwrap_or_default();
         self.decided(via, flow, held, verdict)
     }
 
@@ -689,17 +785,30 @@ impl Demux {
             Verdict::Hold => Routed::Held,
             Verdict::Read(opened) => {
                 let (client, local) = flow;
-                match self.side.admit(via, client, local, opened, held) {
-                    Ok(()) => Routed::Quic,
-                    // No room for one more: the client sends again, and is decided about then.
-                    Err(()) => Routed::Dropped,
+                match (self.side.admit(via, client, local, opened, held), via) {
+                    (Ok(()), _) => Routed::Quic,
+                    // No room for one more of this device's: its connection goes on to its
+                    // site unread, as one that is not read does. (No record of its hello: a
+                    // flood is not one file each.)
+                    (Err(refused), Via::Tunnel { .. }) => self.pass(via, flow, refused.held, Some(Passed { reason: refused.why, record: None })),
+                    // At the listener: the client sends again, and is decided about then.
+                    (Err(_), Via::Listener(_)) => Routed::Dropped,
                 }
             }
-            Verdict::Pass(reason, opened) => {
-                let record = opened.and_then(|opened| self.side.passed(via, flow.0, flow.1, &opened));
-                let passed = Passed { reason, record };
-                self.pass(via, flow, held, Some(passed))
-            }
+            Verdict::Pass(reason, opened) => match via {
+                Via::Tunnel { .. } => {
+                    let record = opened.and_then(|opened| self.side.passed(via, flow.0, flow.1, &opened));
+                    self.pass(via, flow, held, Some(Passed { reason, record }))
+                }
+                // The listener's client was sent here by a rule of its own: there is no site
+                // address to pass it on to. Not answered, and said so (a few times, then
+                // counted).
+                Via::Listener(_) => {
+                    self.side.not_answered(via, flow, reason, opened.as_ref());
+                    self.passing.insert(flow, Instant::now());
+                    Routed::Dropped
+                }
+            },
         }
     }
 
@@ -709,15 +818,7 @@ impl Demux {
                 self.passing.insert(flow, Instant::now());
                 Routed::Pass(datagrams, passed)
             }
-            // The listener's client was sent here by a rule of its own: there is no site
-            // address to pass it on to. Not answered, and said so once.
-            Via::Listener(_) => {
-                if let Some(passed) = passed {
-                    self.side.not_answered(flow.0, &passed);
-                    self.passing.insert(flow, Instant::now());
-                }
-                Routed::Dropped
-            }
+            Via::Listener(_) => Routed::Dropped,
         }
     }
 
@@ -730,7 +831,7 @@ impl Demux {
         let late: Vec<FlowKey> = self.deciding.iter().filter(|(_, d)| now.saturating_duration_since(d.began) >= DECIDE_WITHIN).map(|(flow, _)| *flow).collect();
         let mut out = Vec::new();
         for flow in late {
-            let Some(deciding) = self.deciding.remove(&flow) else { continue };
+            let Some(deciding) = self.stop_deciding(&flow) else { continue };
             let reason = format!("its ClientHello was not whole after {} s", DECIDE_WITHIN.as_secs());
             match via_of(&flow) {
                 Some(via) => {
@@ -828,12 +929,6 @@ mod tests {
         let (tx, _rx) = mpsc::channel(16);
         let back = Back::Tunnel { answers: tx, peer: PeerId::from_public_key([1; 32]), client: "10.77.0.2:5000".parse().unwrap(), local: "192.0.2.1:443".parse().unwrap() };
         let route = Route::new(back, None, vec![1, 2, 3, 4]);
-        let initial = |len: usize, token: &[u8]| {
-            let mut d = vec![0xc0, 0, 0, 0, 1, 4, 1, 2, 3, 4, 0, token.len() as u8];
-            d.extend_from_slice(token);
-            d.resize(len, 0);
-            d
-        };
         route.received(&initial(1200, b""));
         let server = vec![0xc0; 1200];
         assert!(route.may_send(&server) && route.may_send(&server) && route.may_send(&server));
@@ -842,22 +937,43 @@ mod tests {
         // More from the client, more to it.
         route.received(&initial(1200, b""));
         assert!(route.may_send(&server));
-        // A Handshake packet proves the address: from then on nothing is held back.
-        route.received(&[0xe0, 0, 0, 0, 1, 0, 0, 1, 0]);
+        // Validated by `quinn`: from then on nothing is held back.
+        route.prove();
         for _ in 0..10 {
             assert!(route.may_send(&server));
         }
+    }
 
-        // After a Retry, an Initial with a token proves it.
+    /// A client's Initial of `len` bytes to connection ID 1.2.3.4, with `token`.
+    fn initial(len: usize, token: &[u8]) -> Vec<u8> {
+        let mut d = vec![0xc0, 0, 0, 0, 1, 4, 1, 2, 3, 4, 0, token.len() as u8];
+        d.extend_from_slice(token);
+        d.resize(len, 0);
+        d
+    }
+
+    /// What a header says is no proof: its bits are not protected, anybody who can send from
+    /// an address can set them. A datagram that looks like a Handshake or 1-RTT packet, or an
+    /// Initial with a token after a Retry went out, does not lift the limit; only `quinn`'s
+    /// validation does.
+    #[test]
+    fn junk_that_looks_like_a_later_packet_does_not_prove_an_address() {
         let (tx, _rx) = mpsc::channel(16);
         let back = Back::Tunnel { answers: tx, peer: PeerId::from_public_key([1; 32]), client: "10.77.0.2:5001".parse().unwrap(), local: "192.0.2.1:443".parse().unwrap() };
-        let retried = Route::new(back, None, vec![9]);
-        retried.received(&initial(1200, b""));
-        assert!(retried.may_send(&[0xf0, 0, 0, 0, 1, 0, 0, 1, 2, 3]));
-        retried.received(&initial(1200, b"token"));
-        for _ in 0..10 {
-            assert!(retried.may_send(&server));
-        }
+        let route = Route::new(back, None, vec![1, 2, 3, 4]);
+        route.received(&initial(1200, b""));
+        let retry = [0xf0, 0, 0, 0, 1, 0, 0, 1, 2, 3];
+        assert!(route.may_send(&retry));
+        // A Handshake header, a short header, and an Initial with a made-up token.
+        route.received(&[0xe0, 0, 0, 0, 1, 0, 0, 1, 0]);
+        route.received(&[0x41, 9, 9, 9]);
+        route.received(&initial(1200, b"token"));
+        // Three times what came (2413 bytes), less the Retry: six datagrams of 1200, no more.
+        let server = vec![0xc0; 1200];
+        let sent = (0..20).take_while(|_| route.may_send(&server)).count();
+        assert_eq!(sent, 6, "junk lifted the limit");
+        route.prove();
+        assert!((0..10).all(|_| route.may_send(&server)));
     }
 
     #[test]

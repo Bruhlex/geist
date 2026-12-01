@@ -19,17 +19,11 @@ use crate::upstream::ClientIdentity;
 /// How often a connection looks whether its client sends from another address now.
 const PATH_LOOK: Duration = Duration::from_millis(250);
 
-/// A connection's place among the proxy's client connections and its source's share.
+/// A connection's place among the proxy's client connections and its part of its client's
+/// share (given back when they are dropped).
 pub(crate) struct Place {
-    pub side: Arc<QuicSide>,
-    pub source: Source,
+    pub _share: crate::wg::stack::Share,
     pub _permit: tokio::sync::OwnedSemaphorePermit,
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        self.side.release(&self.source);
-    }
 }
 
 /// A handshake under way, counted until it is over, however it ends.
@@ -107,6 +101,10 @@ pub(super) async fn accept(side: Arc<QuicSide>) {
             incoming.ignore();
             continue;
         };
+        // A client that came back with the token of a Retry has proven its address.
+        if incoming.remote_address_validated() {
+            side.prove(client, pending.local.ip());
+        }
         if !incoming.remote_address_validated() && incoming.may_retry() && side.handshaking() >= RETRY_WHEN_HANDSHAKING {
             pending.retried = true;
             side.put_back(pending);
@@ -142,10 +140,12 @@ fn alert_of(close: &quinn::ConnectionClose) -> Option<String> {
 
 /// Serves one connection: its handshake, then its requests, until it ends.
 async fn serve(side: Arc<QuicSide>, shared: Arc<Shared>, incoming: quinn::Incoming, pending: Pending, place: Place, handshaking: Handshaking) {
-    let _place = place;
     let Pending { via, client, local, opened, wire, retried, .. } = pending;
     let record = side.record_of(&shared, &via, client, local, &opened);
     let _closing = record.closing();
+    // Dropped before `_closing`: the place is given back before the record says the
+    // connection ended, so whoever reads that end may take the place again.
+    let _place = place;
     if retried {
         record.quic_retry();
     }
@@ -188,6 +188,8 @@ async fn serve(side: Arc<QuicSide>, shared: Arc<Shared>, incoming: quinn::Incomi
         Err(_) => return record.handshake_failed("the client did not finish the handshake"),
     };
     drop(handshaking);
+    // The handshake is through: the client got what was sent to its address.
+    side.prove(client, local.ip());
     let chain: Vec<&[u8]> = leaf.cert.iter().map(|der| der.as_ref()).collect();
     // QUIC is TLS 1.3 and nothing else.
     record.handshake_done_chain(Some("h3"), &chain, Some(0x0304));

@@ -652,7 +652,15 @@ async fn write(mut send: RequestStream<SendHalf<Bytes>>, stopped: Option<Stopped
                         state.lock().unwrap_or_else(|e| e.into_inner()).writing = false;
                         bump.send_modify(|n| *n += 1);
                     }
-                    Err(why) => return fail(why),
+                    // A write the client's STOP_SENDING refused ("Remote reset") says so by
+                    // that: the STOP_SENDING is there by then.
+                    Err(why) => {
+                        let why = match futures_util::FutureExt::now_or_never(&mut stopped) {
+                            Some(Some(code)) => format!("the client stopped reading the response (STOP_SENDING, {})", Code::from(code)),
+                            _ => why,
+                        };
+                        return fail(why);
+                    }
                 }
             }
         }

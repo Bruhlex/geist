@@ -62,6 +62,48 @@ pub(crate) fn per_peer(max_connections: usize) -> usize {
     (max_connections / 2).max(1)
 }
 
+/// What each client holds of the proxy's connections, whichever transport: a device's TCP
+/// connections in the tunnel and its QUIC connections count together against its one share
+/// ([`per_peer`]), as do an address's QUIC connections at the `--h3` listener.
+#[derive(Default)]
+pub(crate) struct Shares {
+    held: std::sync::Mutex<HashMap<crate::quic::Source, usize>>,
+}
+
+/// One connection's part of its client's share, given back when it is dropped.
+pub(crate) struct Share {
+    shares: Arc<Shares>,
+    holder: crate::quic::Source,
+}
+
+impl Shares {
+    /// A part of `holder`'s share, when it holds fewer than `most`.
+    pub(crate) fn take(self: &Arc<Self>, holder: crate::quic::Source, most: usize) -> Option<Share> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let count = held.entry(holder.clone()).or_default();
+        if *count >= most {
+            if *count == 0 {
+                held.remove(&holder);
+            }
+            return None;
+        }
+        *count += 1;
+        Some(Share { shares: self.clone(), holder })
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut held = self.shares.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = held.get_mut(&self.holder) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&self.holder);
+            }
+        }
+    }
+}
+
 /// The running stack of a proxy.
 pub struct Stack {
     net: Arc<Net>,
@@ -404,7 +446,7 @@ impl Driver {
                     rst = tcp.rst();
                     if tcp.syn() && !tcp.ack() && !rst {
                         let (from, to) = (SocketAddrV4::new(src, tcp.src_port()), SocketAddrV4::new(dst, tcp.dst_port()));
-                        if inner.syn(peer, &name, from, to, &self.shared.connections, self.per_peer) == Syn::Wait {
+                        if inner.syn(peer, &name, from, to, &self.shared.connections, &self.shared.shares, self.per_peer) == Syn::Wait {
                             return None;
                         }
                     }

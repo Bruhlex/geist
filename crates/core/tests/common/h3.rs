@@ -267,6 +267,64 @@ pub fn hello_of(datagrams: &[Vec<u8>]) -> Vec<u8> {
     panic!("no whole ClientHello in the client's datagrams");
 }
 
+fn varint(v: u64) -> Vec<u8> {
+    match v {
+        0..64 => vec![v as u8],
+        64..16384 => (0x4000 | v as u16).to_be_bytes().to_vec(),
+        16384..0x4000_0000 => (0x8000_0000 | v as u32).to_be_bytes().to_vec(),
+        _ => (0xc000_0000_0000_0000 | v).to_be_bytes().to_vec(),
+    }
+}
+
+/// A CRYPTO frame.
+pub fn crypto_frame(offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x06];
+    frame.extend(varint(offset));
+    frame.extend(varint(data.len() as u64));
+    frame.extend_from_slice(data);
+    frame
+}
+
+/// A client's Initial of QUIC version 1 to connection ID `dcid` carrying `frames`, padded
+/// with PADDING frames to `size` bytes (when it is shorter), protected as a client protects
+/// it: what a client that is not one (a flood) sends, built here with the keys anyone can
+/// derive.
+pub fn seal_initial(dcid: &[u8], frames: &[u8], size: usize) -> Vec<u8> {
+    use ring::aead::quic::{AES_128, HeaderProtectionKey};
+    use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let keys = geist_fingerprint::quic::initial_keys(geist_fingerprint::quic::VERSION_1, dcid).unwrap();
+    let pn_len = 4;
+    let mut packet = vec![0xc0 | (pn_len as u8 - 1)];
+    packet.extend(geist_fingerprint::quic::VERSION_1.to_be_bytes());
+    packet.push(dcid.len() as u8);
+    packet.extend_from_slice(dcid);
+    packet.push(0); // no source connection ID
+    packet.push(0); // no token
+    let header = packet.len() + 2 + pn_len;
+    let mut payload = frames.to_vec();
+    if header + payload.len() + 16 < size {
+        payload.resize(size - header - 16, 0);
+    }
+    packet.extend((0x4000 | (pn_len + payload.len() + 16) as u16).to_be_bytes());
+    let pn_at = packet.len();
+    packet.extend([0u8; 4]);
+    let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &keys.key).unwrap());
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(keys.iv), Aad::from(&packet[..]), &mut payload).unwrap();
+    packet.extend(payload);
+    let mask = HeaderProtectionKey::new(&AES_128, &keys.hp).unwrap().new_mask(&packet[pn_at + 4..pn_at + 20]).unwrap();
+    packet[0] ^= mask[0] & 0x0f;
+    for (byte, m) in packet[pn_at..pn_at + pn_len].iter_mut().zip(&mask[1..]) {
+        *byte ^= m;
+    }
+    packet
+}
+
+/// A ClientHello a QUIC client sends for `name` with ALPN `h3`, from a real client's first
+/// Initial (`quinn`'s, to an address that is never sent to).
+pub async fn quic_hello(name: &str, roots_pem: &str) -> Vec<u8> {
+    hello_of(&first_initials(1, "127.0.0.1:9".parse().unwrap(), name, roots_pem).await)
+}
+
 /// `(dcid, scid)` of the long-header packet a datagram starts with.
 pub fn connection_ids(datagram: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let dcid_len = usize::from(datagram[5]);
@@ -313,13 +371,15 @@ pub struct H3Seen {
 /// An HTTP/3 site on a loopback UDP port: `quinn` + `h3` with a certificate of a test CA of
 /// its own. Every request is recorded and answered `200 ok` (`/echo…` with its own body,
 /// `/trailers…` with trailers after the body, `/hints…` with a `103 Early Hints` first,
-/// `/big…` with as many bytes as its query asks for).
+/// `/big…` with as many bytes as its query asks for, `/held…` with `first ` at once and
+/// `and the rest` once the test lets it go on: [`H3Site::release`]).
 pub struct H3Site {
     pub addr: SocketAddr,
     pub root_pem: String,
     seen: Arc<Mutex<Vec<H3Seen>>>,
     pub connections: Arc<AtomicUsize>,
     endpoint: quinn::Endpoint,
+    gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl H3Site {
@@ -329,6 +389,11 @@ impl H3Site {
 
     pub fn url(&self, path: &str) -> String {
         format!("https://localhost:{}{path}", self.addr.port())
+    }
+
+    /// Lets one `/held…` response go on (now, or when it comes).
+    pub fn release(&self) {
+        self.gate.add_permits(1);
     }
 }
 
@@ -358,10 +423,11 @@ pub fn h3_site(zero_rtt: bool) -> H3Site {
     let addr = endpoint.local_addr().unwrap();
     let seen: Arc<Mutex<Vec<H3Seen>>> = Arc::default();
     let connections = Arc::new(AtomicUsize::new(0));
-    let (accepting, record, counted) = (endpoint.clone(), seen.clone(), connections.clone());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (accepting, record, counted, held) = (endpoint.clone(), seen.clone(), connections.clone(), gate.clone());
     tokio::spawn(async move {
         while let Some(incoming) = accepting.accept().await {
-            let (record, counted) = (record.clone(), counted.clone());
+            let (record, counted, held) = (record.clone(), counted.clone(), held.clone());
             tokio::spawn(async move {
                 let Ok(connecting) = incoming.accept() else { return };
                 let conn = match connecting.into_0rtt() {
@@ -374,19 +440,19 @@ pub fn h3_site(zero_rtt: bool) -> H3Site {
                 counted.fetch_add(1, Ordering::SeqCst);
                 let Ok(mut h3) = h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn.clone())).await else { return };
                 while let Ok(Some(resolver)) = h3.accept().await {
-                    let record = record.clone();
+                    let (record, held) = (record.clone(), held.clone());
                     tokio::spawn(async move {
                         let Ok((req, stream)) = resolver.resolve_request().await else { return };
-                        serve_site_request(req, stream, record).await;
+                        serve_site_request(req, stream, record, held).await;
                     });
                 }
             });
         }
     });
-    H3Site { addr, root_pem, seen, connections, endpoint }
+    H3Site { addr, root_pem, seen, connections, endpoint, gate }
 }
 
-async fn serve_site_request(req: http::Request<()>, stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>, record: Arc<Mutex<Vec<H3Seen>>>) {
+async fn serve_site_request(req: http::Request<()>, stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>, record: Arc<Mutex<Vec<H3Seen>>>, gate: Arc<tokio::sync::Semaphore>) {
     let (mut send, mut recv) = stream.split();
     let mut body = Vec::new();
     while let Ok(Some(mut piece)) = recv.recv_data().await {
@@ -421,6 +487,17 @@ async fn serve_site_request(req: http::Request<()>, stream: h3::server::RequestS
     };
     let response = http::Response::builder().status(200).header("content-type", "text/plain").header("x-site", "h3").body(()).unwrap();
     if send.send_response(response).await.is_err() {
+        return;
+    }
+    if path.starts_with("/held") {
+        if send.send_data(Bytes::from_static(b"first ")).await.is_err() {
+            return;
+        }
+        let Ok(permit) = gate.acquire().await else { return };
+        permit.forget();
+        if send.send_data(Bytes::from_static(b"and the rest")).await.is_ok() {
+            let _ = send.finish().await;
+        }
         return;
     }
     for piece in answer.chunks(64 * 1024) {

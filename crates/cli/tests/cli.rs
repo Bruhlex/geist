@@ -1929,14 +1929,22 @@ fn peers_of_a_running_proxy_are_changed_through_it() {
     assert_eq!(refused.status.code(), Some(2), "--wireguard-host without --wireguard: {refused:?}");
 }
 
-/// A fake browser for `browser launch`: a shell script that writes down its arguments and
-/// its environment and stays until SIGTERM (a minute at most). **No real browser is ever
-/// started by these tests.** Returns the script; what it writes is beside it.
+/// A fake browser for `browser launch`: a fake `Chromium.app` whose program is a shell
+/// script that writes down its arguments and its environment and stays until SIGTERM (a
+/// minute at most). **No real browser is ever started by these tests.** Returns the script;
+/// what it writes is beside it.
 fn fake_browser(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let dir = dir.join("fake browser");
+    let app = dir.join("fake browser").join("Chromium.app");
+    let dir = app.join("Contents").join("MacOS");
     std::fs::create_dir_all(&dir).unwrap();
-    let script = dir.join("browser");
+    std::fs::write(
+        app.join("Contents").join("Info.plist"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n<key>CFBundleExecutable</key>\n<string>Chromium</string>\n\
+         <key>CFBundleIdentifier</key>\n<string>org.chromium.Chromium</string>\n</dict>\n</plist>\n",
+    )
+    .unwrap();
+    let script = dir.join("Chromium");
     std::fs::write(
         &script,
         "#!/bin/sh\nhere=$(cd \"$(dirname \"$0\")\" && pwd)\ntrap 'echo term > \"$here/term\"; exit 0' TERM\nenv > \"$here/env\"\necho $$ > \"$here/pid\"\n\
@@ -2007,4 +2015,68 @@ fn browser_launch_status_and_quit_through_the_running_proxy() {
     assert!(!both.status.success() && stderr(&both).contains("cannot be used with"), "{both:?}");
     assert!(geist(&["stop", "--control", &control]).status.success());
     assert_eq!(run.wait_exit().code(), Some(0));
+}
+
+/// Whether process `pid` is there and not a zombie.
+fn process_alive(pid: u32) -> bool {
+    Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().is_ok_and(|out| {
+        let stat = String::from_utf8_lossy(&out.stdout);
+        out.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    })
+}
+
+/// Whether process `pid` is gone, waiting up to three seconds for it.
+fn process_gone(pid: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while process_alive(pid) {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// A proxy that is killed (`kill -9`) leaves its browser running. The next proxy on the same
+/// configuration directory ends that browser before it launches its own, and says so: two
+/// browsers on one profile would be one (Chrome hands the second one's window to the first)
+/// going to a proxy that is gone.
+#[test]
+fn a_launch_after_the_proxy_was_killed_ends_the_browser_it_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut first = Run::start(tmp.path(), "session", &[]);
+    let control = first.control.to_str().unwrap().to_string();
+    let (old, new) = (fake_browser(&tmp.path().join("old")), fake_browser(&tmp.path().join("new")));
+    // Whatever happens, nothing of the fakes is left running.
+    let cleanup = || {
+        for script in [&old, &new] {
+            if let Ok(pid) = std::fs::read_to_string(script.with_file_name("pid")) {
+                let _ = Command::new("/bin/kill").args(["-9", pid.trim()]).output();
+            }
+        }
+    };
+    let launched = geist(&["browser", "launch", "--chrome", old.to_str().unwrap(), "--control", &control]);
+    assert!(launched.status.success(), "{launched:?}");
+    let old_pid: u32 = written_by(&old, "pid").trim().parse().unwrap();
+    // Killed: nothing of the proxy's own quitting runs.
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    assert!(process_alive(old_pid), "the browser went with the proxy");
+
+    let mut second = Run::start(tmp.path(), "session2", &[]);
+    let out = geist(&["browser", "launch", "--chrome", new.to_str().unwrap(), "--control", &control]);
+    let ended = process_gone(old_pid);
+    if !ended || !out.status.success() {
+        cleanup();
+    }
+    assert!(out.status.success(), "{out:?}");
+    assert!(ended, "the browser the killed proxy left still runs beside the new one: {}", stdout(&out));
+    assert_eq!(written_by(&old, "term"), "term\n", "it was not sent SIGTERM first");
+    assert!(stdout(&out).contains(&format!("pid {old_pid}")), "the launch did not say it ended it: {}", stdout(&out));
+    let new_pid: u32 = written_by(&new, "pid").trim().parse().unwrap();
+    assert!(geist(&["browser", "quit", "--control", &control]).status.success());
+    assert!(process_gone(new_pid));
+    cleanup();
+    assert!(geist(&["stop", "--control", &control]).status.success());
+    assert_eq!(second.wait_exit().code(), Some(0));
 }

@@ -77,6 +77,9 @@ pub struct BrowserSheet {
     pub profile: String,
     /// The proxy's port, which the browser is sent to.
     pub port: Option<u64>,
+    /// The address and port the browser is sent to, when the proxy says (`at` of its
+    /// status: the HTTP port's own loopback address).
+    pub at: Option<String>,
     /// What the proxy would take as the browser when none is named.
     pub default_executable: Option<String>,
     pub running: Option<RunningBrowser>,
@@ -96,6 +99,7 @@ impl Default for BrowserSheet {
             read: false,
             profile: String::new(),
             port: None,
+            at: None,
             default_executable: None,
             running: None,
             said: Vec::new(),
@@ -148,6 +152,7 @@ impl BrowserSheet {
         let text = |value: &Value| value.as_str().map(str::to_string);
         self.profile = text(&status["profile"]).unwrap_or_default();
         self.port = status["port"].as_u64();
+        self.at = text(&status["at"]);
         self.default_executable = text(&status["default_executable"]);
         self.running = RunningBrowser::of(&status["running"]);
         let last = &status["last"];
@@ -206,7 +211,8 @@ impl WinState {
             return;
         };
         (sheet.busy, sheet.error) = (true, String::new());
-        self.jobs.run(move || Done::Browser { result: ask(&control, &command, Some(control::REQUEST_TIMEOUT)), asked: Asked::Launch, control });
+        // A launch may first end what still runs on the profile: as long as a quit.
+        self.jobs.run(move || Done::Browser { result: ask(&control, &command, Some(QUIT_WITHIN)), asked: Asked::Launch, control });
     }
 
     /// The sheet's Quit browser.
@@ -401,7 +407,7 @@ pub fn panel(s: &WinState, ui: &Rc<Ui>, sheet: &BrowserSheet) -> El {
         .child(field(ui, &sheet.url, URL_KEY, "The page to open", "about:blank", |s| sheet_field(s, |sheet| &mut sheet.url), true)));
 
     // How it is done, and what to know.
-    let port = sheet.port.map_or_else(|| "the proxy's port".to_string(), |port| format!("127.0.0.1:{port}"));
+    let port = sheet.at.clone().or_else(|| sheet.port.map(|port| format!("127.0.0.1:{port}"))).unwrap_or_else(|| "the proxy's port".to_string());
     let profile = if sheet.profile.is_empty() { "browser-profile in the proxy's configuration directory".to_string() } else { sheet.profile.clone() };
     fields = fields.child(col().w_full().gap(4.0).px(12.0).py(10.0).radius(R_M).fill(theme::ink().alpha(0.035)).border(1.0, ui.border_subtle.alpha(0.7))
         .child(small(ui, format!("Every host it looks up goes to {port}, TCP and QUIC alike (localhost excepted). The proxy's certificate is pinned for it alone: nothing is installed.")))

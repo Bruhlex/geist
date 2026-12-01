@@ -40,13 +40,18 @@
 //!
 //! Headers go out in the client's order and spelling through `OrigHeaderMap`. That map is
 //! keyed by name: several lines of one name leave together, spelled like the first. When
-//! that is not what the client sent, [`UpstreamResponse::reordered`] says so.
+//! that is not what the client sent, [`UpstreamResponse::reordered`] says so. An HTTP/2 or
+//! HTTP/3 request may carry its cookie in several lines; where the site may take it in
+//! HTTP/1.1, which has a request carry one Cookie field, they leave joined with "; " (RFC
+//! 9113 8.2.3, RFC 9114 4.2.1), and [`UpstreamResponse::notes`] says so.
 //!
 //! **HTTP/3 over QUIC** (`--h3-upstream quic`, [`Upstream::send_quic`]): the HTTP/3 requests
 //! the QUIC side reads can go to sites over QUIC instead, through a plain `quinn` + `h3`
 //! client on rustls — no browser emulation exists for QUIC in Rust yet, and every such
 //! exchange is labelled `plain-quic`. One QUIC connection per site name and address,
-//! reused while it lives, at most [`MAX_CLIENTS`] of them; the same roots as for TCP; never
+//! reused while it lives, at most [`MAX_CLIENTS`] of them while one is idle to let go of
+//! (a connection that carries a response is never let go of: then more are opened, up to
+//! [`MAX_QUIC_CONNECTIONS`], and the exchange says so); the same roots as for TCP; never
 //! through an upstream proxy (QUIC cannot go through an HTTP or SOCKS proxy: refused at
 //! start). Header fields go out as an `http` map, grouped by name.
 
@@ -126,6 +131,10 @@ pub const DEFAULT_PROFILE: &str = "chrome_149";
 /// until it is done). A mirrored client connection's are its own and not counted here:
 /// they go when it does.
 const MAX_CLIENTS: usize = 64;
+
+/// How many QUIC connections to sites there may be when every one of [`MAX_CLIENTS`] carries
+/// a response: beyond, a request to a new site is not sent.
+const MAX_QUIC_CONNECTIONS: usize = 4 * MAX_CLIENTS;
 
 /// How many rehearsal results are remembered (per hello shape and site name).
 const MAX_REHEARSED: usize = 256;
@@ -226,8 +235,12 @@ pub struct UpstreamResponse {
     pub body: BodyStream,
     /// The fields the site sent after the body. Filled once `body` has ended.
     pub trailers: Trailers,
-    /// Why the head sent differs from the client's, when it had to.
+    /// Why the head sent differs from the client's in its order, when it had to.
     pub reordered: Option<String>,
+    /// What else the record must say of how the request went out (the client's cookie
+    /// lines left joined into one; the QUIC client opened a connection beyond its usual
+    /// number).
+    pub notes: Vec<String>,
     /// Where the connection the request went over leads: the site, or the upstream proxy
     /// when one is configured.
     pub remote_addr: Option<SocketAddr>,
@@ -818,7 +831,6 @@ impl Upstream {
     async fn send_as(&self, req: UpstreamRequest, any_version: bool) -> Result<UpstreamResponse, UpstreamError> {
         let method = wreq::Method::from_bytes(req.method.as_bytes())
             .map_err(|_| UpstreamError::Request(format!("invalid method {:?}", req.method)))?;
-        let (headers, orig, reordered) = forwardable(&req.headers, req.version)?;
         // The identity this request goes out with: its connection's, or what stands in for
         // a mirror whose hello names another site than this request is for.
         let identity = req.identity.as_ref().unwrap_or(&self.fixed).for_url(&req.url);
@@ -844,6 +856,13 @@ impl Upstream {
                 chosen.as_str()
             )));
         }
+        // HTTP/2 and HTTP/3 may carry the cookie in several lines, HTTP/1.1 in one: where the
+        // site may take this request in HTTP/1.1 (its version is not forced, and the site is
+        // not known to choose HTTP/2 for this hello), the lines leave joined.
+        let may_take_h1 = req.version != HttpVersion::H1
+            && (any_version || unforced.is_some())
+            && site.as_ref().and_then(|(site, offered, _)| self.alpn.chosen(site, offered)) != Some(HttpVersion::H2);
+        let (headers, orig, (reordered, cookies_joined)) = forwardable(&req.headers, req.version, may_take_h1)?;
         let mut builder = self.client_for(&req, &identity)?.request(method, req.url.as_str());
         if unforced.is_none() && !any_version {
             builder = builder.version(match req.version {
@@ -895,6 +914,7 @@ impl Upstream {
             trailers: trailers.clone(),
             body: Box::pin(Frames { response: Box::pin(res), trailers, _identity: identity }),
             reordered,
+            notes: cookies_joined.into_iter().collect(),
             informational: Vec::new(),
         })
     }
@@ -931,10 +951,10 @@ impl Upstream {
                 false => UpstreamError::LocalTarget(crate::tls::local_target_refusal(&host)),
             });
         }
-        let (headers, _, reordered) = forwardable(&req.headers, HttpVersion::H3)?;
+        let (headers, _, (reordered, cookies_joined)) = forwardable(&req.headers, HttpVersion::H3, false)?;
         let mut request = http::Request::builder().method(method).uri(req.url.as_str()).body(()).map_err(|e| UpstreamError::Request(e.to_string()))?;
         *request.headers_mut() = headers;
-        let (mut send, addr) = self.quic.connection(&self.cfg, &host, port, req.connect_to, &candidates).await?;
+        let (mut send, addr, in_flight, beyond) = self.quic.connection(&self.cfg, &host, port, req.connect_to, &candidates).await?;
         let stream = send.send_request(request).await.map_err(|e| UpstreamError::Send(format!("{host}:{port} over QUIC: {e}")))?;
         let (mut up, mut down) = stream.split();
         // The body goes up beside the response coming down; a body that broke off resets
@@ -973,14 +993,15 @@ impl Upstream {
         };
         let trailers = Trailers::default();
         let slot = trailers.clone();
-        // The upload is let go of with the body: a response read to its end, or dropped.
-        let body = futures_util::stream::unfold(Some((down, slot, AbortOnDrop(uploading))), |state| async move {
-            let (mut down, slot, uploading) = state?;
+        // The upload is let go of with the body: a response read to its end, or dropped. Until
+        // then the connection carries it, and is not let go of.
+        let body = futures_util::stream::unfold(Some((down, slot, (AbortOnDrop(uploading), in_flight))), |state| async move {
+            let (mut down, slot, held) = state?;
             match down.recv_data().await {
                 Ok(Some(mut piece)) => {
                     let len = bytes::Buf::remaining(&piece);
                     let piece = bytes::Buf::copy_to_bytes(&mut piece, len);
-                    Some((Ok(piece), Some((down, slot, uploading))))
+                    Some((Ok(piece), Some((down, slot, held))))
                 }
                 Ok(None) => {
                     if let Ok(Some(fields)) = down.recv_trailers().await {
@@ -998,6 +1019,7 @@ impl Upstream {
             body: Box::pin(futures_util::StreamExt::filter(body, |piece| std::future::ready(!matches!(piece, Ok(piece) if piece.is_empty())))),
             trailers,
             reordered,
+            notes: cookies_joined.into_iter().chain(beyond).collect(),
             remote_addr: Some(addr),
             informational,
         })
@@ -1029,8 +1051,40 @@ type QuicSendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 struct QuicClient {
     endpoints: tokio::sync::Mutex<(Option<quinn::Endpoint>, Option<quinn::Endpoint>)>,
     config: std::sync::OnceLock<Result<quinn::ClientConfig, String>>,
-    /// By site name, port and the address the client chose (if it did); the newest last.
-    connections: Mutex<VecDeque<(QuicKey, quinn::Connection, QuicSendRequest)>>,
+    /// By site name, port and the address the client chose (if it did); the one used last
+    /// last.
+    connections: Mutex<VecDeque<SiteConnection>>,
+}
+
+/// A QUIC connection to a site, and how many responses it carries now.
+struct SiteConnection {
+    key: QuicKey,
+    conn: quinn::Connection,
+    send: QuicSendRequest,
+    carrying: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// One response a site connection carries, from the request until its body is read or let
+/// go of.
+pub(crate) struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
+
+impl InFlight {
+    fn on(site: &SiteConnection) -> InFlight {
+        site.carrying.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InFlight(site.carrying.clone())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl SiteConnection {
+    fn idle(&self) -> bool {
+        self.carrying.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
 }
 
 type QuicKey = (String, u16, Option<SocketAddr>);
@@ -1081,18 +1135,49 @@ impl QuicClient {
         Ok(endpoint)
     }
 
+    /// Room for one more connection: the one unused longest that carries no response is let
+    /// go of when [`MAX_CLIENTS`] are open. When every one carries a response, none is: then
+    /// what is said of the one more (beyond [`MAX_CLIENTS`]), or why there is no room (at
+    /// [`MAX_QUIC_CONNECTIONS`]).
+    fn make_room(connections: &mut VecDeque<SiteConnection>) -> Result<Option<String>, UpstreamError> {
+        if connections.len() < MAX_CLIENTS {
+            return Ok(None);
+        }
+        if let Some(at) = connections.iter().position(SiteConnection::idle) {
+            let idle = connections.remove(at).expect("the position just found");
+            idle.conn.close(quinn::VarInt::from_u32(0x100), b"");
+            return Ok(None);
+        }
+        if connections.len() >= MAX_QUIC_CONNECTIONS {
+            return Err(UpstreamError::Send(format!(
+                "not sent: the plain QUIC client has {} connections to sites and every one carries a response (it opens no more than {MAX_QUIC_CONNECTIONS})",
+                connections.len()
+            )));
+        }
+        Ok(Some(format!(
+            "the plain QUIC client keeps at most {MAX_CLIENTS} connections to sites while it can let one go, and each of the {} it has carries a response: \
+             this request's connection was opened beside them (no more than {MAX_QUIC_CONNECTIONS} are)",
+            connections.len()
+        )))
+    }
+
     /// A connection to `name` at one of `candidates`: one that lives, or a new one. Returns
-    /// where it leads.
-    async fn connection(&self, cfg: &UpstreamConfig, name: &str, port: u16, chosen: Option<SocketAddr>, candidates: &[SocketAddr]) -> Result<(QuicSendRequest, SocketAddr), UpstreamError> {
+    /// where it leads, what holds it open while its response comes, and what the exchange
+    /// must say of it (one beyond the usual number).
+    async fn connection(&self, cfg: &UpstreamConfig, name: &str, port: u16, chosen: Option<SocketAddr>, candidates: &[SocketAddr]) -> Result<(QuicSendRequest, SocketAddr, InFlight, Option<String>), UpstreamError> {
         let key = (name.to_ascii_lowercase(), port, chosen);
         {
             let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-            connections.retain(|(_, conn, _)| conn.close_reason().is_none());
-            if let Some(at) = connections.iter().position(|(k, conn, _)| *k == key && candidates.contains(&conn.remote_address())) {
+            connections.retain(|site| site.conn.close_reason().is_none());
+            if let Some(at) = connections.iter().position(|site| site.key == key && candidates.contains(&site.conn.remote_address())) {
                 let entry = connections.remove(at).expect("the position just found");
-                let found = (entry.2.clone(), entry.1.remote_address());
+                let found = (entry.send.clone(), entry.conn.remote_address(), InFlight::on(&entry));
                 connections.push_back(entry);
-                return Ok(found);
+                return Ok((found.0, found.1, found.2, None));
+            }
+            // Not one handshake for a connection there is no room for.
+            if connections.len() >= MAX_QUIC_CONNECTIONS && !connections.iter().any(SiteConnection::idle) {
+                return Err(Self::make_room(&mut connections).expect_err("full, and nothing idle"));
             }
         }
         let config = self.config(cfg)?;
@@ -1134,13 +1219,18 @@ impl QuicClient {
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
         let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-        if connections.len() >= MAX_CLIENTS
-            && let Some((_, oldest, _)) = connections.pop_front()
-        {
-            oldest.close(quinn::VarInt::from_u32(0x100), b"");
-        }
-        connections.push_back((key, conn, send.clone()));
-        Ok((send, addr))
+        connections.retain(|site| site.conn.close_reason().is_none());
+        let beyond = match Self::make_room(&mut connections) {
+            Ok(beyond) => beyond,
+            Err(e) => {
+                conn.close(quinn::VarInt::from_u32(0x100), b"");
+                return Err(e);
+            }
+        };
+        let site = SiteConnection { key, conn, send: send.clone(), carrying: Arc::default() };
+        let in_flight = InFlight::on(&site);
+        connections.push_back(site);
+        Ok((send, addr, in_flight, beyond))
     }
 }
 
@@ -1173,9 +1263,36 @@ pub fn not_forwarded_note(headers: &[Header], version: HttpVersion) -> Option<St
 }
 
 /// The client's headers as `wreq` takes them: the values by name, the order and spelling of
-/// the names beside them, and what of the client's head that pair cannot express.
-fn forwardable(headers: &[Header], version: HttpVersion) -> Result<(HeaderMap, OrigHeaderMap, Option<String>), UpstreamError> {
+/// the names beside them, and what of the client's head that pair cannot express (the
+/// order) and what was changed on purpose (the cookie lines). With `join_cookies`, several
+/// `cookie` lines leave as one, where the first was, their values joined with "; " (for a
+/// site that may take the request in HTTP/1.1).
+type HeadNotes = (Option<String>, Option<String>);
+fn forwardable(headers: &[Header], version: HttpVersion, join_cookies: bool) -> Result<(HeaderMap, OrigHeaderMap, HeadNotes), UpstreamError> {
     let kept: Vec<&Header> = headers.iter().filter(|h| !h.name.starts_with(':') && !stays_on_the_hop(h, headers, version)).collect();
+    let is_cookie = |h: &Header| h.name.eq_ignore_ascii_case("cookie");
+    let cookies = kept.iter().filter(|h| is_cookie(h)).count();
+    let joined: Option<Header> = (join_cookies && cookies > 1).then(|| {
+        let first = kept.iter().find(|h| is_cookie(h)).expect("there are cookie lines");
+        Header::new(&first.name, &kept.iter().filter(|h| is_cookie(h)).map(|h| &h.value[..]).collect::<Vec<_>>().join(&b"; "[..]))
+    });
+    // The joined line where the first cookie line was, and no other.
+    let kept: Vec<&Header> = match &joined {
+        Some(joined) => {
+            let mut seen = false;
+            kept.into_iter()
+                .filter_map(|h| match is_cookie(h) {
+                    false => Some(h),
+                    true if !seen => {
+                        seen = true;
+                        Some(joined)
+                    }
+                    true => None,
+                })
+                .collect()
+        }
+        None => kept,
+    };
 
     let mut map = HeaderMap::with_capacity(kept.len());
     let mut orig = OrigHeaderMap::with_capacity(kept.len());
@@ -1207,7 +1324,13 @@ fn forwardable(headers: &[Header], version: HttpVersion) -> Result<(HeaderMap, O
             moved.join(", ")
         )
     });
-    Ok((map, orig, reordered))
+    let cookies_joined = joined.is_some().then(|| {
+        format!(
+            "the request's {cookies} cookie lines were joined into one with \"; \" where the first was: the site may take it in HTTP/1.1, \
+             where a request carries one Cookie field (RFC 9113 8.2.3, RFC 9114 4.2.1); the record keeps the lines as they came"
+        )
+    });
+    Ok((map, orig, (reordered, cookies_joined)))
 }
 
 #[cfg(test)]
@@ -1221,19 +1344,19 @@ mod tests {
     #[test]
     fn forwardable_keeps_order_spelling_and_every_value() {
         let (map, orig, reordered) =
-            forwardable(&headers(&[(":method", "GET"), ("X-b", "2"), ("Connection", "close"), ("aCCept", "*/*"), ("X-b", "3")]), HttpVersion::H1)
+            forwardable(&headers(&[(":method", "GET"), ("X-b", "2"), ("Connection", "close"), ("aCCept", "*/*"), ("X-b", "3")]), HttpVersion::H1, false)
                 .unwrap();
         let spelled: Vec<String> = orig.iter().map(|(_, case)| String::from_utf8_lossy(case.as_ref()).into_owned()).collect();
         assert_eq!(spelled, ["X-b", "aCCept"]);
         assert_eq!(map.get_all("x-b").iter().collect::<Vec<_>>(), ["2", "3"]);
         assert_eq!(map.len(), 3);
-        assert!(reordered.unwrap().contains("X-b"));
+        assert!(reordered.0.unwrap().contains("X-b"));
     }
 
     #[test]
     fn a_header_that_cannot_be_sent_is_an_error() {
-        assert!(matches!(forwardable(&headers(&[("bad name", "1")]), HttpVersion::H1), Err(UpstreamError::Request(_))));
-        assert!(matches!(forwardable(&[Header::new("X", b"a\nb")], HttpVersion::H1), Err(UpstreamError::Request(_))));
+        assert!(matches!(forwardable(&headers(&[("bad name", "1")]), HttpVersion::H1, false), Err(UpstreamError::Request(_))));
+        assert!(matches!(forwardable(&[Header::new("X", b"a\nb")], HttpVersion::H1, false), Err(UpstreamError::Request(_))));
     }
 
     /// The guard for names: the client for clients from the network does not resolve a

@@ -20,10 +20,21 @@ use tokio::net::TcpStream;
 use common::*;
 use geist_core::control;
 
-/// The fake browser: `browser` in a directory of its own, and what it writes there.
+/// The fake browser: an app bundle (`Chromium.app` unless asked otherwise) whose program is
+/// the script below, and what that writes beside itself.
 struct Fake {
     dir: PathBuf,
     script: PathBuf,
+    /// The bundle: `<root>/fake browser/<name>.app`.
+    app: PathBuf,
+}
+
+/// An app bundle's `Info.plist`, with the identifier and program name given.
+fn info_plist(identifier: &str, program: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n<key>CFBundleExecutable</key>\n<string>{program}</string>\n<key>CFBundleIdentifier</key>\n<string>{identifier}</string>\n</dict>\n</plist>\n"
+    )
 }
 
 const SCRIPT: &str = r#"#!/bin/sh
@@ -48,16 +59,24 @@ while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done
 "#;
 
 impl Fake {
+    /// A fake Chromium.
     fn new(root: &Path, with_helper: bool) -> Fake {
-        let dir = root.join("fake browser");
+        Fake::bundle(root, "Chromium", "org.chromium.Chromium", with_helper)
+    }
+
+    /// A fake app `<name>.app` whose bundle says it is `identifier`.
+    fn bundle(root: &Path, name: &str, identifier: &str, with_helper: bool) -> Fake {
+        let app = root.join("fake browser").join(format!("{name}.app"));
+        let dir = app.join("Contents").join("MacOS");
         std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("browser");
+        std::fs::write(app.join("Contents").join("Info.plist"), info_plist(identifier, name)).unwrap();
+        let script = dir.join(name);
         std::fs::write(&script, SCRIPT).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         if with_helper {
             std::fs::write(dir.join("with-helper"), "").unwrap();
         }
-        Fake { dir, script }
+        Fake { dir, script, app }
     }
 
     fn file(&self, name: &str) -> Option<String> {
@@ -138,12 +157,71 @@ trait BrowserAt {
     }
 }
 
-/// The base64 SHA-256 of the CA's SubjectPublicKeyInfo, worked out here from `ca.pem`.
+/// The DER inside the first PEM block of `pem` labelled `label`.
+fn pem_der(pem: &str, label: &str) -> Vec<u8> {
+    let begin = format!("-----BEGIN {label}-----");
+    let body = pem.split(&begin).nth(1).and_then(|rest| rest.split("-----END").next()).unwrap_or_else(|| panic!("no {label} in {pem}"));
+    base64::engine::general_purpose::STANDARD.decode(body.split_whitespace().collect::<String>()).unwrap()
+}
+
+/// One DER element at `at`: its tag, where its content begins, and where it ends.
+fn der_element(der: &[u8], at: usize) -> (u8, usize, usize) {
+    let tag = der[at];
+    let first = der[at + 1];
+    let (len, header) = if first & 0x80 == 0 {
+        (usize::from(first), 2)
+    } else {
+        let n = usize::from(first & 0x7f);
+        (der[at + 2..at + 2 + n].iter().fold(0usize, |len, b| len << 8 | usize::from(*b)), 2 + n)
+    };
+    (tag, at + header, at + header + len)
+}
+
+/// The SubjectPublicKeyInfo of a certificate, found by a walk of the tests' own through its
+/// DER (RFC 5280 4.1): the seventh element of the TBSCertificate, the sixth without the
+/// explicit version.
+fn spki_by_walk(cert: &[u8]) -> Vec<u8> {
+    let (_, cert_body, _) = der_element(cert, 0);
+    let (tag, tbs_body, tbs_end) = der_element(cert, cert_body);
+    assert_eq!(tag, 0x30);
+    let mut at = tbs_body;
+    let mut elements = Vec::new();
+    while at < tbs_end {
+        let (tag, _, end) = der_element(cert, at);
+        elements.push((tag, at, end));
+        at = end;
+    }
+    let skip = usize::from(elements[0].0 == 0xa0);
+    let (tag, from, to) = elements[skip + 5];
+    assert_eq!(tag, 0x30, "the SubjectPublicKeyInfo is a SEQUENCE");
+    cert[from..to].to_vec()
+}
+
+/// The base64 SHA-256 of the CA's SubjectPublicKeyInfo, worked out here without the
+/// proxy's way of reading certificates: by a DER walk of the tests' own and, when the
+/// machine has `openssl`, by what `openssl x509 -pubkey` takes out of `ca.pem`. Every way
+/// that could be taken must agree; their one answer is returned.
 fn pin_of(ca_pem: &str) -> String {
     use sha2::Digest as _;
-    let (_, pem) = x509_parser::pem::parse_x509_pem(ca_pem.as_bytes()).unwrap();
-    let cert = pem.parse_x509().unwrap();
-    base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(cert.public_key().raw))
+    let pin = |spki: &[u8]| base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(spki));
+    let walked = pin(&spki_by_walk(&pem_der(ca_pem, "CERTIFICATE")));
+    let by_openssl = std::process::Command::new("openssl")
+        .args(["x509", "-pubkey", "-noout"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child.stdin.take()?.write_all(ca_pem.as_bytes()).ok()?;
+            let out = child.wait_with_output().ok()?;
+            out.status.success().then(|| pin(&pem_der(&String::from_utf8_lossy(&out.stdout), "PUBLIC KEY")))
+        });
+    if let Some(by_openssl) = by_openssl {
+        assert_eq!(walked, by_openssl, "the DER walk and openssl found different keys");
+    }
+    walked
 }
 
 /// A launch with the recipe of the stage 6 findings: the resolver rule to the proxy's port,
@@ -182,6 +260,8 @@ async fn a_launched_browser_gets_the_recipe_and_quits_on_sigterm() {
     assert_eq!(status["running"]["mode"], "hosts", "{status}");
     assert_eq!(status["running"]["hosts"], json!(["video.example.com", "www.example.org"]), "{status}");
     assert_eq!(status["profile"], profile.display().to_string(), "{status}");
+    assert_eq!((status["at"].as_str(), reply["h3"].as_str()), (Some(format!("127.0.0.1:{port}").as_str()), Some(format!("127.0.0.1:{port}").as_str())), "{status}");
+    assert_eq!((reply["browser"].as_str(), status["running"]["browser"].as_str()), (Some("Chromium"), Some("Chromium")), "{reply}");
     // One at a time.
     let again = proxy.ask(json!({"cmd": "browser", "op": "launch", "executable": fake.script}));
     assert_eq!(again["ok"], false, "{again}");
@@ -225,6 +305,72 @@ async fn http3_everywhere_forces_every_origin_and_what_is_not_a_launch_is_refuse
     assert!(gone(fake.pid("pid").unwrap()).await);
 }
 
+/// Only Google Chrome, Chromium or Chrome for Testing is launched, as its bundle's
+/// `CFBundleIdentifier` says: another browser (Safari, Firefox) would ignore the recipe,
+/// open the user's own profile and still have the proxy port take it for its browser. On
+/// macOS a browser is an app bundle: a program in none is refused too.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_google_chrome_chromium_or_chrome_for_testing_is_launched() {
+    let proxy = proxy(|_| {}).await;
+    let others = tempfile::tempdir().unwrap();
+    for (name, identifier) in [("Safari", "com.apple.Safari"), ("Firefox", "org.mozilla.firefox")] {
+        let fake = Fake::bundle(&others.path().join(name), name, identifier, false);
+        for executable in [&fake.app, &fake.script] {
+            let reply = proxy.ask(json!({"cmd": "browser", "op": "launch", "executable": executable}));
+            assert_eq!(reply["ok"], false, "{name} was launched: {reply}");
+            let why = reply["error"].as_str().unwrap();
+            assert!(why.contains(identifier) && why.contains("Google Chrome, Chromium or Chrome for Testing"), "{reply}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(fake.file("argv").is_none(), "{name} was started");
+    }
+    let bare = others.path().join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::write(bare.join("chrome"), SCRIPT).unwrap();
+    std::fs::set_permissions(bare.join("chrome"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let reply = proxy.ask(json!({"cmd": "browser", "op": "launch", "executable": bare.join("chrome")}));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("app bundle"), "{reply}");
+    assert!(!bare.join("argv").exists(), "a program in no bundle was started");
+
+    for (name, identifier) in [("Google Chrome for Testing", "com.google.chrome.for.testing"), ("Chromium", "org.chromium.Chromium"), ("Google Chrome", "com.google.Chrome")] {
+        let fake = Fake::bundle(&others.path().join(name), name, identifier, false);
+        let reply = proxy.ask(json!({"cmd": "browser", "op": "launch", "executable": fake.app}));
+        assert_eq!(reply["ok"], true, "{name}: {reply}");
+        fake.argv().await;
+        // The updater is Google Chrome's (not that of Chrome for Testing or Chromium).
+        assert_eq!(reply["notes"].to_string().contains("updater"), identifier == "com.google.Chrome", "{name}: {reply}");
+        assert_eq!(proxy.ask(json!({"cmd": "browser", "op": "quit"}))["ok"], true);
+        assert!(gone(fake.pid("pid").unwrap()).await);
+    }
+}
+
+/// HTTP/3 everywhere forces every https site onto QUIC, with no fallback to TCP; the QUIC of
+/// a site the proxy does not read (`--passthrough`, or outside `--focus`) has nowhere to go
+/// from the `--h3` listener (the port its URL named is not in its hello), so such a site
+/// would never load. A launch in that mode is refused while the proxy has either list;
+/// real behaviour (which falls back to TCP) is launched as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn http3_everywhere_is_refused_beside_sites_that_are_not_read() {
+    for (list, configure) in [
+        ("--passthrough", Box::new(|cfg: &mut geist_core::Config| cfg.passthrough = vec!["bank.example".into()]) as Box<dyn FnOnce(&mut geist_core::Config)>),
+        ("--focus", Box::new(|cfg: &mut geist_core::Config| cfg.focus = vec!["video.example.com".into()])),
+    ] {
+        let proxy = proxy(configure).await;
+        let fake = Fake::new(proxy.tmp.path(), false);
+        let reply = proxy.ask(json!({"cmd": "browser", "op": "launch", "executable": fake.script, "h3_all": true}));
+        assert_eq!(reply["ok"], false, "{list}: {reply}");
+        let why = reply["error"].as_str().unwrap();
+        assert!(why.contains(list) && why.contains("HTTP/3 everywhere"), "{list}: {reply}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(fake.file("argv").is_none(), "{list}: it was started");
+        let reply = proxy.ask(json!({"cmd": "browser", "op": "launch", "executable": fake.script, "h3_hosts": ["video.example.com"]}));
+        assert_eq!(reply["ok"], true, "{list}: {reply}");
+        fake.argv().await;
+        assert_eq!(proxy.ask(json!({"cmd": "browser", "op": "quit"}))["ok"], true);
+    }
+}
+
 /// After the browser's own process has gone, what is left that names the profile as its
 /// own (a helper, the crash handler) is ended too; a process that only mentions the path
 /// is not touched.
@@ -264,6 +410,101 @@ async fn stopping_the_proxy_quits_the_browser() {
     proxy.running.take().unwrap().stop().await;
     assert_eq!(fake.file("term").as_deref(), Some("term\n"));
     assert!(gone(pid).await);
+}
+
+/// Starts `fake` by hand as a browser on `profile` would run: what a proxy that is gone
+/// (killed) leaves behind.
+fn left_behind(fake: &Fake, profile: &Path) -> std::process::Child {
+    std::fs::create_dir_all(profile).unwrap();
+    std::process::Command::new(&fake.script).arg(format!("--user-data-dir={}", profile.display())).arg("about:blank").spawn().unwrap()
+}
+
+/// A browser on the profile that no proxy that is still there launched (its proxy was
+/// killed: a lock naming a process that is gone and a control socket nobody answers) is
+/// ended before a launch, and the launch says so. Without that the new browser would hand
+/// its window to the old one and quit (Chrome's own singleton), and the old one goes to a
+/// proxy that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_left_by_a_proxy_that_is_gone_is_ended_before_a_launch() {
+    let proxy = proxy(|_| {}).await;
+    let profile = proxy.tmp.path().join("ca").join("browser-profile");
+    let old_root = tempfile::tempdir().unwrap();
+    let old = Fake::new(old_root.path(), false);
+    let mut old_child = left_behind(&old, &profile);
+    old.argv().await;
+    let old_pid = old.pid("pid").unwrap();
+    // The lock of a proxy that was killed: its process is gone, its socket answers nobody.
+    let mut dead = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    dead.wait().unwrap();
+    std::fs::write(
+        profile.join(geist_core::browser::OWNER_FILE),
+        json!({"proxy_pid": dead.id(), "instance": "a proxy that was killed", "control": proxy.tmp.path().join("gone.sock"), "http": "127.0.0.1:1", "browser_pid": old_pid}).to_string(),
+    )
+    .unwrap();
+
+    let fake = Fake::new(proxy.tmp.path(), false);
+    let reply = proxy.ask(json!({"cmd": "browser", "op": "launch", "executable": fake.script}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(gone(old_pid).await, "the browser left behind still runs beside the new one");
+    let _ = old_child.wait();
+    assert_eq!(old.file("term").as_deref(), Some("term\n"), "it was not sent SIGTERM first");
+    let notes = reply["notes"].to_string();
+    assert!(notes.contains(&format!("pid {old_pid}")) && notes.contains("ended"), "the launch did not say so: {reply}");
+    fake.argv().await;
+    // The lock is this proxy's now.
+    let owner: Value = serde_json::from_slice(&std::fs::read(profile.join(geist_core::browser::OWNER_FILE)).unwrap()).unwrap();
+    assert_eq!((owner["proxy_pid"].as_u64(), owner["browser_pid"].as_u64()), (Some(u64::from(std::process::id())), Some(u64::from(fake.pid("pid").unwrap()))), "{owner}");
+    assert_eq!(owner["control"], proxy.control().display().to_string(), "{owner}");
+    assert_eq!(proxy.ask(json!({"cmd": "browser", "op": "status"}))["owner"], owner);
+    assert_eq!(proxy.ask(json!({"cmd": "browser", "op": "quit"}))["ok"], true);
+    assert!(!profile.join(geist_core::browser::OWNER_FILE).exists(), "the lock outlived the quit");
+}
+
+/// Two proxies that share a configuration directory share the profile: the second one
+/// neither launches beside the first one's browser nor ends it on `quit`; it takes the
+/// profile over only when asked to (`take_over`), and then the first one leaves the new
+/// browser alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_proxies_on_one_profile_do_not_take_each_others_browser() {
+    let first = proxy(|_| {}).await;
+    let config = first.tmp.path().join("ca");
+    let second = proxy(|cfg| cfg.ca_dir = config.clone()).await;
+    let (fake_a, fake_b) = (Fake::new(first.tmp.path(), false), Fake::new(second.tmp.path(), false));
+    assert_eq!(first.ask(json!({"cmd": "browser", "op": "launch", "executable": fake_a.script}))["ok"], true);
+    fake_a.argv().await;
+    let pid_a = fake_a.pid("pid").unwrap();
+
+    // The second proxy refuses to launch beside it, and says whose it is.
+    let refused = second.ask(json!({"cmd": "browser", "op": "launch", "executable": fake_b.script}));
+    assert_eq!(refused["ok"], false, "{refused}");
+    let why = refused["error"].as_str().unwrap();
+    assert!(why.contains(&first.control().display().to_string()) && why.contains("take"), "{refused}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(fake_b.file("argv").is_none(), "a second browser was started on the profile");
+    // Nor does its `quit` end the first one's browser.
+    let quit = second.ask(json!({"cmd": "browser", "op": "quit"}));
+    assert_eq!(quit["ok"], false, "{quit}");
+    assert!(quit["error"].as_str().unwrap().contains(&first.control().display().to_string()), "{quit}");
+    assert!(alive(pid_a), "the second proxy's quit ended the first one's browser");
+    assert!(fake_a.file("term").is_none());
+
+    // Asked to take it over, it ends the first one's browser and launches its own.
+    let taken = second.ask(json!({"cmd": "browser", "op": "launch", "executable": fake_b.script, "take_over": true}));
+    assert_eq!(taken["ok"], true, "{taken}");
+    assert!(gone(pid_a).await, "the first proxy's browser was not ended");
+    assert_eq!(fake_a.file("term").as_deref(), Some("term\n"));
+    assert!(taken["notes"].to_string().contains(&format!("pid {pid_a}")), "{taken}");
+    fake_b.argv().await;
+    let pid_b = fake_b.pid("pid").unwrap();
+    // The first proxy knows its browser is gone, and its quit leaves the new one alone.
+    assert_eq!(first.ask(json!({"cmd": "browser", "op": "status"}))["running"], Value::Null);
+    let quit = first.ask(json!({"cmd": "browser", "op": "quit"}));
+    assert_eq!(quit["ok"], true, "{quit}");
+    assert_eq!(quit["quit"]["leftovers"], json!([]), "{quit}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(alive(pid_b), "the first proxy's quit ended the browser the second one launched");
+    assert_eq!(second.ask(json!({"cmd": "browser", "op": "quit"}))["ok"], true);
+    assert!(gone(pid_b).await);
 }
 
 /// The hosts whose responses offered HTTP/3 (`Alt-Svc: h3=…`) are what the next launch is
@@ -339,6 +580,56 @@ async fn a_tls_client_without_connect_reaches_its_site_by_sni() {
     assert!(tls_connect_without_sni(io, &proxy.ca_pem(), "localhost", &["http/1.1"]).await.is_err());
     let entries = proxy.entries(3).await;
     assert!(entries[2].json["reason"].as_str().unwrap().contains("names no server"), "{}", entries[2].line);
+    assert_eq!(proxy.ask(json!({"cmd": "browser", "op": "quit"}))["ok"], true);
+}
+
+/// While a browser it launched runs, every other client of the proxy port is served as it
+/// always was: inside a `CONNECT` tunnel the requests go where the tunnel goes, whatever their
+/// `Host` says (plain HTTP and TLS alike), and a request in absolute form goes to its URL and
+/// is not taken for the browser's.
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_and_absolute_form_clients_are_unchanged_while_a_browser_runs() {
+    let (plain_a, plain_b) = (origin_raw_h1(), origin_raw_h1());
+    let (tls_a, tls_b) = (origin_tls(&["http/1.1"]), origin_tls(&["http/1.1"]));
+    let roots = format!("{}{}", tls_a.root_pem, tls_b.root_pem);
+    let proxy = proxy(|cfg| cfg.upstream.extra_roots_pem = Some(roots)).await;
+    let fake = Fake::new(proxy.tmp.path(), false);
+    assert_eq!(proxy.ask(json!({"cmd": "browser", "op": "launch", "executable": fake.script}))["ok"], true);
+    fake.argv().await;
+
+    // `curl -p -x http://proxy http://A/marker -H "Host: B"`: a tunnel to A, a request in it
+    // whose Host names B.
+    let mut tunnel = connect_through(proxy.addr, &plain_a.authority()).await;
+    tunnel.write_all(format!("GET /in-tunnel HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", plain_b.authority()).as_bytes()).await.unwrap();
+    let answer = String::from_utf8_lossy(&read_to_close(&mut tunnel).await).into_owned();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(plain_a.seen().iter().map(|s| s.target.as_str()).collect::<Vec<_>>(), ["/in-tunnel"], "the request did not go where its tunnel goes");
+    assert!(plain_b.seen().is_empty(), "the request in a CONNECT tunnel went where its Host said: {:?}", plain_b.seen());
+
+    // The same over TLS inside the tunnel.
+    let tunnel = connect_through(proxy.addr, &format!("localhost:{}", tls_a.addr.port())).await;
+    let mut tls = tls_connect(tunnel, &proxy.ca_pem(), "localhost", &["http/1.1"]).await.unwrap();
+    tls.write_all(format!("GET /in-tls-tunnel HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n", tls_b.addr.port()).as_bytes()).await.unwrap();
+    let answer = String::from_utf8_lossy(&read_to_close(&mut tls).await).into_owned();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(tls_a.seen().iter().map(|s| s.target.as_str()).collect::<Vec<_>>(), ["/in-tls-tunnel"], "the request did not go where its tunnel goes");
+    assert!(tls_b.seen().is_empty(), "the request in a CONNECT tunnel went where its Host said: {:?}", tls_b.seen());
+
+    // Absolute form: the URL, and a connection of a proxy client, not of the browser.
+    let res = raw_exchange(proxy.addr, "GET", format!("GET {} HTTP/1.1\r\nHost: {}\r\n\r\n", plain_a.url("/absolute"), plain_b.authority()).as_bytes()).await;
+    assert_eq!(res.status, 200, "{}", res.head);
+    assert_eq!(plain_a.seen().last().unwrap().target, "/absolute");
+    assert!(plain_b.seen().is_empty());
+    let entries = proxy.entries(3).await;
+    let absolute = entries.iter().find(|e| e.json["url"].as_str().is_some_and(|url| url.ends_with("/absolute"))).unwrap();
+    let record: Value = serde_json::from_str(&proxy.reader().connection_json(absolute.json["conn"].as_u64().unwrap()).unwrap()).unwrap();
+    assert_eq!(record["via"], "plain", "{record}");
+    for entry in &entries {
+        let record: Value = serde_json::from_str(&proxy.reader().connection_json(entry.json["conn"].as_u64().unwrap()).unwrap()).unwrap();
+        assert_ne!(record["via"], "browser", "{}: {record}", entry.line);
+    }
+    let index = std::fs::read_to_string(proxy.session_dir().join("index.jsonl")).unwrap();
+    assert!(!index.contains("\"via\":\"browser\""), "{index}");
     assert_eq!(proxy.ask(json!({"cmd": "browser", "op": "quit"}))["ok"], true);
 }
 

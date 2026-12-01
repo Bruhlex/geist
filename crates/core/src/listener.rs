@@ -100,6 +100,12 @@ pub(crate) struct Shared {
     pub h3_upstream: crate::H3Upstream,
     /// The browser this proxy launched ([`crate::browser`]), while it has one.
     pub browser: Mutex<Option<crate::browser::Running>>,
+    /// What each client (a WireGuard device, an address at the `--h3` listener) holds of
+    /// `connections`, its TCP and its QUIC connections together.
+    pub shares: Arc<crate::wg::stack::Shares>,
+    /// This run's own id among proxies: the browser profile's lock names it (two proxies in
+    /// one process have one process id).
+    pub instance: String,
 }
 
 impl Shared {
@@ -545,6 +551,9 @@ async fn proxy_connect<IO: Io>(connect: ConnectRequest<IO>, ctx: &ConnCtx) {
     if io.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.is_err() || io.flush().await.is_err() {
         return;
     }
+    // A client that asks for a tunnel is a proxy client, whoever else runs: what is in the
+    // tunnel goes where the tunnel goes, never where a request's `Host` says.
+    let ctx = &ConnCtx { transparent: false, ..ctx.clone() };
     crate::tls::after_connect(io, &host, port, "connect", ctx).await;
 }
 
@@ -573,6 +582,13 @@ pub(crate) fn host_of(url: &str) -> String {
         return v6.split(']').next().unwrap_or_default().to_string();
     }
     authority.split(':').next().unwrap_or_default().to_string()
+}
+
+/// The client of a stream (HTTP/2, HTTP/3) cut the exchange off — reset its stream, stopped
+/// reading the response (STOP_SENDING), went away: said on its record, which ends
+/// incomplete.
+fn cut_off(record: &mut ExchangeWriter, why: &io::Error) {
+    record.note(&format!("the client cut the exchange off: {why}"));
 }
 
 /// A short answer of the proxy's own.
@@ -632,6 +648,10 @@ fn recorded<'a>(ctx: &'a ConnCtx, own: &'a mut Option<(ConnCtx, Closing)>) -> &'
     }
     let (ctx, _) = own.get_or_insert_with(|| {
         let conn = ctx.begin_record("", if ctx.transparent { "browser" } else { "plain" });
+        // The launched browser's plain HTTP is read here as every proxy client's is.
+        if ctx.transparent {
+            conn.intercepted(true);
+        }
         let closing = conn.closing();
         (ConnCtx { conn: Some(conn), ..ctx.clone() }, closing)
     });
@@ -649,6 +669,13 @@ pub(crate) async fn serve_http1<IO: Io>(io: IO, scheme: &str, authority: Option<
     let mut seen = Vec::new();
     let limits = ctx.shared.limits;
     let mut own = None;
+    // Whether the connection is the launched browser's ([`ConnCtx::transparent`]). TLS that
+    // came without CONNECT is (it has a tunnel's authority here). On the proxy port it is
+    // decided by the first request: in origin form it is the browser's, sent here by its
+    // resolver rule; in absolute form (or a CONNECT) it is a proxy client's, as every client
+    // of the port was before a browser ran. A head that cannot be read is nobody's.
+    let undecided = authority.is_none() && ctx.transparent;
+    let mut here = ConnCtx { transparent: ctx.transparent && !undecided, ..ctx.clone() };
     loop {
         // Idle: before the first request and between requests. Nothing is taken from the
         // connection here, so nothing is lost when the wait is given up.
@@ -664,13 +691,13 @@ pub(crate) async fn serve_http1<IO: Io>(io: IO, scheme: &str, authority: Option<
             Err(_) => {
                 seen.truncate(http1::MAX_HEAD);
                 let reason = format!("the request head was not complete after {} s", limits.head.as_secs_f32());
-                record_rejected(recorded(ctx, &mut own), "-", "-", Vec::new(), &seen, &format!("{reason}; the proxy answered 408"));
+                record_rejected(recorded(&here, &mut own), "-", "-", Vec::new(), &seen, &format!("{reason}; the proxy answered 408"));
                 let _ = w.write_all(&simple_response(408, "Request Timeout", &reason, true)).await;
                 break;
             }
             Ok(Err(e)) => {
                 let reason = e.to_string();
-                record_rejected(recorded(ctx, &mut own), "-", "-", Vec::new(), &seen, &format!("{reason}; the proxy answered 400"));
+                record_rejected(recorded(&here, &mut own), "-", "-", Vec::new(), &seen, &format!("{reason}; the proxy answered 400"));
                 let _ = w.write_all(&simple_response(400, "Bad Request", &reason, true)).await;
                 break;
             }
@@ -680,12 +707,15 @@ pub(crate) async fn serve_http1<IO: Io>(io: IO, scheme: &str, authority: Option<
             let io = r.into_inner().unsplit(w);
             return Some(ConnectRequest { head, io: Rewind::new(io, buffered) });
         }
+        if undecided && own.is_none() {
+            here.transparent = head.target.starts_with('/');
+        }
         // The launched browser's request in origin form says where it goes in `Host` alone:
         // the proxy port's own requests (`http://`) and those in its TLS, whose name says
         // nothing of the port. Never to the proxy itself.
-        let from_host = (ctx.transparent && head.target.starts_with('/')).then(|| http1::header(&head.headers, "host").map(|host| String::from_utf8_lossy(host).trim().to_string())).flatten();
+        let from_host = (here.transparent && head.target.starts_with('/')).then(|| http1::header(&head.headers, "host").map(|host| String::from_utf8_lossy(host).trim().to_string())).flatten();
         let authority = from_host.as_deref().filter(|host| !host.is_empty()).or(authority);
-        let ctx = recorded(ctx, &mut own);
+        let ctx = recorded(&here, &mut own);
         if ctx.transparent
             && let Some((host, port)) = authority.and_then(|authority| crate::tls::url_target(&format!("{scheme}://{authority}/"), scheme))
             && is_the_proxy(&ctx.shared, &host, port).await
@@ -1153,7 +1183,7 @@ where
     // The site's head goes on the record; what the rules make of it is what is delivered.
     let without_body = |status: u16| head.method.eq_ignore_ascii_case("HEAD") || (100..200).contains(&status) || status == 204 || status == 304;
     let mut answer = crate::rules::apply::response(ruled.as_deref(), &mut record, res.status, &res.headers, without_body(res.status));
-    if let Some(why) = &res.reordered {
+    for why in res.reordered.iter().chain(&res.notes) {
         record.note(why);
     }
     let res_trailers = res.trailers;
@@ -1644,7 +1674,10 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
                 Buffered::TooLarge { head, .. } => Buffered::TooLarge { head, rest: () },
                 Buffered::Broken { head, error } => Buffered::Broken { head, error },
             }),
-            _ = out.cancelled() => None,
+            why = out.cancelled() => {
+                cut_off(&mut record, &why);
+                None
+            }
         };
         match read {
             Some(Buffered::Whole(body)) => {
@@ -1685,7 +1718,10 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
             recv.park(true);
             let decision = tokio::select! {
                 decision = shared.holds.hold_as(holding) => Some(decision),
-                _ = out.cancelled() => None,
+                why = out.cancelled() => {
+                    cut_off(&mut record, &why);
+                    None
+                }
             };
             recv.park(false);
             // Ended here, the client gets no answer: its stream is reset.
@@ -1769,7 +1805,10 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
         tokio::select! {
             answer = &mut send => break Some(answer),
             _ = upload.step(&mut record), if upload.active() => {}
-            _ = out.cancelled() => break None,
+            why = out.cancelled() => {
+                cut_off(&mut record, &why);
+                break None;
+            }
         }
     };
     let res = match answer {
@@ -1830,7 +1869,7 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
     // The site's head goes on the record; what the rules make of it is what is delivered.
     let without_body = method_was_head || (100..200).contains(&res.status) || res.status == 204 || res.status == 304;
     let mut answer = crate::rules::apply::response(ruled.as_deref(), &mut record, res.status, &res.headers, without_body);
-    if let Some(why) = &res.reordered {
+    for why in res.reordered.iter().chain(&res.notes) {
         record.note(why);
     }
     let res_trailers = res.trailers;
@@ -1848,7 +1887,10 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
             tokio::select! {
                 read = &mut buffering => break Some(read),
                 _ = upload.step(&mut record), if upload.active() => {}
-                _ = out.cancelled() => break None,
+                why = out.cancelled() => {
+                    cut_off(&mut record, &why);
+                    break None;
+                }
             }
         };
         body = match read {
@@ -1892,7 +1934,10 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
                 tokio::select! {
                     decision = &mut waiting => break Some(decision),
                     _ = upload.step(&mut record), if upload.active() => {}
-                    _ = out.cancelled() => break None,
+                    why = out.cancelled() => {
+                        cut_off(&mut record, &why);
+                        break None;
+                    }
                 }
             };
             // Ended here, the client gets no answer: its stream is reset.
@@ -1934,9 +1979,15 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
             written = out.sent(), if sending => match written {
                 Ok(()) => sending = false,
                 // The client reset the stream or its connection is gone.
-                Err(_) => break Outcome::Incomplete,
+                Err(why) => {
+                    cut_off(&mut record, &why);
+                    break Outcome::Incomplete;
+                }
             },
-            _ = out.cancelled(), if !sending => break Outcome::Incomplete,
+            why = out.cancelled(), if !sending => {
+                cut_off(&mut record, &why);
+                break Outcome::Incomplete;
+            }
             // One piece at a time: a slow client slows the site down instead of filling memory.
             piece = body.next(), if !sending && !body_done => match piece {
                 Some(Ok(piece)) => {

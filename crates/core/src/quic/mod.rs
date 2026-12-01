@@ -22,11 +22,16 @@
 //! What a client may take: a connection is one of the proxy's client connections — a place
 //! under its limit ([`crate::Limits::max_connections`], which the limit on open files sets:
 //! a connection's record holds a file open, its requests the upstream client's) and a
-//! device's share of it, as for TCP; beyond, it is refused (CONNECTION_REFUSED). While
+//! device's share of it, which its TCP connections in the tunnel count against too
+//! ([`crate::wg::stack::Shares`]); beyond, it is refused (CONNECTION_REFUSED). While
 //! [`RETRY_WHEN_HANDSHAKING`] handshakes or more are under way, a client whose address is
 //! not proven yet is asked to prove it with a Retry first; before that no more than three
 //! times what came from an address goes to it (RFC 9000 8.1; kept by the demux's socket as
-//! well, as `quinn` lets one datagram more through). A connection has at most
+//! well, as `quinn` lets one datagram more through), until `quinn` has validated it. What
+//! waits before a connection is served is shared out by client too (a device, an address at
+//! the listener): flows being decided about, connections waiting for `quinn`, ways back. A
+//! datagram with a client's Initial shorter than 1200 bytes is discarded unread (RFC 9000
+//! 14.1). A connection has at most
 //! [`crate::Limits::max_h2_streams`] requests open, a window of [`STREAM_WINDOW`] per
 //! stream and [`CONNECTION_WINDOW`] in all, and ends after [`crate::Limits::idle`] of
 //! silence. No session ticket is ever issued, so no client can come back with 0-RTT data
@@ -75,29 +80,43 @@ pub const CONNECTION_WINDOW: u32 = 4 * 1024 * 1024;
 /// decoder); the rest is room for what a client adds (GREASE).
 const MAX_UNI_STREAMS: u32 = 16;
 /// How many connections may wait between the decision to read them and `quinn` taking them
-/// (a flood of Initials ends up here, then in Retry); and for how long.
+/// (a flood of Initials ends up here, then in Retry), of one client (a device, an address at
+/// the listener), and for how long.
 const MAX_PENDING: usize = 1024;
+const MAX_PENDING_PER_SOURCE: usize = MAX_PENDING / 4;
 const PENDING_TTL: Duration = Duration::from_secs(20);
-/// How many ways back there may be, and how long one nobody uses is kept.
+/// How many ways back there may be, of one client, and how long one nobody uses is kept.
 const MAX_ROUTES: usize = 8192;
+const MAX_ROUTES_PER_SOURCE: usize = MAX_ROUTES / 8;
 const ROUTE_IDLE: Duration = Duration::from_secs(30);
+/// What the `--h3` listener does not answer is said in the index this many times per client
+/// address in [`NOT_ANSWERED_INTERVAL`]; the rest of that while is one line that counts it.
+pub const NOT_ANSWERED_LINES: u32 = 8;
+pub const NOT_ANSWERED_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a stop waits for the closes to be on their way.
 const CLOSE_PATIENCE: Duration = Duration::from_millis(250);
 
-/// Who a client is, for its share of the connections.
+/// Who a client is, for its share of the connections and of what the QUIC side holds: a
+/// WireGuard device, or an address at the `--h3` listener.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Source {
+pub(crate) enum Source {
     Peer(PeerId),
     Address(IpAddr),
 }
 
-impl Source {
-    fn of(via: &Via, client: SocketAddr) -> Source {
-        match via {
-            Via::Tunnel { peer, .. } => Source::Peer(*peer),
-            Via::Listener(_) => Source::Address(client.ip()),
-        }
-    }
+/// Why a connection the demux decided to read was not admitted, and what it came with.
+pub(crate) struct Refused {
+    pub held: Vec<Vec<u8>>,
+    pub why: String,
+}
+
+/// What was not answered at the listener from one address in the while that began `since`:
+/// how many lines were written, and how many more were only counted (and the last reason).
+struct Unanswered {
+    since: Instant,
+    lines: u32,
+    more: u64,
+    last: String,
 }
 
 /// A connection the demux decided to read, waiting for `quinn` to bring it.
@@ -123,10 +142,39 @@ struct Live {
 struct State {
     pending: HashMap<(SocketAddr, Vec<u8>), Pending>,
     order: VecDeque<(SocketAddr, Vec<u8>)>,
+    /// How many of `pending` each client has.
+    pending_of: HashMap<Source, usize>,
     live: HashMap<u64, Live>,
-    per_source: HashMap<Source, usize>,
     handshaking: usize,
     next: u64,
+    /// What the listener did not answer, by client address, in the while that is going on.
+    unanswered: HashMap<IpAddr, Unanswered>,
+}
+
+impl State {
+    fn add_pending(&mut self, key: (SocketAddr, Vec<u8>), pending: Pending) {
+        *self.pending_of.entry(Source::of(&pending.via, pending.client)).or_default() += 1;
+        self.order.push_back(key.clone());
+        if let Some(old) = self.pending.insert(key, pending) {
+            self.uncount_pending(&old);
+        }
+    }
+
+    fn remove_pending(&mut self, key: &(SocketAddr, Vec<u8>)) -> Option<Pending> {
+        let pending = self.pending.remove(key)?;
+        self.uncount_pending(&pending);
+        Some(pending)
+    }
+
+    fn uncount_pending(&mut self, pending: &Pending) {
+        let source = Source::of(&pending.via, pending.client);
+        if let Some(count) = self.pending_of.get_mut(&source) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.pending_of.remove(&source);
+            }
+        }
+    }
 }
 
 /// The QUIC server side of a running proxy: one `quinn` endpoint for every source.
@@ -310,11 +358,30 @@ impl QuicSide {
 
     /// A connection the demux decided to read: its way back, its packets' log, what is
     /// known of it for when `quinn` brings it; then its datagrams so far, to `quinn`.
-    /// `Err` when there is no room for one more.
-    fn admit(&self, via: &Via, client: SocketAddr, local: SocketAddr, opened: Opened, held: Vec<Vec<u8>>) -> Result<(), ()> {
-        let Some(back) = Back::of(via, client, local) else { return Err(()) };
-        if self.routes.len() >= MAX_ROUTES {
-            return Err(());
+    /// Refused when there is no room for one more: in all, or for its client, which has a
+    /// share of the ways back and of what waits for `quinn` so that no one client crowds the
+    /// others out.
+    fn admit(&self, via: &Via, client: SocketAddr, local: SocketAddr, opened: Opened, held: Vec<Vec<u8>>) -> Result<(), Refused> {
+        let source = Source::of(via, client);
+        let refused = |why: String| Err(Refused { held: Vec::new(), why: format!("no room for one more QUIC connection: {why}") });
+        let Some(back) = Back::of(via, client, local) else { return refused("no way back to the client".to_string()).map_err(|r| Refused { held, ..r }) };
+        // One lock at a time: `moved` holds the state's while it looks at the ways back.
+        let full = {
+            let routes = self.routes.lock();
+            if routes.len() >= MAX_ROUTES {
+                Some(format!("the proxy keeps {MAX_ROUTES} ways back to clients, and that many are in use"))
+            } else if routes.of(&source) >= MAX_ROUTES_PER_SOURCE {
+                Some(format!("{} has {MAX_ROUTES_PER_SOURCE} ways back from the proxy, its share", source.said()))
+            } else {
+                None
+            }
+        };
+        let full = full.or_else(|| {
+            (self.lock().pending_of.get(&source).copied().unwrap_or(0) >= MAX_PENDING_PER_SOURCE)
+                .then(|| format!("{MAX_PENDING_PER_SOURCE} connections of {} wait for the QUIC stack, its share", source.said()))
+        });
+        if let Some(why) = full {
+            return refused(why).map_err(|r| Refused { held, ..r });
         }
         let wire = Wire::new(self.session.clone());
         let route = Arc::new(Route::new(back, Some(wire.clone()), opened.dcid.clone()));
@@ -322,13 +389,11 @@ impl QuicSide {
         {
             let mut st = self.lock();
             let key = (client, opened.dcid.clone());
-            if st.pending.len() >= MAX_PENDING
-                && let Some(oldest) = st.order.pop_front()
-            {
-                st.pending.remove(&oldest);
+            while st.pending.len() >= MAX_PENDING {
+                let Some(oldest) = st.order.pop_front() else { break };
+                st.remove_pending(&oldest);
             }
-            st.order.push_back(key.clone());
-            st.pending.insert(key, Pending { at: Instant::now(), via: via.clone(), client, local, opened, wire, retried: false });
+            st.add_pending(key, Pending { at: Instant::now(), via: via.clone(), client, local, opened, wire, retried: false });
         }
         for datagram in held {
             self.deliver(&route, client, local.ip(), datagram);
@@ -345,7 +410,7 @@ impl QuicSide {
         if let Some(route) = routes.get(&(client, local.ip())) {
             return Some(route.clone());
         }
-        if routes.len() >= MAX_ROUTES {
+        if routes.len() >= MAX_ROUTES || routes.of(&Source::of(via, client)) >= MAX_ROUTES_PER_SOURCE {
             return None;
         }
         let route = Arc::new(Route::new(back, None, Vec::new()));
@@ -353,11 +418,19 @@ impl QuicSide {
         Some(route)
     }
 
+    /// `quinn` has validated the address of `client` (to `local`): its way back sends
+    /// without the limit from now on.
+    fn prove(&self, client: SocketAddr, local: IpAddr) {
+        if let Some(route) = self.routes.get(&(client, local)) {
+            route.prove();
+        }
+    }
+
     /// What `quinn` brought, matched with what the demux learnt of it.
     fn take_pending(&self, client: SocketAddr, dcid: &[u8]) -> Option<Pending> {
         let mut st = self.lock();
         let key = (client, dcid.to_vec());
-        let pending = st.pending.remove(&key)?;
+        let pending = st.remove_pending(&key)?;
         st.order.retain(|k| *k != key);
         Some(pending)
     }
@@ -367,8 +440,7 @@ impl QuicSide {
     fn put_back(&self, pending: Pending) {
         let mut st = self.lock();
         let key = (pending.client, pending.opened.dcid.clone());
-        st.order.push_back(key.clone());
-        st.pending.insert(key, pending);
+        st.add_pending(key, pending);
     }
 
     /// The record of a QUIC connection, begun: who, how, and what its hello said.
@@ -405,9 +477,23 @@ impl QuicSide {
         Some(self.record_of(&shared, via, client, local, opened))
     }
 
-    /// One line in the index for a client of the `--h3` listener that is not answered.
-    fn not_answered(&self, client: SocketAddr, passed: &Passed) {
-        if let Some(record) = &passed.record {
+    /// A client of the `--h3` listener that is not answered, and why: one line in the
+    /// index (and the record of its connection, when its hello was read) for the first
+    /// [`NOT_ANSWERED_LINES`] of an address in [`NOT_ANSWERED_INTERVAL`]; the rest of that
+    /// while is counted, and said in one line when it is over ([`Self::sweep`]).
+    fn not_answered(&self, via: &Via, (client, local): demux::FlowKey, reason: String, opened: Option<&Opened>) {
+        {
+            let mut st = self.lock();
+            let said = st.unanswered.entry(client.ip()).or_insert_with(|| Unanswered { since: Instant::now(), lines: 0, more: 0, last: String::new() });
+            if said.lines >= NOT_ANSWERED_LINES {
+                said.more += 1;
+                said.last = reason;
+                return;
+            }
+            said.lines += 1;
+        }
+        let record = opened.and_then(|opened| self.passed(via, client, local, opened));
+        if let Some(record) = &record {
             record.closed();
         }
         if !self.session.recording() {
@@ -417,33 +503,48 @@ impl QuicSide {
             "kind": "quic",
             "t": crate::render::index_time(self.session.now()),
             "client": client.to_string(),
-            "reason": format!("not answered: {}", passed.reason),
-            "conn": passed.record.as_ref().and_then(|record| record.number()),
+            "reason": format!("not answered: {reason}"),
+            "conn": record.as_ref().and_then(|record| record.number()),
         });
         let _ = self.session.append(&line, false);
     }
 
-    /// A client's place among the connections, or `None` beyond its share or the limit.
-    fn place(self: &Arc<Self>, shared: &Shared, source: Source) -> Option<server::Place> {
-        let permit = shared.connections.clone().try_acquire_owned().ok()?;
-        let share = crate::wg::stack::per_peer(shared.limits.max_connections);
-        let mut st = self.lock();
-        let count = st.per_source.entry(source.clone()).or_default();
-        if *count >= share {
-            return None;
+    /// The lines that count what was not answered, for every address whose while is over
+    /// (all of them, when `all`).
+    fn say_unanswered(&self, all: bool) {
+        let now = Instant::now();
+        let over: Vec<(IpAddr, Unanswered)> = {
+            let mut st = self.lock();
+            let ended: Vec<IpAddr> = st.unanswered.iter().filter(|(_, said)| all || now.saturating_duration_since(said.since) >= NOT_ANSWERED_INTERVAL).map(|(ip, _)| *ip).collect();
+            ended.into_iter().filter_map(|ip| st.unanswered.remove(&ip).map(|said| (ip, said))).collect()
+        };
+        if !self.session.recording() {
+            return;
         }
-        *count += 1;
-        Some(server::Place { side: self.clone(), source, _permit: permit })
+        for (ip, said) in over.into_iter().filter(|(_, said)| said.more > 0) {
+            let line = json!({
+                "kind": "quic",
+                "t": crate::render::index_time(self.session.now()),
+                "client": ip.to_string(),
+                "reason": format!(
+                    "not answered: {} more clients of this address in {} s, said only here (the last of them: {})",
+                    said.more,
+                    now.saturating_duration_since(said.since).as_secs().max(1),
+                    said.last
+                ),
+                "count": said.more,
+                "conn": null,
+            });
+            let _ = self.session.append(&line, false);
+        }
     }
 
-    fn release(&self, source: &Source) {
-        let mut st = self.lock();
-        if let Some(count) = st.per_source.get_mut(source) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                st.per_source.remove(source);
-            }
-        }
+    /// A client's place among the connections, or `None` beyond its share or the limit.
+    /// A device's share is one for its QUIC and its TCP connections ([`crate::wg::stack::Shares`]).
+    fn place(&self, shared: &Shared, source: Source) -> Option<server::Place> {
+        let permit = shared.connections.clone().try_acquire_owned().ok()?;
+        let share = shared.shares.take(source, crate::wg::stack::per_peer(shared.limits.max_connections))?;
+        Some(server::Place { _share: share, _permit: permit })
     }
 
     fn handshaking(&self) -> usize {
@@ -491,11 +592,12 @@ impl QuicSide {
     /// connection has.
     fn sweep(&self) {
         let now = Instant::now();
+        self.say_unanswered(false);
         let live_wires: Vec<Arc<Wire>> = {
             let mut st = self.lock();
             let expired: Vec<_> = st.pending.iter().filter(|(_, p)| now.saturating_duration_since(p.at) >= PENDING_TTL).map(|(k, _)| k.clone()).collect();
             for key in expired {
-                st.pending.remove(&key);
+                st.remove_pending(&key);
             }
             let State { pending, order, .. } = &mut *st;
             order.retain(|k| pending.contains_key(k));
@@ -510,6 +612,7 @@ impl QuicSide {
     /// Closes every connection with an application close and waits a moment for the closes
     /// to be on their way. Said before the proxy's tasks are ended.
     pub(crate) async fn close(&self) {
+        self.say_unanswered(true);
         self.endpoint.close(quinn::VarInt::from_u32(CLOSE_CODE), CLOSE_REASON.as_bytes());
         let _ = tokio::time::timeout(CLOSE_PATIENCE, self.endpoint.wait_idle()).await;
     }

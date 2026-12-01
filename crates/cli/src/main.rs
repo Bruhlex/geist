@@ -193,6 +193,10 @@ enum BrowserCommand {
         /// fallback to TCP when that fails
         #[arg(long)]
         h3_all: bool,
+        /// When the profile's browser is another running proxy's (two proxies on one
+        /// configuration directory): end it and take the profile over, instead of refusing
+        #[arg(long)]
+        take_over: bool,
         /// The page to open [default: about:blank]
         url: Option<String>,
         #[command(flatten)]
@@ -1506,10 +1510,11 @@ const BROWSER_QUIT_WITHIN: Duration = Duration::from_secs(10);
 /// child, and quits when the proxy stops.
 fn browser(command: BrowserCommand) -> io::Result<()> {
     match command {
-        BrowserCommand::Launch { chrome, h3_hosts, h3_all, url, control } => {
+        BrowserCommand::Launch { chrome, h3_hosts, h3_all, take_over, url, control } => {
             let hosts = h3_hosts.map(|hosts| hosts.into_iter().map(|host| host.trim().to_string()).filter(|host| !host.is_empty()).collect::<Vec<_>>());
-            let command = serde_json::json!({"cmd": "browser", "op": "launch", "executable": chrome, "h3_hosts": hosts, "h3_all": h3_all, "url": url});
-            let reply = asked_soon(&control.path(), &command)?;
+            let command = serde_json::json!({"cmd": "browser", "op": "launch", "executable": chrome, "h3_hosts": hosts, "h3_all": h3_all, "url": url, "take_over": take_over});
+            // A launch may first end what runs on the profile: the proxy's own waits, and more.
+            let reply = asked_within(&control.path(), &command, Some(BROWSER_QUIT_WITHIN))?;
             let text = |key: &str| reply[key].as_str().unwrap_or_default().to_string();
             let mut out = format!("launched     {} (pid {})
 ", text("executable"), reply["pid"]);
@@ -2458,6 +2463,9 @@ fn exchange_line(index_line: &str) -> Option<String> {
                 other => format!("        breakpoint {id}: exchange {seq}: {other}"),
             });
         }
+        // A QUIC client the proxy did not answer, or refused: no exchange, said as what it
+        // is (a line that counts several says how many in its reason).
+        "quic" => return Some(format!("        quic  {}  {}", text("client"), text("reason"))),
         // An exchange is printed once, when it has ended; a connection is not an exchange.
         "begin" | "conn" | "ws" | "udp" => return None,
         _ => {}
@@ -3003,6 +3011,12 @@ mod tests {
         // The switch is said, so that a gap in what scrolls by is no riddle.
         assert_eq!(exchange_line(r#"{"kind":"recording","on":false}"#).unwrap(), "        recording off: what begins from here on is not recorded");
         assert_eq!(exchange_line(r#"{"kind":"recording","on":true}"#).unwrap(), "        recording on");
+        // A QUIC client that was not answered or was refused is no exchange: it is said as
+        // what it is, with how many when the line counts several.
+        let quic = r#"{"kind":"quic","t":"…","client":"127.0.0.1:5000","reason":"not answered: QUIC version 0x1a2a3a4a is not one the proxy speaks","conn":null}"#;
+        assert_eq!(exchange_line(quic).unwrap(), "        quic  127.0.0.1:5000  not answered: QUIC version 0x1a2a3a4a is not one the proxy speaks");
+        let counted = r#"{"kind":"quic","t":"…","client":"127.0.0.1","reason":"not answered: 292 more clients of this address in 5 s","count":292,"conn":null}"#;
+        assert_eq!(exchange_line(counted).unwrap(), "        quic  127.0.0.1  not answered: 292 more clients of this address in 5 s");
     }
 
     // ── `run --system-proxy`, ended from outside ───────────────────────────────────────────

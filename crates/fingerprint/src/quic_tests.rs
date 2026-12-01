@@ -729,14 +729,62 @@ fn crypto_frames_out_of_order_and_overlapping_assemble() {
     assert!(!a.cannot_complete());
 }
 
+/// What one datagram can make the assembler hold is bounded by what has arrived: a frame
+/// far beyond the bytes that have all arrived from offset 0 is not kept (one byte at offset
+/// 65534 held 128 KiB per flow), and which bytes have arrived is a bitset. A hello whose
+/// pieces come in any order within that bound is put together as before.
+#[test]
+fn a_frame_far_beyond_what_has_arrived_holds_no_memory() {
+    let mut a = CryptoAssembler::new();
+    a.push(65534, &[1]);
+    a.push(CRYPTO_GAP as u64 + 1, &[1; 100]);
+    assert!(a.footprint() <= 64, "one byte far out holds {} bytes", a.footprint());
+    assert_eq!(a.client_hello(), None);
+    assert!(!a.cannot_complete());
+
+    // Within the bound it is kept, and what it holds is the bound and its bits at most.
+    a.push(CRYPTO_GAP as u64 - 100, &[1; 200]);
+    assert!(a.footprint() <= CRYPTO_GAP + CRYPTO_GAP / 8 + 64, "{}", a.footprint());
+
+    // The bound moves with what has arrived: a hello of 40 KiB sent from its end backwards
+    // never comes together, sent in order it does, and pieces within the bound may come in
+    // any order.
+    let body = 40 * 1024 - 4;
+    let mut message = vec![1, (body >> 16) as u8, (body >> 8) as u8, body as u8];
+    message.extend((0..body).map(|i| (i % 251) as u8));
+    let mut backwards = CryptoAssembler::new();
+    for (i, chunk) in message.chunks(1000).enumerate().rev() {
+        backwards.push((i * 1000) as u64, chunk);
+    }
+    assert_eq!(backwards.client_hello(), None);
+    assert!(backwards.footprint() <= CRYPTO_GAP + CRYPTO_GAP / 8 + 4096, "{}", backwards.footprint());
+    let mut rng = Rng(7);
+    let mut pieces: Vec<(usize, &[u8])> = message.chunks(1000).enumerate().map(|(i, chunk)| (i * 1000, chunk)).collect();
+    // Shuffled in windows of eight pieces: never further apart than the bound.
+    for window in pieces.chunks_mut(8) {
+        rng.shuffle(window);
+    }
+    let mut a = CryptoAssembler::new();
+    for (at, chunk) in pieces {
+        a.push(at as u64, chunk);
+    }
+    assert_eq!(a.client_hello(), Some(message.clone()));
+    // What was cut off when it came too early is kept when it comes again.
+    for (i, chunk) in message.chunks(1000).enumerate() {
+        backwards.push((i * 1000) as u64, chunk);
+    }
+    assert_eq!(backwards.client_hello(), Some(message));
+}
+
 #[test]
 fn the_assembler_stops_at_its_cap() {
-    // A hello that fills the cap exactly comes out.
+    // A hello that fills the cap exactly comes out (in order: the bound past what has
+    // arrived would cut a hello this long sent backwards, see above).
     let body = CRYPTO_CAP - 4;
     let mut message = vec![1, (body >> 16) as u8, (body >> 8) as u8, body as u8];
     message.extend((0..body).map(|i| (i % 251) as u8));
     let mut a = CryptoAssembler::new();
-    for (i, chunk) in message.chunks(1000).enumerate().rev() {
+    for (i, chunk) in message.chunks(1000).enumerate() {
         a.push((i * 1000) as u64, chunk);
     }
     assert_eq!(a.client_hello(), Some(message.clone()));
@@ -755,7 +803,7 @@ fn the_assembler_stops_at_its_cap() {
     }
     assert_eq!(a.client_hello(), None);
     assert!(a.cannot_complete());
-    assert!(a.bytes.len() <= CRYPTO_CAP && a.have.len() <= CRYPTO_CAP);
+    assert!(a.bytes.len() <= CRYPTO_CAP && a.have.len() * 64 <= CRYPTO_CAP);
 
     // Nothing at or beyond the cap is kept: such pushes hold no memory, whatever the offset.
     let mut a = CryptoAssembler::new();
@@ -764,10 +812,12 @@ fn the_assembler_stops_at_its_cap() {
     a.push(u64::MAX, &[1]);
     a.push(1 << 62, &[1; 10]);
     assert!(a.bytes.is_empty() && a.have.is_empty());
-    // A piece across the cap keeps what lies below it.
+    // A piece across the cap keeps what lies below it (here the stream has arrived up to
+    // there: it is no hello, so its length says nothing).
+    a.push(0, &vec![2; CRYPTO_CAP - 10]);
     a.push(CRYPTO_CAP as u64 - 10, &[7; 100]);
     assert_eq!(a.bytes.len(), CRYPTO_CAP);
-    assert_eq!(a.have.iter().filter(|h| **h).count(), 10);
+    assert_eq!(a.have.iter().map(|word| word.count_ones() as usize).sum::<usize>(), CRYPTO_CAP);
     assert_eq!(a.client_hello(), None);
 }
 

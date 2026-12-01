@@ -1311,9 +1311,12 @@ fn quic_tls(conn: u64, record: &Value, text: String) -> Page {
         row("Retry", if quic["retry"] == true { "yes: the client proved its address first" } else { "no" }),
     ]);
     let mut groups = vec![Group { title: "QUIC".into(), rows: quic_rows, empty: "" }];
-    let params = quic["transport_parameters"].as_array().cloned().unwrap_or_default();
-    let rows = params
+    let mut notes = vec![format!("connection {conn}, a QUIC connection: as raw/conn/{conn:06}.json records it; all of it as text in tls/{conn:06}.txt, which Copy text copies")];
+    let params = quic["transport_parameters"].as_array().map_or(&[][..], Vec::as_slice);
+    // As many lines as a table has at most, and one that says how many more there are.
+    let mut rows: Vec<[String; 3]> = params
         .iter()
+        .take(TABLE_CAP)
         .map(|param| {
             let id = param[0].as_u64().unwrap_or(0);
             let hex = param[1].as_str().unwrap_or_default();
@@ -1321,6 +1324,11 @@ fn quic_tls(conn: u64, record: &Value, text: String) -> Page {
             [name.to_string(), transport_parameter_value(id, hex), format!("0x{id:x} · {}", if hex.is_empty() { "(empty)" } else { hex })]
         })
         .collect();
+    if params.len() > TABLE_CAP {
+        let more = params.len() - TABLE_CAP;
+        rows.push(["…".into(), format!("{more} more"), format!("not shown: all of them are in raw/conn/{conn:06}.json, and in the text Copy text copies")]);
+        notes.push(format!("showing the first {TABLE_CAP} of {} transport parameters", params.len()));
+    }
     groups.push(Group { title: format!("Transport parameters ({})", params.len()), rows, empty: "None on record." });
     if hello.is_object() {
         let alpn: Vec<String> = hello["alpn"].as_array().map(|list| list.iter().filter_map(|v| v.as_str()).map(str::to_string).collect()).unwrap_or_default();
@@ -1367,7 +1375,6 @@ fn quic_tls(conn: u64, record: &Value, text: String) -> Page {
         (None, _) => "not decided".to_string(),
     };
     groups.push(Group { title: "Upstream identity".into(), rows: vec![["Identity".into(), shown, said(&identity["why"])]], empty: "" });
-    let notes = vec![format!("connection {conn}, a QUIC connection: as raw/conn/{conn:06}.json records it; all of it as text in tls/{conn:06}.txt, which Copy text copies")];
     Page { choices: Vec::new(), viewer: Viewer::Headers, notes, content: Content::Table(groups), copy: Some(("Copy text", text.into())), changed: None }
 }
 

@@ -51,7 +51,11 @@ impl Tunnel {
     }
 
     async fn phone(&self) -> Phone {
-        Phone::join(&Profile::parse(&self.peers.profile("iPhone", &self.addr.to_string()).unwrap()), DEFAULT_MTU).await
+        self.phone_named("iPhone").await
+    }
+
+    async fn phone_named(&self, name: &str) -> Phone {
+        Phone::join(&Profile::parse(&self.peers.profile(name, &self.addr.to_string()).unwrap()), DEFAULT_MTU).await
     }
 
     /// Where the `--h3` listener is.
@@ -446,11 +450,188 @@ async fn a_client_cannot_take_every_place() {
     }
     let lines = tunnel.lines_when("quic", |lines| !lines.is_empty()).await;
     assert!(lines[0]["reason"].as_str().unwrap().contains("refused"), "{lines:?}");
-    // One that ends gives its place back.
+    // One that ends gives its place back: by the time its record says it ended (the first
+    // connection's record is the first one).
     first.close(0u32.into(), b"");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tunnel.record_when(1, |record| !record["end"].is_null()).await;
     let again = connect(&client, tunnel.h3(), "localhost").await;
     let mut h3 = h3c::session(again).await;
     assert_eq!(h3c::get(&mut h3, &format!("https://localhost:{}/again", origin.addr.port())).await.status, 200);
     drop(second);
+}
+
+/// Room in this test process for `n` sockets more than it has: a flood from thousands of
+/// ports of its own is thousands of sockets held open at once.
+fn room_for_sockets(n: u64) {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit and setrlimit with a valid resource and a struct of this process's.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        let wanted = (limit.rlim_cur + n).min(limit.rlim_max);
+        if wanted > limit.rlim_cur {
+            libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: wanted, rlim_max: limit.rlim_max });
+        }
+    }
+}
+
+/// A connection ID of its own for flood datagram `n`.
+fn cid(n: u32) -> Vec<u8> {
+    [&n.to_be_bytes()[..], &[0x5a; 4]].concat()
+}
+
+/// A flood of Initials too short to be a client's (under 1200 bytes, which a server discards:
+/// RFC 9000 14.1) from 9,400 ports of one address, what one script sends: 8,300 with a whole
+/// ClientHello in them, then 1,100 with one CRYPTO byte at offset 65534. The proxy keeps
+/// nothing of them: a client that comes right after is answered at once (the first took
+/// every way back for half a minute), and none of them is a line in the index (the others
+/// were one each, and 128 KiB each while they were decided about).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_short_initials_leaves_nothing_behind() {
+    room_for_sockets(10_000);
+    let origin = common::origin_tls(&["h2"]);
+    let tunnel = Tunnel::start(&[], |cfg| cfg.upstream.extra_roots_pem = Some(origin.root_pem.clone())).await;
+    let listener = tunnel.h3();
+    let hello = h3c::quic_hello("localhost", &tunnel.proxy.ca_pem()).await;
+    let mut sockets = Vec::new();
+    for n in 0..9_400u32 {
+        let frames = if n < 8_300 { h3c::crypto_frame(0, &hello) } else { h3c::crypto_frame(65_534, &[1]) };
+        let datagram = h3c::seal_initial(&cid(n), &frames, 0);
+        assert!(datagram.len() < 1200, "{} bytes", datagram.len());
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let _ = socket.send_to(&datagram, listener);
+        sockets.push(socket);
+        // As fast as the listener takes them, not faster than the system's buffer holds.
+        if n % 200 == 199 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let client = h3c::loopback_client(&tunnel.proxy.ca_pem());
+    let conn = connect(&client, listener, "localhost").await;
+    let mut h3 = h3c::session(conn).await;
+    assert_eq!(h3c::get(&mut h3, &format!("https://localhost:{}/after-the-flood", origin.addr.port())).await.status, 200);
+    // What was being decided about is given up after two seconds: by then nothing of the
+    // flood was, and nothing of it is said.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let said = tunnel.lines("quic");
+    assert!(said.len() <= geist_core::quic::NOT_ANSWERED_LINES as usize, "{} lines, the first: {:?}", said.len(), said.first());
+    drop(sockets);
+}
+
+/// What the listener does not answer (here: a version nobody speaks, from 300 ports of one
+/// address) is said in the index a few times, and then the rest of the while is one line
+/// that counts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_listener_does_not_answer_is_said_a_few_times_then_counted() {
+    let tunnel = Tunnel::start(&[], |_| {}).await;
+    let mut datagram = vec![0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0];
+    datagram.resize(1200, 0x55);
+    let mut sockets = Vec::new();
+    for n in 0..300 {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.send_to(&datagram, tunnel.h3()).await.unwrap();
+        sockets.push(socket);
+        if n % 50 == 49 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    let counted = |lines: &[Value]| lines.iter().map(|line| line["count"].as_u64().unwrap_or(1)).sum::<u64>();
+    let lines = tunnel.lines_when("quic", |lines| counted(lines) >= 300).await;
+    assert_eq!(counted(&lines), 300, "{lines:#?}");
+    assert!(lines.len() <= geist_core::quic::NOT_ANSWERED_LINES as usize + 1, "{} lines for 300 clients", lines.len());
+    let count = lines.iter().find(|line| line["count"].is_u64()).expect("no line counts the rest");
+    assert_eq!(count["client"], "127.0.0.1", "{count}");
+    let why = count["reason"].as_str().unwrap();
+    assert!(why.starts_with("not answered") && why.contains("0x1a2a3a4a") && why.contains(&count["count"].to_string()), "{count}");
+}
+
+/// One device cannot crowd another out of the QUIC side. A phone that opens more connections
+/// than its share of what waits for the QUIC stack, and then more flows whose hello never
+/// comes together than the proxy decides about at once, leaves room for a tablet: the
+/// tablet's connection is decided and answered at once each time. What the phone has no
+/// room for beyond its share goes on to the site untouched, as an unread flow would.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_device_cannot_crowd_another_out_of_quic() {
+    let origin = common::origin_tls(&["h2"]);
+    let tunnel = Tunnel::start(&[origin.addr.port()], |cfg| cfg.upstream.extra_roots_pem = Some(origin.root_pem.clone())).await;
+    tunnel.peers.add("iPad").unwrap();
+    let (phone, tablet) = (tunnel.phone().await, tunnel.phone_named("iPad").await);
+    let SocketAddr::V4(site) = origin.addr else { unreachable!() };
+    let hello = h3c::quic_hello("localhost", &tunnel.proxy.ca_pem()).await;
+    let client = phone_client(&tablet, &tunnel.proxy.ca_pem());
+
+    // Whole hellos from 600 ports, never gone on with: beyond its share of what waits for
+    // the QUIC stack, the phone's connections are passed on to the site untouched.
+    for n in 0..600u32 {
+        phone.udp_send(40_000 + n as u16, site, &h3c::seal_initial(&cid(10_000 + n), &h3c::crypto_frame(0, &hello), 1250));
+        if n % 50 == 49 {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    }
+    let began = std::time::Instant::now();
+    let conn = connect(&client, origin.addr, "localhost").await;
+    assert!(began.elapsed() < Duration::from_millis(1500), "the tablet waited {:?} for the phone's connections", began.elapsed());
+    let mut h3 = h3c::session(conn.clone()).await;
+    assert_eq!(h3c::get(&mut h3, &format!("https://localhost:{}/still-room", origin.addr.port())).await.status, 200);
+    conn.close(0u32.into(), b"");
+
+    // Hellos without their first byte, never whole: more of them than the proxy decides
+    // about at once (1,024), from one device.
+    for n in 0..1_100u32 {
+        phone.udp_send(20_000 + n as u16, site, &h3c::seal_initial(&cid(n), &h3c::crypto_frame(1, &hello[1..]), 1250));
+        if n % 50 == 49 {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    }
+    let began = std::time::Instant::now();
+    let conn = connect(&client, origin.addr, "localhost").await;
+    assert!(began.elapsed() < Duration::from_millis(1500), "the tablet waited {:?} for the phone's flows", began.elapsed());
+    conn.close(0u32.into(), b"");
+
+    let mut tunnel = tunnel;
+    tunnel.proxy.running.take().unwrap().stop().await;
+    let passed: Vec<Value> = tunnel.lines("udp").into_iter().filter(|flow| flow["reason"].as_str().is_some_and(|why| why.contains("no room"))).collect();
+    assert!(!passed.is_empty(), "nothing of the phone's was passed on for want of room: {:#?}", tunnel.lines("udp").first());
+    assert!(passed.iter().all(|flow| flow["peer"] == "iPhone"), "{passed:#?}");
+}
+
+/// A device's share of the proxy's connections is one, whichever transport: its TCP
+/// connections in the tunnel and its QUIC connections count together. With eight places a
+/// device has four: three over TCP and one over QUIC are all it gets, a fifth is refused
+/// over QUIC and waits over TCP; one that ends gives its place to either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_has_one_share_over_tcp_and_quic_together() {
+    let origin = common::origin_tls(&["h2"]);
+    let plain = common::origin_raw_h1();
+    let tunnel = Tunnel::start(&[origin.addr.port()], |cfg| {
+        cfg.upstream.extra_roots_pem = Some(origin.root_pem.clone());
+        cfg.limits.max_connections = 8;
+    })
+    .await;
+    let phone = tunnel.phone().await;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(phone.connect(plain.addr).await);
+    }
+    let client = phone_client(&phone, &tunnel.proxy.ca_pem());
+    let first = connect(&client, origin.addr, "localhost").await;
+    let refused = tokio::time::timeout(LONG, client.connect(origin.addr, "localhost").unwrap()).await.expect("no answer within 10 s");
+    match refused {
+        Err(quinn::ConnectionError::ConnectionClosed(close)) => assert_eq!(close.error_code, quinn::TransportErrorCode::CONNECTION_REFUSED, "{close:?}"),
+        other => panic!("a fifth connection of the device, over QUIC beside three over TCP, was not refused: {other:?}"),
+    }
+    assert!(phone.connect_within(plain.addr, Duration::from_millis(1500)).await.is_err(), "a fifth connection of the device was taken over TCP");
+
+    // A TCP connection that ends gives its place back: QUIC takes it.
+    drop(held.pop());
+    let deadline = std::time::Instant::now() + LONG;
+    let again = loop {
+        match tokio::time::timeout(LONG, client.connect(origin.addr, "localhost").unwrap()).await {
+            Ok(Ok(conn)) => break conn,
+            _ if std::time::Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(100)).await,
+            other => panic!("the place given back over TCP was not given to QUIC: {other:?}"),
+        }
+    };
+    let mut h3 = h3c::session(again).await;
+    assert_eq!(h3c::get(&mut h3, &format!("https://localhost:{}/shared", origin.addr.port())).await.status, 200);
+    drop((first, held));
 }

@@ -374,6 +374,8 @@ impl Proxy {
             quic_ports: cfg.quic.ports.clone(),
             h3_upstream: cfg.quic.upstream,
             browser: std::sync::Mutex::new(None),
+            instance: browser::new_instance(),
+            shares: Arc::default(),
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {

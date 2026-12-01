@@ -25,6 +25,10 @@ pub const VERSION_2: u32 = 0x6b33_43cf;
 /// How much of the CRYPTO stream a [`CryptoAssembler`] keeps: a ClientHello longer than
 /// this, its four header bytes included, is never put together.
 pub const CRYPTO_CAP: usize = 64 * 1024;
+/// How far beyond the bytes that have all arrived from offset 0 a [`CryptoAssembler`] keeps
+/// what a frame carries: what one datagram can make it hold is bounded by what has arrived.
+/// (A browser's hello is a few KiB in two datagrams whose frames come in any order.)
+pub const CRYPTO_GAP: usize = 16 * 1024;
 
 /// The longest connection ID versions 1 and 2 allow (RFC 9000 17.2).
 const MAX_CID: usize = 20;
@@ -420,13 +424,15 @@ fn ack(r: &mut Reader<'_>, ecn: bool) -> Result<Frame, QuicError> {
 
 /// The CRYPTO stream of a connection's Initial packets, put back together from frames in
 /// any order, overlapping or repeated. Where frames overlap, the bytes that came first stay.
-/// Only the first [`CRYPTO_CAP`] bytes of the stream are kept; what lies beyond is dropped.
+/// Only the first [`CRYPTO_CAP`] bytes of the stream are kept, and of those only what lies
+/// within [`CRYPTO_GAP`] of the bytes that have all arrived from offset 0; what lies beyond
+/// is dropped (a client sends what is not acknowledged again).
 #[derive(Debug, Clone, Default)]
 pub struct CryptoAssembler {
-    /// The stream from offset 0, as far as anything has arrived; at most `CRYPTO_CAP`.
+    /// The stream from offset 0, as far as anything has been kept; at most `CRYPTO_CAP`.
     bytes: Vec<u8>,
-    /// Which of `bytes` have arrived.
-    have: Vec<bool>,
+    /// Which of `bytes` have arrived: one bit each.
+    have: Vec<u64>,
     /// How many bytes from offset 0 have all arrived.
     contiguous: usize,
 }
@@ -436,27 +442,44 @@ impl CryptoAssembler {
         Self::default()
     }
 
+    fn has(&self, at: usize) -> bool {
+        self.have.get(at / 64).is_some_and(|word| word & (1 << (at % 64)) != 0)
+    }
+
     /// The data of one CRYPTO frame.
     pub fn push(&mut self, offset: u64, data: &[u8]) {
         let Some(start) = usize::try_from(offset).ok().filter(|s| *s < CRYPTO_CAP) else { return };
         if data.is_empty() {
             return;
         }
-        let end = start.saturating_add(data.len()).min(CRYPTO_CAP);
+        // Nothing beyond the cap, nor past the hello once its length is known, nor beyond
+        // the bound past what has arrived (a frame that goes on from there is what arrives).
+        let mut limit = if start <= self.contiguous { CRYPTO_CAP } else { CRYPTO_CAP.min(self.contiguous.saturating_add(CRYPTO_GAP)) };
+        if let Some(total) = self.declared() {
+            limit = limit.min(total.max(self.contiguous));
+        }
+        let end = start.saturating_add(data.len()).min(limit);
+        if start >= end {
+            return;
+        }
         if end > self.bytes.len() {
             self.bytes.resize(end, 0);
-            self.have.resize(end, false);
+            self.have.resize(end.div_ceil(64), 0);
         }
-        let slots = self.bytes.iter_mut().zip(self.have.iter_mut()).skip(start).take(end - start);
-        for ((byte, have), new) in slots.zip(data) {
-            if !*have {
-                *byte = *new;
-                *have = true;
+        for (at, new) in (start..end).zip(data) {
+            if !self.has(at) {
+                self.bytes[at] = *new;
+                self.have[at / 64] |= 1 << (at % 64);
             }
         }
-        while self.have.get(self.contiguous) == Some(&true) {
+        while self.has(self.contiguous) {
             self.contiguous += 1;
         }
+    }
+
+    /// The memory it holds, in bytes.
+    pub fn footprint(&self) -> usize {
+        self.bytes.capacity() + self.have.capacity() * std::mem::size_of::<u64>()
     }
 
     /// The length of the ClientHello, its header included, once that header has arrived and
@@ -481,8 +504,8 @@ impl CryptoAssembler {
     /// Whether what has arrived shows that no ClientHello will come of it: the stream starts
     /// with another handshake message, or the hello's length says it does not fit in the cap.
     pub fn cannot_complete(&self) -> bool {
-        match (self.have.first(), self.bytes.first()) {
-            (Some(true), Some(kind)) if *kind != 1 => true,
+        match self.bytes.first() {
+            Some(kind) if self.has(0) && *kind != 1 => true,
             _ => self.declared().is_some_and(|total| total > CRYPTO_CAP),
         }
     }

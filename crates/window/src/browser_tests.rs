@@ -16,12 +16,20 @@ use crate::browser_ui::BrowserSheet;
 use crate::demo;
 use crate::window::{Origin, WinState};
 
-/// The fake browser, in a directory of its own under `root`; what it writes is beside it.
+/// The fake browser, a fake `Chromium.app` in a directory of its own under `root`; what its
+/// program writes is beside it.
 fn fake_browser(root: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let dir = root.join("fake browser");
+    let app = root.join("fake browser").join("Chromium.app");
+    let dir = app.join("Contents").join("MacOS");
     std::fs::create_dir_all(&dir).unwrap();
-    let script = dir.join("browser");
+    std::fs::write(
+        app.join("Contents").join("Info.plist"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n<key>CFBundleExecutable</key>\n<string>Chromium</string>\n\
+         <key>CFBundleIdentifier</key>\n<string>org.chromium.Chromium</string>\n</dict>\n</plist>\n",
+    )
+    .unwrap();
+    let script = dir.join("Chromium");
     std::fs::write(
         &script,
         "#!/bin/sh\nhere=$(cd \"$(dirname \"$0\")\" && pwd)\ntrap 'echo term > \"$here/term\"; exit 0' TERM\necho $$ > \"$here/pid\"\n\

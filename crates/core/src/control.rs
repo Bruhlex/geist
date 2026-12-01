@@ -81,20 +81,26 @@
 //! - both answer `{"ok":false,"error":"wireguard: …"}` and change nothing when they cannot:
 //!   it is on (or off) already, an address that is no address or cannot be bound, a host
 //!   that cannot stand in a profile, a state file that cannot be read
-//! - `{"cmd":"browser","op":"status"}` → `{"ok":true,"running":{"pid","executable","profile","mode":"hosts"|"all","hosts":[…],"url","since"}|null,"profile":"…/browser-profile","port":N,"default_executable":"…"|null,"h3_hosts":[…],"last":{…}|null,"updater_note":"…"}`:
-//!   the browser this proxy launched ([`crate::browser`]), and what a launch would take
-//!   (`h3_hosts`: the hosts whose responses offered HTTP/3 in this run, and the last
-//!   launch's)
-//! - `{"cmd":"browser","op":"launch","executable":null|PATH,"h3_hosts":null|["host",…],"h3_all":false,"url":null|URL}`
-//!   → the browser is started with the recipe of the stage 6 findings (its profile in the
-//!   configuration directory, every host it looks up sent to this proxy's HTTP port on
-//!   127.0.0.1, the CA pinned), the `--h3` listener switched on at the same port when there
-//!   is none; then `{"ok":true,"pid":N,…,"args":[…],"said":"…","h3":"127.0.0.1:P","notes":[…]}`.
-//!   `null` hosts: those of `status`. One at a time; `{"ok":false,"error":"browser: …"}` when
-//!   one runs, the program is not there, a host or the page is not one, or the ports do not
-//!   go together
+//! - `{"cmd":"browser","op":"status"}` → `{"ok":true,"running":{"pid","executable","browser","profile","mode":"hosts"|"all","hosts":[…],"url","since"}|null,"profile":"…/browser-profile","owner":{…}|null,"port":N,"at":"127.0.0.1:P"|null,"default_executable":"…"|null,"h3_hosts":[…],"last":{…}|null,"updater_note":"…"}`:
+//!   the browser this proxy launched ([`crate::browser`]), the profile's lock (`owner`:
+//!   which proxy launched the browser on it), and what a launch would take (`at`: where the
+//!   browser is sent; `h3_hosts`: the hosts whose responses offered HTTP/3 in this run, and
+//!   the last launch's)
+//! - `{"cmd":"browser","op":"launch","executable":null|PATH,"h3_hosts":null|["host",…],"h3_all":false,"url":null|URL,"take_over":false}`
+//!   → the browser (Google Chrome, Chromium or Chrome for Testing, by its bundle) is started
+//!   with the recipe of the stage 6 findings (its profile in the configuration directory,
+//!   every host it looks up sent to this proxy's HTTP port on its loopback address, the CA
+//!   pinned), the `--h3` listener switched on at the same address and port when there is
+//!   none; then `{"ok":true,"pid":N,…,"args":[…],"said":"…","h3":"127.0.0.1:P","notes":[…]}`.
+//!   A browser left on the profile by a proxy that is gone is ended first (a note says so);
+//!   another running proxy's is refused unless `take_over`. `null` hosts: those of `status`.
+//!   One at a time; `{"ok":false,"error":"browser: …"}` when one runs, the program is not
+//!   there or not such a browser, a host or the page is not one, the ports do not go
+//!   together, or HTTP/3 everywhere is asked beside `--passthrough` or `--focus`
 //! - `{"cmd":"browser","op":"quit"}` → SIGTERM to the browser, a wait, then what is left that
-//!   names its profile as its own is ended; `{"ok":true,"quit":{"pid","how","leftovers":[{"pid","command","ended"}]}|null}`
+//!   names its profile as its own is ended (not when another running proxy has the profile:
+//!   its browser is refused to a proxy that launched none);
+//!   `{"ok":true,"quit":{"pid","how","leftovers":[{"pid","command","ended"}]}|null}`
 //! - `{"cmd":"stop"}` → the proxy shuts down and the socket is removed, then `{"ok":true}`
 //! - `{"cmd":"attach"}` → `{"ok":true}`, then every index line as it is written (exchanges
 //!   beginning and ending, tunnels, connections, recording switched off or on), until the

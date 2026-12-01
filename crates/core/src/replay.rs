@@ -697,7 +697,7 @@ async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWrit
     // all the same (`delivered`), as it is for a client's.
     let without_body = prepared.method.eq_ignore_ascii_case("HEAD") || (100..200).contains(&res.status) || res.status == 204 || res.status == 304;
     let mut answer = crate::rules::apply::response(ruled.as_deref(), &mut record, res.status, &res.headers, without_body);
-    if let Some(why) = &res.reordered {
+    for why in res.reordered.iter().chain(&res.notes) {
         record.note(why);
     }
     let mut body = res.body;

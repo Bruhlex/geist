@@ -684,6 +684,26 @@ fn the_tls_tab_of_a_quic_connection_shows_its_version_parameters_and_q_ja4() {
     assert!(text_of(&tcp).contains(">>> CLIENT HELLO") && !text_of(&tcp).contains("=== QUIC"), "{}", text_of(&tcp));
 }
 
+/// A hello can carry thousands of transport parameters (its CRYPTO data may be 64 KiB): the
+/// table shows the first [`viewers::TABLE_CAP`] and one line that says how many more there
+/// are, as the other tables do.
+#[test]
+fn twenty_thousand_transport_parameters_are_a_table_of_a_thousand_and_a_line() {
+    let (tmp, reader) = canned_h3();
+    let path = tmp.path().join("session").join("raw").join("conn").join(format!("{:06}.json", demo::QUIC_CONN));
+    let mut record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    record["quic"]["transport_parameters"] = json!((0..20_000u64).map(|i| json!([0x4000 + i, "01"])).collect::<Vec<_>>());
+    std::fs::write(&path, record.to_string()).unwrap();
+    let page = viewers::page(&reader, demo::H3_MANIFEST, Some(demo::QUIC_CONN), Tab::Tls, &ViewState::default());
+    let params = group(&page, "Transport parameters");
+    assert_eq!(params.title, "Transport parameters (20000)");
+    assert_eq!(params.rows.len(), viewers::TABLE_CAP + 1, "every parameter is a line");
+    assert_eq!(params.rows[0][2], "0x4000 · 01");
+    let more = params.rows.last().unwrap();
+    assert!(more[1].contains("19000 more"), "{more:?}");
+    assert!(page.notes.iter().any(|note| note.contains("first 1000 of 20000")), "{:?}", page.notes);
+}
+
 /// A transport parameter's bytes, read as what the parameter is; what does not read as
 /// that is shown as the bytes it is.
 #[test]

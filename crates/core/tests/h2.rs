@@ -456,3 +456,28 @@ async fn a_client_that_breaks_the_protocol_gets_goaway_and_the_proxy_serves_on()
     let client = proxied_client(&proxy_url(&proxy), &proxy.ca_pem(), true);
     assert_eq!(client.get(origin.url("/after")).send().await.unwrap().status().as_u16(), 200);
 }
+
+/// An HTTP/2 request (here composed, the version left to the site: HTTP/2 is what is expected)
+/// whose cookie is in several field lines goes to a site that takes HTTP/1.1 joined into one
+/// with "; " (RFC 9113 8.2.3). The record keeps the lines as given and says they were joined.
+/// (A browser's mirrored HTTP/2 connection that the site answers in HTTP/1.1 goes the same
+/// way; the tests' TLS client is not one that can be mirrored.)
+#[tokio::test(flavor = "multi_thread")]
+async fn cookie_lines_of_an_h2_request_are_joined_for_a_site_that_takes_http_1_1() {
+    use geist_core::http1::Header;
+    use geist_core::replay::{ComposeRequest, ReplayIdentity};
+    let origin = origin_tls(&["http/1.1"]);
+    let proxy = trusting(&origin).await;
+    let headers = vec![Header::new("Host", origin.authority().as_bytes()), Header::new("cookie", b"a=1"), Header::new("x-one", b"1"), Header::new("cookie", b"b=2")];
+    let request = ComposeRequest { method: "GET".into(), url: origin.url("/cookies"), headers, body: Vec::new(), proto: None };
+    let seq = proxy.running().compose(request, ReplayIdentity::Profile("chrome_149".into())).await.unwrap();
+    let entries = proxy.entries(1).await;
+    let seen = origin.seen();
+    assert_eq!(seen.len(), 1, "the request did not reach the site: {}", entries[0].line);
+    assert_eq!(seen[0].version, "HTTP/1.1");
+    let cookies: Vec<String> = seen[0].lines().into_iter().filter(|line| line.to_ascii_lowercase().starts_with("cookie:")).collect();
+    assert_eq!(cookies, ["cookie: a=1; b=2"], "{:?}", seen[0].lines());
+    let raw = proxy.reader().raw(seq).unwrap();
+    assert_eq!(raw.req_headers.iter().filter(|h| h.name == "cookie").count(), 2, "{:?}", raw.req_headers);
+    assert!(raw.notes.iter().any(|note| note.contains("cookie") && note.contains("joined")), "{:?}", raw.notes);
+}

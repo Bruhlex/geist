@@ -144,8 +144,10 @@ struct Conn {
     src: SocketAddrV4,
     dst: SocketAddrV4,
     born: Instant,
-    /// Its place among the connections the proxy serves, from the SYN to the socket's end.
+    /// Its place among the connections the proxy serves, from the SYN to the socket's end,
+    /// and its part of its device's share of them.
     _place: OwnedSemaphorePermit,
+    _share: super::stack::Share,
     /// The proxy has the stream.
     handed: bool,
     /// The proxy has let go of the stream: what is in the transmit buffer is still
@@ -188,7 +190,6 @@ pub(crate) struct Inner {
     pub device: Queue,
     conns: HashMap<SocketHandle, Conn>,
     by_tuple: HashMap<(SocketAddrV4, SocketAddrV4), SocketHandle>,
-    per_peer: HashMap<PeerId, usize>,
     /// The socket that was made for the SYN that is about to be fed.
     fresh: Option<SocketHandle>,
     start: Instant,
@@ -219,7 +220,7 @@ impl Net {
         iface.set_any_ip(true);
         let _ = iface.routes_mut().add_default_ipv4_route(SERVER_ADDR);
         Arc::new(Net {
-            inner: Mutex::new(Inner { iface, sockets: SocketSet::new(Vec::new()), device, conns: HashMap::new(), by_tuple: HashMap::new(), per_peer: HashMap::new(), fresh: None, start: Instant::now(), stats: StackStats::default() }),
+            inner: Mutex::new(Inner { iface, sockets: SocketSet::new(Vec::new()), device, conns: HashMap::new(), by_tuple: HashMap::new(), fresh: None, start: Instant::now(), stats: StackStats::default() }),
             wake: Notify::new(),
             stopping: AtomicBool::new(false),
         })
@@ -263,8 +264,9 @@ impl Inner {
     }
 
     /// A SYN from `src` to `dst`: makes the socket that answers it, when the peer may have
-    /// one more. `places` is the proxy's connection limit, `per_peer` one peer's share.
-    pub fn syn(&mut self, peer: PeerId, name: &Arc<str>, src: SocketAddrV4, dst: SocketAddrV4, places: &Arc<Semaphore>, per_peer: usize) -> Syn {
+    /// one more. `places` is the proxy's connection limit, `per_peer` one peer's share of
+    /// it, which `shares` keeps for its TCP and its QUIC connections together.
+    pub fn syn(&mut self, peer: PeerId, name: &Arc<str>, src: SocketAddrV4, dst: SocketAddrV4, places: &Arc<Semaphore>, shares: &Arc<super::stack::Shares>, per_peer: usize) -> Syn {
         // Sent again while the first is being answered, or after the connection is up.
         if self.by_tuple.contains_key(&(src, dst)) {
             return Syn::Take;
@@ -279,10 +281,10 @@ impl Inner {
             self.stats.tcp_refused += 1;
             return Syn::Refuse;
         }
-        if self.per_peer.get(&peer).copied().unwrap_or(0) >= per_peer {
+        let Some(share) = shares.take(crate::quic::Source::Peer(peer), per_peer) else {
             self.stats.tcp_waiting += 1;
             return Syn::Wait;
-        }
+        };
         let Ok(place) = places.clone().try_acquire_owned() else {
             self.stats.tcp_waiting += 1;
             return Syn::Wait;
@@ -296,9 +298,8 @@ impl Inner {
             return Syn::Wait;
         }
         let handle = self.sockets.add(socket);
-        self.conns.insert(handle, Conn { peer, name: name.clone(), src, dst, born: Instant::now(), _place: place, handed: false, released: None, remote_fin: false });
+        self.conns.insert(handle, Conn { peer, name: name.clone(), src, dst, born: Instant::now(), _place: place, _share: share, handed: false, released: None, remote_fin: false });
         self.by_tuple.insert((src, dst), handle);
-        *self.per_peer.entry(peer).or_default() += 1;
         self.fresh = Some(handle);
         Syn::Take
     }
@@ -337,12 +338,6 @@ impl Inner {
         self.sockets.remove(handle);
         if let Some(conn) = self.conns.remove(&handle) {
             self.by_tuple.remove(&(conn.src, conn.dst));
-            if let Some(count) = self.per_peer.get_mut(&conn.peer) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    self.per_peer.remove(&conn.peer);
-                }
-            }
         }
     }
 
@@ -597,7 +592,7 @@ mod tests {
     fn handed(net: &Arc<Net>, places: &Arc<Semaphore>, port: u16) -> WgStream {
         let (src, dst) = (SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 2), port), SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 443));
         let mut inner = net.lock();
-        assert_eq!(inner.syn(PeerId::from_public_key([1; 32]), &Arc::from("iPhone"), src, dst, places, 4), Syn::Take);
+        assert_eq!(inner.syn(PeerId::from_public_key([1; 32]), &Arc::from("iPhone"), src, dst, places, &Arc::default(), 4), Syn::Take);
         inner.feed(syn(src, dst), false);
         let syn_ack = inner.device.tx.pop_front().expect("no SYN-ACK");
         let theirs = TcpPacket::new_checked(Ipv4Packet::new_checked(&syn_ack[..]).unwrap().payload()).unwrap().seq_number();
@@ -644,7 +639,7 @@ mod tests {
         for _ in 0..TX_QUEUE {
             inner.device.tx.push_back(vec![0u8; 20]);
         }
-        assert_eq!(inner.syn(peer, &name, src, dst, &places, 4), Syn::Take);
+        assert_eq!(inner.syn(peer, &name, src, dst, &places, &Arc::default(), 4), Syn::Take);
         inner.feed(syn(src, dst), false);
         // The queue drains; the stack is looked at again: nothing answers that SYN.
         inner.device.tx.clear();
@@ -652,7 +647,7 @@ mod tests {
         assert_eq!(sent(&mut inner), Vec::<(bool, bool)>::new(), "the SYN was answered");
         assert_eq!(inner.connections(), 0);
         // Sent again, it is taken.
-        assert_eq!(inner.syn(peer, &name, src, dst, &places, 4), Syn::Take);
+        assert_eq!(inner.syn(peer, &name, src, dst, &places, &Arc::default(), 4), Syn::Take);
         inner.feed(syn(src, dst), false);
         assert_eq!(sent(&mut inner), [(true, false)], "a SYN-ACK");
     }
