@@ -9,7 +9,9 @@
 //! over; one that is not known is an error, so that its value is not taken for the URL.
 //!
 //! [`render`] writes a command that sends what the draft would send: the fields that are
-//! switched on, in order. A `content-length` line is left to curl. A body that is not
+//! switched on, in order, by the core's renderer ([`geist_core::curl`], which the window's
+//! "Copy as cURL" and `geist export curl` use for a recorded exchange). A `content-length`
+//! line is left to curl. A body that is not
 //! text is not written into the command (a zero byte cannot be passed on a command line by
 //! any shell): curl reads it from a file, and [`render_noted`] says which file is meant.
 //! A URL with `[`, `]`, `{` or `}` in it gets `--globoff`, or curl would read ranges and
@@ -395,22 +397,7 @@ pub fn parse(command: &str) -> Result<Draft, String> {
     Ok(draft)
 }
 
-/// One word for a shell, in single quotes.
-fn quoted(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
-
-/// What stands in a command for the file of a body that cannot be written into it.
-pub const BODY_FILE: &str = "BODY_FILE";
-
-/// A cURL command, and what is to be known about it when it does not hold everything.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rendered {
-    pub command: String,
-    /// Said beside the command, not in it: a shell a command is pasted into may not take
-    /// a comment.
-    pub note: Option<String>,
-}
+pub use geist_core::curl::Rendered;
 
 /// A cURL command that sends what `d` sends: the fields that are switched on, in order.
 /// A body that is not text is not written into it; see [`render_noted`], which the window
@@ -420,63 +407,28 @@ pub fn render(d: &Draft) -> String {
     render_noted(d, None).command
 }
 
-/// [`render`], with what is to be said about the command.
+/// [`render`], with what is to be said about the command: the core's renderer
+/// ([`geist_core::curl::render`], which `geist export curl` prints too), given what the
+/// draft would send.
 ///
 /// A body that is not text (or has a NUL byte in it, which no argument of a command can
 /// hold) is read by curl from a file: `body_file` when the caller knows a file that holds
 /// exactly these bytes (the recorded body of an exchange), else the placeholder
-/// [`BODY_FILE`]. Either way the note says which file is meant.
+/// [`geist_core::curl::BODY_FILE`]. Either way the note says which file is meant.
 pub fn render_noted(d: &Draft, body_file: Option<&std::path::Path>) -> Rendered {
+    use geist_core::curl::{CurlBody, CurlRequest};
     let url = match d.to_request() {
         Ok(request) => request.url,
         // A draft that cannot be sent yet is still written down as far as it goes.
         Err(_) => d.url.trim().to_string(),
     };
-    let mut note = None;
-    let mut from_file = |bytes: usize| {
-        Some(match body_file {
-            Some(file) => {
-                note = Some(format!("The body ({bytes} bytes) is not text and cannot be written into a command: the command reads it from {}.", file.display()));
-                format!("--data-binary {}", quoted(&format!("@{}", file.display())))
-            }
-            None => {
-                note = Some(format!("The body ({bytes} bytes) is not text and cannot be written into a command: save it to a file and put that file's path in place of {BODY_FILE}."));
-                format!("--data-binary @{BODY_FILE}")
-            }
-        })
-    };
     let body = match &d.body {
-        Body::None => None,
-        Body::Text(text) if text.contains('\0') => from_file(text.len()),
-        Body::Text(text) => Some(format!("--data-raw {}", quoted(text))),
-        Body::Form(fields) => Some(format!("--data-raw {}", quoted(&form_encode(fields)))),
-        Body::File(path) => Some(format!("--data-binary {}", quoted(&format!("@{}", path.display())))),
-        Body::Bytes(bytes) => from_file(bytes.len()),
+        Body::None => CurlBody::None,
+        Body::Text(text) => CurlBody::Text(text.clone()),
+        Body::Form(fields) => CurlBody::Text(form_encode(fields)),
+        Body::File(path) => CurlBody::File(path.clone()),
+        Body::Bytes(bytes) => CurlBody::Bytes(bytes.len()),
     };
-    let method = d.method.trim();
-    let mut parts = vec![match method {
-        "GET" if body.is_none() => format!("curl {}", quoted(&url)),
-        "HEAD" => format!("curl -I {}", quoted(&url)),
-        method => format!("curl -X {} {}", quoted(method), quoted(&url)),
-    }];
-    // curl takes `[1-3]` and `{a,b}` in a URL for ranges and lists of its own.
-    if url.contains(['[', ']', '{', '}']) {
-        parts.push("--globoff".into());
-    }
-    match d.proto.as_deref() {
-        Some("h2") => parts.push("--http2".into()),
-        Some("http/1.1") => parts.push("--http1.1".into()),
-        _ => {}
-    }
-    let sent = || d.headers.iter().filter(|h| h.on && !h.name.trim().is_empty());
-    // curl counts the body itself.
-    for header in sent().filter(|h| !h.name.eq_ignore_ascii_case("content-length")) {
-        parts.push(format!("-H {}", quoted(&if header.value.is_empty() { format!("{};", header.name) } else { format!("{}: {}", header.name, header.value) })));
-    }
-    if body.is_some() && !sent().any(|h| h.name.eq_ignore_ascii_case("content-type")) {
-        // Or curl would say it is a form.
-        parts.push("-H 'Content-Type:'".into());
-    }
-    parts.extend(body);
-    Rendered { command: parts.join(" \\\n  "), note }
+    let headers = d.headers.iter().filter(|h| h.on && !h.name.trim().is_empty()).map(|h| (h.name.clone(), h.value.clone())).collect();
+    geist_core::curl::render(&CurlRequest { method: d.method.clone(), url, proto: d.proto.clone(), headers, body }, body_file)
 }

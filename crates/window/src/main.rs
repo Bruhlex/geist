@@ -29,8 +29,11 @@ mod devices_ui;
 #[cfg(test)]
 mod devices_tests;
 mod devices_view;
+#[cfg(test)]
+mod export_tests;
 mod feed;
 mod find;
+mod har_ui;
 #[cfg(test)]
 mod find_tests;
 mod layout;

@@ -20,6 +20,7 @@ use geist_core::{RunningProxy, control, marks, session, sysproxy};
 use crate::actions::{Jobs, Launcher, Runners};
 use crate::find::{Hit, Place, Search};
 use crate::menu::{Certificate, Extension};
+use crate::har_ui::HarExport;
 use crate::viewers::Viewer;
 use crate::compose::Compose;
 use crate::detail::{self, Pane};
@@ -319,6 +320,13 @@ pub struct WinState {
     /// The content types of the exchanges the list has shown with that column on, read
     /// from their records once each.
     pub(crate) content_types: RefCell<std::collections::HashMap<u64, String>>,
+    /// The sheet of "Export HAR…", when it is open.
+    pub har_export: Option<HarExport>,
+    /// A HAR is being written or read, on a worker.
+    pub har_busy: bool,
+    /// Where "Open HAR…" puts the sessions it reads. `None`: beside the recorded ones
+    /// (`geist` writes them to the same place).
+    pub imports_dir: Option<PathBuf>,
 }
 
 impl Default for WinState {
@@ -367,6 +375,9 @@ impl Default for WinState {
             grip: None,
             columns_menu: None,
             content_types: RefCell::new(std::collections::HashMap::new()),
+            har_export: None,
+            har_busy: false,
+            imports_dir: None,
         }
     }
 }
@@ -618,6 +629,7 @@ impl WinState {
         self.select_when_there.clear();
         self.context = None;
         self.repeat_dialog = None;
+        self.har_export = None;
         self.menu = false;
         // What was found was found in the session that was shown.
         self.find = None;
@@ -1350,6 +1362,9 @@ pub fn view(s: &WinState, cx: &mut Cx<WinState>) -> El {
     if let Some(form) = &s.rules.throttle_form {
         layer.push(crate::rules_view::throttle_sheet(&ui, form));
     }
+    if let Some(sheet) = &s.har_export {
+        layer.push(crate::har_ui::export_sheet(s, &ui, sheet));
+    }
     // What the window holds lands at once: a page, a tab's body, another exchange or draft
     // takes the place of what was there in the same frame. Left to itself the toolkit fades
     // every element in and out on a press and moves what it takes for the same element, so
@@ -1570,6 +1585,12 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
     };
     let dns = menu_item(ui, "DNS…", &dns, true).key("menu-dns").on_press(|s: &mut WinState| s.open_dns());
     let browser = menu_item(ui, "Open a browser through the proxy…", if s.browser.started { "running" } else { "HTTP/3" }, true).key("menu-browser").on_press(|s: &mut WinState| s.open_browser());
+    // HAR: what the list holds written out, and a file read in as a session of its own.
+    let export = menu_item(ui, "Export HAR…", if s.har_busy { "busy" } else { "" }, s.model.len() > 0 && !s.har_busy).key("menu-export-har").on_press(|s: &mut WinState| s.ask_export_har());
+    let open_har = menu_item(ui, "Open HAR…", "", !s.har_busy).key("menu-open-har").on_press_tx(|s: &mut WinState, tx: &mut Tx| {
+        s.menu = false;
+        crate::har_ui::pick_har(tx);
+    });
     let reopen = menu_item(ui, "Reopen closed draft", "⇧⌘T", !s.compose.closed.is_empty()).on_press(|s: &mut WinState| {
         s.menu = false;
         if s.compose.reopen_closed() {
@@ -1594,6 +1615,8 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         .role("menu").label("Menu")
         .modal(true, |s: &mut WinState| s.menu = false)
         .child(open)
+        .child(open_har)
+        .child(export)
         .child(reopen)
         .child(rule())
         .child(proxy)

@@ -118,10 +118,9 @@ pub struct Draft {
     pub content_length_typed: bool,
 }
 
-/// Whether `bytes` can be shown and edited as text and come back as the same bytes.
-pub fn is_text(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_ok_and(|text| !text.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n')))
-}
+/// Whether `bytes` can be shown and edited as text and come back as the same bytes: the
+/// core's test, the one its cURL is written by.
+pub use geist_core::curl::is_text;
 
 /// Where the query of `url` is: the byte ranges of what is before it, of the query itself
 /// (without its `?`), and of the fragment (with its `#`).

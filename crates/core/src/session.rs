@@ -402,7 +402,7 @@ pub fn remember_local_offset() -> UtcOffset {
     *LOCAL_OFFSET.get_or_init(|| UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC))
 }
 
-fn local_offset() -> UtcOffset {
+pub(crate) fn local_offset() -> UtcOffset {
     LOCAL_OFFSET.get().copied().unwrap_or_else(|| UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC))
 }
 
@@ -599,6 +599,7 @@ impl Session {
             sent_body: None,
             delivered_body: None,
             holding: None,
+            timings_given: None,
             began: Instant::now(),
             called: None,
             sent: None,
@@ -808,6 +809,8 @@ pub struct ExchangeWriter {
     delivered_body: Option<u64>,
     /// What the record says when the exchange ends while a breakpoint holds it.
     holding: Option<String>,
+    /// Timings given whole (an exchange read in from a HAR): in place of those measured.
+    timings_given: Option<Timings>,
     // For the timings: when the request head had been read, the upstream client was
     // called, the request was handed over in full, the response head came, the response
     // body ended. Each as far as the exchange got.
@@ -951,8 +954,17 @@ impl ExchangeWriter {
         self.holding = note;
     }
 
+    /// The timings of an exchange that was not measured here (one read in from a HAR file,
+    /// [`crate::har`]): what the record says in place of what this writer measured.
+    pub(crate) fn set_timings(&mut self, timings: Timings) {
+        self.timings_given = Some(timings);
+    }
+
     /// The phases as far as they were reached. See [`Timings`].
     fn timings(&self) -> Timings {
+        if let Some(given) = self.timings_given {
+            return given;
+        }
         let ms = |from: Instant, to: Instant| Some(to.saturating_duration_since(from).as_secs_f64() * 1000.0);
         let Some(called) = self.called else { return Timings::default() };
         // A head that came before the request was through was not waited for from there.

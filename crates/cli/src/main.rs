@@ -128,6 +128,18 @@ enum Command {
         #[arg(long)]
         body: bool,
     },
+    /// Write exchanges of a session out: as HAR 1.2 (a file browsers and other tools read),
+    /// or one request as a cURL command
+    Export {
+        #[command(subcommand)]
+        command: ExportCommand,
+    },
+    /// Read a HAR file into a new session directory, which `show`, `grep`, the Data API and
+    /// the window then read as any other (it was recorded by nobody: read-only)
+    Import {
+        #[command(subcommand)]
+        command: ImportCommand,
+    },
     /// Serve stored sessions over the Data API (read-only JSON over HTTP, on 127.0.0.1 only), until interrupted
     Api {
         /// The port on 127.0.0.1
@@ -171,6 +183,45 @@ enum Command {
         /// Handed to the window as they are: [SESSION_DIR] [--control PATH] [--listen ADDR]
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
         args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExportCommand {
+    /// HAR 1.2, as browsers write it, with what only the proxy knows under `_geist`: every
+    /// exchange of the session, or those named (tunnels are no exchanges). To standard
+    /// output, or into a file. It holds cookies and passwords in clear text, as the session does
+    Har {
+        /// A session directory, or `latest` for the one started last
+        session: String,
+        /// Only these exchanges, by their number in the list
+        #[arg(value_name = "SEQ")]
+        seqs: Vec<u64>,
+        /// Write it here (only you can read it) instead of to standard output
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// The request of one exchange as a cURL command: what the window's "Copy as cURL" copies
+    Curl {
+        /// A session directory, or `latest` for the one started last
+        session: String,
+        #[arg(value_name = "SEQ")]
+        seq: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImportCommand {
+    /// A HAR file (from a browser, or from `export har`) as a new session: one exchange per
+    /// entry, its client `imported`. A file over 512 MiB is not read, a body over 64 MiB is
+    /// left out
+    Har {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// The new session's directory: not there yet, or empty [default: beside the
+        /// recorded sessions, <time>-<pid>-imported]
+        #[arg(short = 'o', long = "output", value_name = "SESSION_DIR")]
+        output: Option<PathBuf>,
     },
 }
 
@@ -1076,6 +1127,8 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
+        Some(Command::Export { command }) => done(export(command)),
+        Some(Command::Import { command: ImportCommand::Har { file, output } }) => done(import_har(&file, output)),
         Some(Command::Api { port, sessions }) => done(serve_api(port, &sessions)),
         Some(Command::Ca { command }) => done(ca(command)),
         Some(Command::SystemProxy { command }) => done(system_proxy(command)),
@@ -1091,6 +1144,58 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `export har|curl`.
+fn export(command: ExportCommand) -> io::Result<()> {
+    match command {
+        ExportCommand::Har { session, seqs, output } => {
+            let reader = open_session(&session)?;
+            let seqs = (!seqs.is_empty()).then_some(seqs);
+            match output {
+                None => {
+                    let stdout = io::stdout();
+                    let mut out = io::BufWriter::new(stdout.lock());
+                    geist_core::har::export(&reader, seqs.as_deref(), &mut out)?;
+                    out.flush()
+                }
+                Some(path) => {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    // Cookies and passwords in clear text: the user's own, as the session is.
+                    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+                    let mut out = io::BufWriter::new(file);
+                    let written = geist_core::har::export(&reader, seqs.as_deref(), &mut out).and_then(|n| out.flush().map(|()| n));
+                    let n = match written {
+                        Ok(n) => n,
+                        Err(e) => {
+                            drop(out);
+                            let _ = std::fs::remove_file(&path);
+                            return Err(e);
+                        }
+                    };
+                    eprintln!("{n} exchange{} written to {}", if n == 1 { "" } else { "s" }, path.display());
+                    Ok(())
+                }
+            }
+        }
+        ExportCommand::Curl { session, seq } => {
+            let made = geist_core::curl::export(&open_session(&session)?, seq).map_err(io::Error::other)?;
+            if let Some(note) = &made.note {
+                eprintln!("{note}");
+            }
+            print(&format!("{}\n", made.command))
+        }
+    }
+}
+
+/// `import har`: a HAR file into a new session.
+fn import_har(file: &Path, output: Option<PathBuf>) -> io::Result<()> {
+    let dir = output.unwrap_or_else(|| PathBuf::from(format!("{}-imported", session::new_session_dir().display())));
+    let imported = geist_core::har::import(file, &dir, &geist_core::har::ImportLimits::default())?;
+    for skipped in &imported.skipped {
+        eprintln!("geist: skipped {skipped}");
+    }
+    print(&format!("imported {} exchange{} from {} into {}\n", imported.entries, if imported.entries == 1 { "" } else { "s" }, file.display(), imported.dir.display()))
 }
 
 /// The session a command was pointed at: a directory, or `latest`.

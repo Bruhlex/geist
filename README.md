@@ -859,6 +859,9 @@ is searched as it was when the last key was typed.
 **The menu** (toolbar, right):
 
 - **Open session…** shows a recorded session directory instead of what is shown.
+- **Open HAR…** reads a HAR file into a new session directory (beside the recorded ones)
+  and shows it, read-only; **Export HAR…** writes the whole session, the selection, or what
+  the filter shows as HAR (see "HAR and cURL").
 - **Reopen closed draft**, see "Compose".
 - **Start proxy** gets the window a proxy when it has none (a session that is only read, a
   proxy that stopped): the one running on the usual port if there is one, else one of its
@@ -1764,6 +1767,7 @@ taken over leaves the new one alone when it quits or stops.
   raw/conn/000001.events.jsonl   that connection's handshake events and every HTTP/2 frame, one JSON object a line
   tls/000001.txt                 the same connection as text
   marks.json           bookmarks, highlights, strikethrough and the selection, when there are any (see "Marks")
+  imported.json        a session read from a HAR file: where from, by what, how many entries (see "HAR and cURL")
 ```
 
 Exchanges are numbered by `seq`, connections by `conn`; the two counts are separate, and
@@ -1842,6 +1846,69 @@ and `--raw` is never touched. Or use the files directly:
 grep -l 'Set-Cookie' "$SESSION"/http/*.txt
 jq -c 'select(.kind == "http" and .status >= 400) | [.seq, .status, .url]' "$SESSION/index.jsonl"
 ```
+
+### HAR and cURL
+
+```
+geist export har SESSION [SEQ…] [-o FILE]     # HAR 1.2: every exchange, or those named; standard output unless -o
+geist export curl SESSION SEQ                 # one request as a cURL command (what the window's "Copy as cURL" copies)
+geist import har FILE [-o SESSION_DIR]        # a HAR (a browser's, or this one's) as a new session
+```
+
+**Export** writes HAR 1.2 as browsers write it — Chrome DevTools' "Save all as HAR with
+content" is the model, key order included: `log.creator` is `{"name":"Geist","version":…}`,
+one entry per exchange (a tunnel is not one and is left out) in the order of their numbers.
+
+- `request`: `method`, `url` (without a fragment), `httpVersion` (`http/1.1`, `http/2.0`,
+  `h3`), `headers` in the recorded order and spelling (an HTTP/2 or HTTP/3 request's
+  pseudo-headers first, as Chrome has them), `queryString` and `cookies` taken apart,
+  `headersSize` (the bytes of an HTTP/1 head, which are on record; -1 for HTTP/2 and 3),
+  `bodySize`, and `postData` — `mimeType`, `text`, and `params` for a form. HAR has no
+  `encoding` for a request body: one that is not text is base64 in `text`, and
+  `"_encoding": "base64"` says so.
+- `response`: `status`, `statusText` (the standard phrase over HTTP/1; none over HTTP/2 and
+  3, as browsers write it), `headers`, `cookies` from `Set-Cookie` (path, domain, expires,
+  httpOnly, secure, sameSite as each says), `content` — `size`, `mimeType`, the body with its
+  content coding undone (`compression` is how much it shrank), as text or as base64 with
+  `"encoding": "base64"` — `redirectURL`, `headersSize` -1 (the response head's bytes are not
+  on record), `bodySize` (the body as it came), `_error` for one that failed.
+- `startedDateTime` in UTC to the millisecond; `serverIPAddress` where it went; `connection`
+  the number of the client connection; `cache` `{}`.
+- `timings`: `blocked`, `send`, `wait`, `receive` from the record; `dns`, `connect`, `ssl` are
+  -1 (the upstream client does not say how long they took; a new connection's time is inside
+  `send` and `wait`); a phase the exchange did not reach is 0 where HAR requires a number.
+  `time` is the sum of what is known.
+- `_geist`, what only the proxy knows: the number, client, connection (client, process, how
+  it came, JA3/JA4, the identity the site was shown), identity, rules, notes, outcome, error,
+  marks, trailers, the heads as they left or were delivered where rules changed them, the
+  whole duration (`ms`), and the response body as it came over the wire (`body_as_received`)
+  where `content` has it decoded. A WebSocket has Chrome's `_webSocketMessages`.
+- A body over 64 MiB is not written into the file; the entry says so (`_omitted`). The file
+  holds cookies and passwords in clear text, as the session does (`-o` writes it 0600).
+
+**Import** makes a new session directory (not there yet, or empty) with one exchange per
+entry: its `client` is `imported`, a note says which program wrote the file, the times and
+timings are the file's, and there are no connection records. `show`, `grep`, the Data API
+and the window read it as any session. A HAR this program wrote comes back as it was:
+headers in order, bodies byte for byte (the one as it came, from `body_as_received`), marks,
+rules, notes, durations. One a browser wrote comes in as the browser saved it: its bodies
+decoded, which the record says where the headers name a content coding. It is bounded: a
+file over 512 MiB is not read, one of more than 200,000 entries is refused, a body over
+64 MiB is left out (and said to be), and nothing in the file is taken for a path — the
+exchanges are written by the session's own writer under their new numbers, into the new
+directory and nowhere else. WebSocket messages are not imported. `geist_core::har::{export,
+import}` do the same in another program.
+
+**cURL**: `geist export curl` prints the request as recorded — its header lines in order
+but for the pseudo-headers and `content-length` (curl counts the body), `--http2` or
+`--http1.1` as it was spoken, `--globoff` for a URL with brackets or braces. A body that is
+not text is read by curl from the session's own file of it (`--data-binary @…/raw/N.req`),
+and standard error says so. It is the window's "Copy as cURL", made by the same code
+(`geist_core::curl`).
+
+The window's Menu has **Export HAR…** — the whole session, the selection, or what the filter
+shows, each with its count, then the system's save dialog — and **Open HAR…**, which reads a
+file into a new session beside the recorded ones and shows it, read-only.
 
 ### Marks
 

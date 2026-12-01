@@ -115,6 +115,10 @@ pub enum Done {
     Profile { control: PathBuf, name: String, result: Result<String, String> },
     /// The proxy on `control` was asked how its browser stands, to launch one, or to quit it.
     Browser { control: PathBuf, asked: crate::browser_ui::Asked, result: Result<Value, String> },
+    /// A HAR file was written: how many exchanges, and where.
+    HarExported { result: Result<(usize, PathBuf), String> },
+    /// A HAR file was read into a new session: where, how many exchanges, what was skipped.
+    HarOpened { file: PathBuf, result: Result<(PathBuf, usize, Vec<String>), String> },
 }
 
 /// What the proxy's bridge said of a request Chrome made.
@@ -658,6 +662,8 @@ impl WinState {
                 Done::Wireguard { control, asked, result } => self.wireguard_answered(&control, asked, result),
                 Done::Profile { control, name, result } => self.profile_arrived(&control, &name, result),
                 Done::Browser { control, asked, result } => self.browser_answered(&control, asked, result),
+                Done::HarExported { result } => self.har_exported(result),
+                Done::HarOpened { file, result } => self.har_opened(&file, result),
                 Done::Launched { result, then } => {
                     let adopted = result.and_then(|launched| self.adopt(launched));
                     match (adopted, then) {

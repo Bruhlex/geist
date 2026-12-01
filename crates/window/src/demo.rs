@@ -364,6 +364,24 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         s.rules.edit(crate::rules_ui::Slot::DnsHost).replace_text("*.shop.example.com");
         s.rules.edit(crate::rules_ui::Slot::To).replace_text("192.168.1.20");
     }),
+    // Menu, "Export HAR…", with three exchanges selected and a filter typed.
+    ("proxy-export-har", |s| {
+        fill(s);
+        s.select_many(&[CART, LISTINGS, 7]);
+        s.filter = TextEdit::new("host:shop");
+        s.ask_export_har();
+    }),
+    // Menu, "Open HAR…": the canned session written out as HAR and read back in, shown as
+    // a session of its own, read-only; an exchange of it open on Overview.
+    ("proxy-open-har", |s| {
+        fill_from(s, canned_from_har);
+        s.status.origin = Origin::Session;
+        s.status.address.clear();
+        s.status.api = None;
+        s.status.notice = "14 exchanges from canned.har, read into a session of their own: read-only.".into();
+        s.select(Some(CART));
+        s.tab = Tab::Overview;
+    }),
     // A request held before it leaves: its head and body, to be changed and let go.
     ("proxy-breakpoint", |s| {
         ruled_live(s);
@@ -962,6 +980,17 @@ fn show(s: &mut WinState, seq: u64, tab: Tab) {
 /// is attached to would be showing it.
 fn fill(s: &mut WinState) {
     fill_from(s, canned);
+}
+
+/// The canned session written out as HAR and read back into `dir`: what "Open HAR…" shows.
+fn canned_from_har(dir: &Path) -> io::Result<()> {
+    let recorded = dir.with_file_name("recorded");
+    canned(&recorded)?;
+    let mut out = Vec::new();
+    geist_core::har::export(&Session::open(&recorded)?, None, &mut out)?;
+    let file = dir.with_file_name("canned.har");
+    std::fs::write(&file, out)?;
+    geist_core::har::import(&file, dir, &geist_core::har::ImportLimits::default()).map(|_| ())
 }
 
 /// Every column of the list switched on.

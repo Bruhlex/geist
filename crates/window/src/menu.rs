@@ -117,12 +117,12 @@ impl WinState {
 
     /// [`WinState::curl_of`], with what is to be said beside the command: a body that is
     /// not text is read by curl from the session's own file of it, which the note names.
+    ///
+    /// It is the core's export of the exchange ([`geist_core::curl::export`]): what
+    /// `geist export curl` prints.
     pub fn curl_noted_of(&self, seq: u64) -> Result<crate::compose::curl::Rendered, String> {
         let reader = geist_core::session::Session::open(self.model.dir()).map_err(|e| e.to_string())?;
-        let raw = reader.raw(seq).map_err(|e| format!("exchange {seq} has no request on record ({e})"))?;
-        let file = reader.request_body_path(seq);
-        let body = crate::actions::recorded_body(&file).map_err(|e| format!("the request body of exchange {seq} cannot be read: {e}"))?;
-        Ok(crate::compose::curl::render_noted(&crate::compose::draft::Draft::from_entry(&raw, &body), Some(&file)))
+        geist_core::curl::export(&reader, seq)
     }
 }
 

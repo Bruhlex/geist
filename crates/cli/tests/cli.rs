@@ -2143,3 +2143,63 @@ fn rules_dns_adds_lists_and_removes_spoofed_names() {
     let out = dns(&["remove", "5"]);
     assert!(!out.status.success() && stderr(&out).contains("there is no dns#5"), "{out:?}");
 }
+
+#[test]
+fn export_har_and_import_har_work_on_session_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    let compressed = fixture_session(&dir);
+    let session = dir.to_str().unwrap();
+
+    // The whole session to standard output: HAR 1.2, its exchanges (the tunnel is none).
+    let out = geist(&["export", "har", session]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let har: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((har["log"]["version"].as_str(), har["log"]["creator"]["name"].as_str()), (Some("1.2"), Some("Geist")));
+    let entries = har["log"]["entries"].as_array().unwrap();
+    assert_eq!(entries.iter().map(|e| e["request"]["url"].as_str().unwrap()).collect::<Vec<_>>(), ["https://shop.test/api/cart?x=1", "http://other.test/page"]);
+    assert_eq!(entries[0]["response"]["content"]["text"], r#"{"item":"needle-in-json"}"#);
+    // Some of them, by number, into a file; the count on standard error.
+    let file = tmp.path().join("one.har");
+    let out = geist(&["export", "har", session, "2", "-o", file.to_str().unwrap()]);
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(stderr(&out).contains("1 exchange") && stderr(&out).contains("one.har"), "{}", stderr(&out));
+    let one: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(one["log"]["entries"][0]["_geist"]["seq"], 2);
+    // A number the session does not have, or a tunnel's, is refused.
+    let out = geist(&["export", "har", session, "3"]);
+    assert!(!out.status.success() && stderr(&out).contains("3"), "{out:?}");
+
+    // Read back in: a new session, said where; read-only, as `show` reads any.
+    let all = tmp.path().join("all.har");
+    std::fs::write(&all, serde_json::to_vec(&har).unwrap()).unwrap();
+    let back = tmp.path().join("imported");
+    let out = geist(&["import", "har", all.to_str().unwrap(), "-o", back.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("2 exchanges") && stdout(&out).contains(back.to_str().unwrap()), "{}", stdout(&out));
+    let listed = stdout(&geist(&["show", back.to_str().unwrap()]));
+    assert!(listed.contains("https://shop.test") || listed.contains("shop.test  /api/cart?x=1"), "{listed}");
+    assert_eq!(std::fs::read(back.join("raw/000001.res")).unwrap(), compressed, "the body as it came, byte for byte");
+    // Not into a directory that holds something.
+    let out = geist(&["import", "har", all.to_str().unwrap(), "-o", dir.to_str().unwrap()]);
+    assert!(!out.status.success() && stderr(&out).contains("session"), "{out:?}");
+}
+
+#[test]
+fn export_curl_prints_what_the_window_copies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    fixture_session(&dir);
+    let reader = geist_core::session::Session::open(&dir).unwrap();
+    for seq in [1, 2] {
+        let out = geist(&["export", "curl", dir.to_str().unwrap(), &seq.to_string()]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        // The core's rendering, which the window's "Copy as cURL" copies.
+        let made = geist_core::curl::export(&reader, seq).unwrap();
+        assert_eq!(stdout(&out), format!("{}\n", made.command));
+        assert_eq!(stderr(&out), made.note.map(|note| format!("{note}\n")).unwrap_or_default());
+    }
+    assert_eq!(stdout(&geist(&["export", "curl", dir.to_str().unwrap(), "1"])), "curl -X 'POST' 'https://shop.test/api/cart?x=1' \\\n  --http1.1 \\\n  -H 'Host: shop.test' \\\n  -H 'X-Token: secret-abc' \\\n  -H 'Content-Type:' \\\n  --data-raw '{\"a\":1}'\n");
+    let out = geist(&["export", "curl", dir.to_str().unwrap(), "3"]);
+    assert!(!out.status.success() && stderr(&out).contains("3"), "{out:?}");
+}
