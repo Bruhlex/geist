@@ -88,6 +88,7 @@ pub(crate) fn config(dir: &Path) -> Config {
         rules: None,
         breakpoint_timeout: None,
         wireguard: None,
+        quic: geist_core::QuicConfig::default(),
     }
 }
 

@@ -144,6 +144,7 @@ fn start_proxy(args: &Args) -> io::Result<(geist_core::RunningProxy, tokio::runt
         rules: None,
         breakpoint_timeout: None,
         wireguard: None,
+        quic: geist_core::QuicConfig::default(),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let running = match runtime.block_on(Proxy::start(cfg(true))) {

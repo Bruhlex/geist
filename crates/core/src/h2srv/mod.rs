@@ -16,7 +16,7 @@ mod hpack;
 
 use crate::http1::Header;
 
-pub(crate) use conn::{Connection, RecvBody, Request, Respond, field_ok};
+pub(crate) use conn::{Connection, MAX_HEADER_LIST, RecvBody, Request, Respond, field_ok};
 pub(crate) use frame::code;
 
 /// Which way a frame went: `In` from the client, `Out` to it.

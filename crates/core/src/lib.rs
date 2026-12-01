@@ -16,6 +16,7 @@ pub mod marks;
 mod mirror;
 pub mod process;
 pub mod qr;
+pub mod quic;
 pub mod render;
 pub mod replay;
 pub mod rules;
@@ -153,6 +154,26 @@ pub struct Config {
     /// be on the network — a phone cannot reach a loopback address — and whoever opens it
     /// there says so first ([`wg::network_warning`]).
     pub wireguard: Option<wg::WgConfig>,
+    /// HTTP/3 ([`quic`]): where QUIC is read, and how HTTP/3 requests go to sites.
+    pub quic: QuicConfig,
+}
+
+/// Where the proxy reads QUIC, and how the HTTP/3 requests it reads there go on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicConfig {
+    /// `--h3`: a UDP port of this machine that QUIC is read on, for a browser the proxy
+    /// launched (its resolver rule sends every host there). Loopback only: any other address
+    /// is refused at start. `None` for none.
+    pub listen: Option<SocketAddr>,
+    /// The UDP ports of a WireGuard device's traffic that are read as QUIC: `[443]`.
+    /// Datagrams to any other port are forwarded untouched, as before.
+    pub ports: Vec<u16>,
+}
+
+impl Default for QuicConfig {
+    fn default() -> Self {
+        QuicConfig { listen: None, ports: vec![443] }
+    }
 }
 
 pub struct Proxy;
@@ -187,6 +208,14 @@ impl Proxy {
         if let Some(options) = &cfg.bridge {
             bridge::check_loopback(options.addr)?;
         }
+        if let Some(addr) = cfg.quic.listen
+            && !addr.ip().is_loopback()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("--h3 {addr}: the HTTP/3 listener is for a browser on this machine and listens on loopback only (127.0.0.1:PORT)"),
+            ));
+        }
         if let Some(url) = &cfg.upstream.proxy {
             tls::check_upstream_proxy(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         }
@@ -203,6 +232,10 @@ impl Proxy {
         };
         let socks_addr = socks.as_ref().map(|l| l.local_addr()).transpose()?;
         let api = cfg.api.map(api::bind).transpose()?;
+        let h3 = match cfg.quic.listen {
+            Some(addr) => Some(std::net::UdpSocket::bind(addr).map_err(|e| io::Error::new(e.kind(), format!("cannot listen on {addr} (UDP, --h3): {e}")))?),
+            None => None,
+        };
         // The bridge's port, and the token an extension pairs with: made now when there is
         // none, so that it can be read out and pasted before the first exchange.
         let bridge = match cfg.bridge {
@@ -315,6 +348,8 @@ impl Proxy {
             bridge,
             wireguard: std::sync::Mutex::new(None),
             wireguard_state: cfg.wireguard.as_ref().map_or_else(|| cfg.ca_dir.join(wg::STATE_FILE), |wireguard| wireguard.state.clone()),
+            quic: std::sync::Mutex::new(None),
+            quic_ports: cfg.quic.ports.clone(),
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {
@@ -328,6 +363,9 @@ impl Proxy {
             None => None,
         };
         listener::spawn_listeners(http, socks, shared.clone());
+        if let Some(socket) = h3 {
+            quic::QuicSide::of(&shared).ok_or_else(|| io::Error::other("the QUIC side could not be started"))?.listen(socket)?;
+        }
         if let Some(listener) = bridge_listener {
             bridge::spawn(listener, shared.clone());
         }
@@ -362,6 +400,13 @@ pub(crate) async fn shutdown_then(shared: &Arc<Shared>, last: impl Future<Output
     // first, so that the index has the end of every hold. Nothing waits for a held
     // exchange — the tasks are ended below, held or not.
     shared.holds.release_all();
+    // QUIC connections are told first, with an application close, while everything they
+    // reach their clients through (a device's tunnel, the listener's socket) is there: a
+    // client is told that, not a reset of its streams by the tasks that end below.
+    let quic = shared.quic.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(quic) = &quic {
+        quic.close().await;
+    }
     // The peers' connections end with a reset alone: what the tasks let go of below is reset
     // at once, not closed in order (a FIN would tell a device that a response, or a tunnel,
     // had ended as it should).
@@ -379,6 +424,9 @@ pub(crate) async fn shutdown_then(shared: &Arc<Shared>, last: impl Future<Output
     if let Some(api) = api {
         api.stop().await;
     }
+    // The endpoint goes with the last of its holders.
+    drop(shared.quic.lock().unwrap_or_else(|e| e.into_inner()).take());
+    drop(quic);
     if let Some(path) = &shared.control {
         let _ = std::fs::remove_file(path);
     }
@@ -404,6 +452,11 @@ impl RunningProxy {
     /// Where the Data API listens, when it was asked for.
     pub fn api_addr(&self) -> Option<SocketAddr> {
         self.api_addr
+    }
+
+    /// Where the `--h3` listener is, when it was asked for.
+    pub fn h3_addr(&self) -> Option<SocketAddr> {
+        self.shared.quic.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|quic| quic.listen_addr())
     }
 
     /// Where the bridge to the Chrome extension listens, when it was asked for.
@@ -510,6 +563,9 @@ impl Drop for RunningProxy {
     fn drop(&mut self) {
         if *self.shared.stopped.borrow() {
             return;
+        }
+        if let Some(quic) = self.shared.quic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            quic.abort();
         }
         let wireguard = self.shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).take();
         // As in a stop: no connection of a peer's that the tasks let go of is closed in order.

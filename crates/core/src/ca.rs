@@ -27,7 +27,8 @@ use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
 };
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::CertifiedKey;
 use time::{Duration, OffsetDateTime};
 
@@ -44,6 +45,8 @@ const LEAF_RENEW_BEFORE: Duration = Duration::days(1);
 /// and in this process; nothing here prints it or hands it out.
 pub struct Ca {
     cert_pem: String,
+    /// The same certificate in DER: sent after every leaf ([`Ca::leaf`]).
+    cert_der: CertificateDer<'static>,
     common_name: String,
     issuer: Issuer<'static, KeyPair>,
     leaves: Mutex<HashMap<String, Leaf>>,
@@ -147,7 +150,8 @@ impl Ca {
             )));
         }
         let issuer = Issuer::from_ca_cert_pem(&cert_pem, key).map_err(|e| other(format!("{CERT_FILE}: {e}")))?;
-        Ok(Ca { cert_pem, common_name, issuer, leaves: Mutex::new(HashMap::new()), warnings: Vec::new() })
+        let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).map_err(|e| other(format!("{CERT_FILE}: {e}")))?;
+        Ok(Ca { cert_pem, cert_der, common_name, issuer, leaves: Mutex::new(HashMap::new()), warnings: Vec::new() })
     }
 
     /// What whoever runs the proxy should be told about the CA as it was found on disk:
@@ -169,6 +173,10 @@ impl Ca {
 
     /// The certificate and key to answer a TLS handshake for `host` with. Issued on first
     /// use and kept for the life of the process (or until it nears its end).
+    ///
+    /// The chain is the leaf and, after it, this CA's own certificate. A client that trusts
+    /// the CA does not need it there; one that pins the CA's key does (Chrome launched with
+    /// `--ignore-certificate-errors-spki-list` hashes only what the server sends).
     pub fn leaf(&self, host: &str) -> Arc<CertifiedKey> {
         self.leaf_of(host.to_string(), host, None)
     }
@@ -222,7 +230,7 @@ impl Ca {
         let cert = params.signed_by(&key, &self.issuer).expect("sign a leaf certificate");
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
         let signer = rustls::crypto::ring::sign::any_ecdsa_type(&key_der).expect("a P-256 key rustls can sign with");
-        CertifiedKey::new(vec![cert.der().clone()], signer)
+        CertifiedKey::new(vec![cert.der().clone(), self.cert_der.clone()], signer)
     }
 }
 
@@ -377,6 +385,19 @@ mod tests {
         verify(&ca, "127.0.0.1", "127.0.0.1").unwrap();
         assert!(verify(&ca, "127.0.0.1", "127.0.0.2").is_err());
         verify(&ca, "::1", "::1").unwrap();
+    }
+
+    /// The CA's own certificate goes after the leaf, so that a client that pins the CA's
+    /// key finds it in what is sent.
+    #[test]
+    fn the_chain_is_the_leaf_and_then_the_ca() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ca = Ca::load_or_create(tmp.path()).unwrap();
+        let chain = &ca.leaf("example.com").cert;
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[1], CertificateDer::from_pem_slice(ca.cert_pem().as_bytes()).unwrap());
+        assert_ne!(chain[0], chain[1]);
+        verify(&ca, "example.com", "example.com").unwrap();
     }
 
     #[test]

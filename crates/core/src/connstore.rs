@@ -29,6 +29,19 @@
 //! None of this may cost a client anything: no call here fails, and a file that cannot be
 //! written is complained about once (as the session does for exchanges) and then left alone.
 //!
+//! **A QUIC connection** ([`crate::quic`]) has a record of the same shape and two facts more:
+//! `"transport":"quic"` (a record without it is of TCP) and
+//! `"quic":{"version":"0x00000001","dcid":"…","scid":"…","transport_parameters":[[id,"hex"],…],"retry":false}`
+//! (the connection IDs and parameters of the client's first Initial, in hex). Its
+//! `client_hello` is the ClientHello put together from the Initial's CRYPTO frames, the
+//! handshake message byte for byte as for TCP; `ja4` and `ja4_r` are those of QUIC (`q…`),
+//! and `record_version` is `null`: QUIC carries the hello in no TLS record. Its log has,
+//! beside the handshake's events, one line per packet in and out for the first 64 each way
+//! — `{"t":"…","kind":"quic","dir":"in"|"out","packet":"initial"|"0rtt"|"handshake"|"retry"|"version_negotiation"|"1rtt","length":N}`,
+//! a datagram's coalesced packets one line each — and, at the connection's end, for a
+//! direction that had more, `{"t":"…","kind":"quic","dir":"in","packets":N,"length":N}`:
+//! how many more there were and their bytes.
+//!
 //! **Events reach the disk with the call that reports them.** Each call writes its lines
 //! with one `write` to the file, no buffer of our own in between: a reader (and a kill)
 //! finds every event that was reported. The HTTP/2 server reports a round of frames
@@ -94,6 +107,8 @@ struct State {
     first_stream: Option<u32>,
     /// Why the handshake with the client did not come about, when it did not.
     failed: Option<String>,
+    /// A QUIC connection's `quic` object; `None` for TCP.
+    quic: Option<Value>,
     /// The `conn` line is in the index.
     indexed: bool,
     /// The program the client is, once that is known.
@@ -192,6 +207,7 @@ impl Session {
                 facts: None,
                 first_stream: None,
                 failed: None,
+                quic: None,
                 indexed: false,
                 process: None,
                 process_awaited: false,
@@ -345,6 +361,10 @@ impl ConnRecord {
         if let Some(stream) = st.first_stream {
             record["h2_first_stream"] = stream.into();
         }
+        if let Some(quic) = &st.quic {
+            record["transport"] = "quic".into();
+            record["quic"] = quic.clone();
+        }
         // Two facts that are there only when something went wrong.
         if let Some(why) = &st.failed {
             record["handshake_failed"] = why.as_str().into();
@@ -475,6 +495,7 @@ impl ConnRecord {
             Some(profile) if i.kind != "mirrored" && i.kind != "plain" => format!("{}:{profile}", i.kind),
             _ => i.kind.clone(),
         });
+        let transport = if st.quic.is_some() { geist_fingerprint::Transport::Quic } else { geist_fingerprint::Transport::Tcp };
         let mut line = json!({
             "kind": "conn",
             "conn": self.id,
@@ -482,7 +503,7 @@ impl ConnRecord {
             "process": process_json(st.process.as_ref()),
             "host": host,
             "ja3": facts.hello.ja3().hash,
-            "ja4": facts.hello.ja4().ja4,
+            "ja4": facts.hello.ja4_with(transport).ja4,
             "h2": facts.h2.as_ref().map(akamai),
             "identity": identity,
             "file": self.name(TEXT_DIR, "txt"),
@@ -490,6 +511,9 @@ impl ConnRecord {
         // Only a peer's line says how its client came: the others are as they were.
         if self.peer.is_some() {
             line["via"] = self.via_json();
+        }
+        if st.quic.is_some() {
+            line["transport"] = "quic".into();
         }
         // A failure is the session's to complain about.
         let _ = self.session.append(&line, false);
@@ -548,6 +572,58 @@ impl ConnRecord {
         self.write(st);
     }
 
+    /// The ClientHello of a QUIC connection, put together from its first Initial packets, and
+    /// the connection's `quic` object (see the module): the record is a QUIC one from here
+    /// on. Whether or not the connection is then read.
+    pub fn quic_hello(&self, hello: &ClientHello, quic: Value) {
+        let mut st = self.lock();
+        let st = &mut *st;
+        let ja4 = hello.ja4_with(geist_fingerprint::Transport::Quic);
+        let mut json = hello.to_json();
+        json["ja4"] = ja4.ja4.clone().into();
+        json["ja4_r"] = ja4.ja4_r.clone().into();
+        json["record_version"] = Value::Null;
+        st.hello = Some(json);
+        st.quic = Some(quic);
+        st.facts = Some(Arc::new(ClientFacts { hello: hello.clone(), h2: None }));
+        self.tls_event(
+            "client_hello",
+            json!({
+                "dir": "in",
+                "legacy_version": hello.legacy_version,
+                "supported_versions": hello.supported_versions(),
+                "cipher_suites": hello.cipher_suites,
+                "extensions": hello.extensions.iter().map(|e| e.id).collect::<Vec<_>>(),
+                "sni": hello.sni(),
+                "alpn": hello.alpn(),
+                "ja3": hello.ja3().hash,
+                "ja4": ja4.ja4,
+            }),
+        );
+        self.write(st);
+    }
+
+    /// The QUIC connection's address was checked with a Retry before it was answered.
+    pub fn quic_retry(&self) {
+        let mut st = self.lock();
+        if let Some(quic) = st.quic.as_mut() {
+            quic["retry"] = true.into();
+        }
+        self.write(&st);
+    }
+
+    /// Packet lines of a QUIC connection (`events` of them), as [`FrameLog`] has frames.
+    pub fn quic_packets(&self, lines: &[u8], events: u64) {
+        self.append_frames(lines, events);
+    }
+
+    /// A QUIC connection's first request has come: what the client is is all known, and the
+    /// identity decided. The `conn` line goes into the index (once).
+    pub fn described(&self) {
+        let mut st = self.lock();
+        self.index(&mut st);
+    }
+
     /// Whether the connection is read (TLS terminated, or plain HTTP served) or passed
     /// through. A tunnel is not, until this says so or [`ConnRecord::handshake_done`] does.
     pub fn intercepted(&self, yes: bool) {
@@ -582,27 +658,40 @@ impl ConnRecord {
 
     /// The handshake with the client is through: the protocol agreed on and the leaf
     /// certificate the proxy showed. On HTTP/1 the fingerprint is complete with this.
+    #[cfg(test)]
     pub fn handshake_done(&self, alpn: Option<&str>, leaf_der: &[u8]) {
+        self.handshake_done_chain(alpn, &[leaf_der], None);
+    }
+
+    /// [`Self::handshake_done`] with the whole chain the proxy sent (the leaf first), and,
+    /// where no ServerHello of the proxy's was read (QUIC), the TLS version agreed on. On
+    /// HTTP/1 the fingerprint is complete with this; on HTTP/2 and HTTP/3 it is with the
+    /// first request.
+    pub fn handshake_done_chain(&self, alpn: Option<&str>, chain: &[&[u8]], version: Option<u16>) {
         let mut st = self.lock();
         let st = &mut *st;
         st.intercepted = true;
         st.alpn = alpn.map(str::to_string);
         let server = st.server.get_or_insert_with(Server::default);
         server.alpn = alpn.map(str::to_string);
-        server.certificate_der = vec![leaf_der.to_vec()];
+        server.certificate_der = chain.iter().map(|der| der.to_vec()).collect();
+        if version.is_some() {
+            server.version = version;
+        }
         let (version, cipher_suite) = (server.version, server.cipher_suite);
         // One moment for both: they are one flight.
         let mut lines = Vec::new();
         let t = self.stamp(self.session.now());
+        let leaf_bytes = chain.first().map_or(0, |leaf| leaf.len());
         for line in [
-            json!({"t": t, "kind": "tls", "event": "certificate", "dir": "out", "count": 1, "leaf_bytes": leaf_der.len()}),
+            json!({"t": t, "kind": "tls", "event": "certificate", "dir": "out", "count": chain.len(), "leaf_bytes": leaf_bytes}),
             json!({"t": t, "kind": "tls", "event": "finished", "version": version, "cipher_suite": cipher_suite, "alpn": alpn}),
         ] {
             lines.extend_from_slice(line.to_string().as_bytes());
             lines.push(b'\n');
         }
         self.append(&lines);
-        if alpn != Some("h2") {
+        if alpn != Some("h2") && alpn != Some("h3") {
             self.index(st);
         }
         self.write(st);
@@ -766,8 +855,12 @@ pub(crate) fn facts_from_record(record: &Value) -> Result<(ClientFacts, Option<u
     }
     let raw = hello["raw"].as_str().and_then(|raw| BASE64.decode(raw).ok()).ok_or("its ClientHello has no bytes that can be read")?;
     // Sessions recorded before the record's version was kept cannot say what it was, and a
-    // guess would be compared with the rehearsal as if the client had sent it.
-    let record_version = hello["record_version"].as_u64().and_then(|v| u16::try_from(v).ok()).ok_or("it does not say which version the ClientHello's record had")?;
+    // guess would be compared with the rehearsal as if the client had sent it. A QUIC hello
+    // came in no record: it is read as the QUIC side reads it (and is never mirrored).
+    let record_version = match (&record["transport"], &hello["record_version"]) {
+        (Value::String(transport), Value::Null) if transport == "quic" => 0x0303,
+        (_, version) => version.as_u64().and_then(|v| u16::try_from(v).ok()).ok_or("it does not say which version the ClientHello's record had")?,
+    };
     let hello = ClientHello::from_recorded(&raw, record_version).ok_or("the bytes it holds are not a ClientHello")?;
     let h2 = &record["h2"];
     if h2.is_null() {

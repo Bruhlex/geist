@@ -8,7 +8,9 @@
 //!   [`crate::sysproxy`]. The system itself is not asked), and
 //!   `"wireguard":{"addr":"0.0.0.0:51820","peers":[{"name":"iPhone","address":"10.77.0.2","last_handshake":"…"|null,"rx":N,"tx":N}]}|null`
 //!   (the WireGuard endpoint of this run, [`crate::wg`]: `rx` and `tx` are bytes of IP
-//!   packets from and to the device; no key is ever part of it)
+//!   packets from and to the device; no key is ever part of it), and
+//!   `"quic":{"h3":"127.0.0.1:9999"|null,"connections":N,"handshaking":N}|null` (the QUIC
+//!   side, [`crate::quic`], once something needed it: `h3` is the `--h3` listener)
 //! - `{"cmd":"record","on":true|false}` → recording is switched on or off
 //!   ([`crate::session::Session::set_recording`]), then `{"ok":true,"recording":true|false}`;
 //!   without an `on` that is `true` or `false`, `{"ok":false,"error":"…"}` and nothing changes
@@ -258,6 +260,7 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
                 "bridge": crate::bridge::status(&shared),
                 // Where devices join and who they are; never a key.
                 "wireguard": crate::wg::stack::status(&shared),
+                "quic": shared.quic.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|quic| quic.status()),
             }),
             // Answered once the proxy has stopped: listeners closed, connections ended,
             // exchanges in flight written, the socket file gone.

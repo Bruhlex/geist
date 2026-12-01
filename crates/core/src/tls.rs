@@ -63,7 +63,7 @@ const MAX_HELLO_TRIES: usize = 64;
 /// How much of what the proxy writes first is kept for reading its ServerHello out of it.
 const SERVER_FLIGHT_KEPT: usize = 8 * 1024;
 
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     // Always ring, named explicitly: BoringSSL is linked in as well (wreq), and rustls must
     // not go looking for a process default.
@@ -1006,7 +1006,7 @@ pub(crate) async fn after_connect<IO: Io>(mut io: IO, host: &str, port: u16, via
 /// address (SOCKS5 without remote DNS, `curl --resolve`, a device in the WireGuard tunnel)
 /// still names the site there — and without one the name the device asked the proxy's DNS
 /// for (`asked`), and without that the address.
-fn site_of<'a>(host: &'a str, sni: Option<&'a str>, asked: Option<&'a str>) -> &'a str {
+pub(crate) fn site_of<'a>(host: &'a str, sni: Option<&'a str>, asked: Option<&'a str>) -> &'a str {
     if host.parse::<IpAddr>().is_err() {
         return host;
     }
@@ -1015,7 +1015,7 @@ fn site_of<'a>(host: &'a str, sni: Option<&'a str>, asked: Option<&'a str>) -> &
 
 /// Where requests for `site` go when the client chose the address itself: `host`, when it
 /// is an address and the site has a name.
-fn chosen_address(host: &str, site: &str, port: u16) -> Option<Arc<(String, std::net::SocketAddr)>> {
+pub(crate) fn chosen_address(host: &str, site: &str, port: u16) -> Option<Arc<(String, std::net::SocketAddr)>> {
     match host.parse::<IpAddr>() {
         Ok(ip) if site != host => Some(Arc::new((site.to_string(), std::net::SocketAddr::new(ip, port)))),
         _ => None,
@@ -1024,7 +1024,7 @@ fn chosen_address(host: &str, site: &str, port: u16) -> Option<Arc<(String, std:
 
 /// Answers every handshake with the one certificate it was made with.
 #[derive(Debug)]
-struct OneCertificate(Arc<CertifiedKey>);
+pub(crate) struct OneCertificate(pub Arc<CertifiedKey>);
 
 impl ResolvesServerCert for OneCertificate {
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
@@ -1154,7 +1154,8 @@ async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
         if agreed.as_deref() != Some(H2) {
             identity = Some(listener::identify(shared, conn, None, None, site).await);
         }
-        conn.handshake_done(agreed.as_deref(), leaf.cert.first().map_or(&[][..], |der| der.as_ref()));
+        let chain: Vec<&[u8]> = leaf.cert.iter().map(|der| der.as_ref()).collect();
+        conn.handshake_done_chain(agreed.as_deref(), &chain, None);
     }
 
     let authority = authority_for("https", site, port);

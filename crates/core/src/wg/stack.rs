@@ -9,6 +9,12 @@
 //!   machine's own services (the same rule), to the tunnel's own network, and when the
 //!   proxy sends through an upstream proxy: UDP would go around it, from this machine's
 //!   own address, and is dropped instead.
+//! - **QUIC**: UDP to a port read as QUIC (443, [`crate::QuicConfig::ports`]) goes to the
+//!   proxy's QUIC side ([`crate::quic`]), which reads HTTP/3 like any other client's
+//!   requests and answers from the address the device sent to. What it does not read
+//!   (a passthrough site, a version it does not speak) comes back here and is forwarded
+//!   untouched as above, its flow saying why. Through an upstream proxy the QUIC side still
+//!   reads (the requests go on through that proxy); only what is passed on is dropped.
 //! - **The server's own address** has two services, and they are looked for before any
 //!   of the rules above: DNS on port 53, UDP and TCP ([`super::dns`]), answered by the
 //!   proxy itself — also when UDP is otherwise not forwarded — and on TCP port 80 the
@@ -40,6 +46,7 @@ use super::tcp::{Net, StackStats, Syn, TUNNEL_MTU};
 use super::udp::{self, Flows};
 use super::{SERVER_ADDR, in_subnet};
 use crate::listener::{Redirected, Shared};
+use crate::quic::{Demux, Passed, QuicSide, Routed, Via};
 
 /// How often what does not hang on a packet is looked after: idle UDP flows, peers that
 /// were removed.
@@ -239,6 +246,11 @@ async fn switch_off(shared: &Arc<Shared>) -> Result<Value, String> {
     let _one_at_a_time = shared.stopping.lock().await;
     let stack = shared.wireguard.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(stack) = stack else { return Err("it is off already".to_string()) };
+    // The devices' QUIC connections are told, through the tunnel that is still there.
+    let quic = shared.quic.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(quic) = quic {
+        quic.close_tunnelled().await;
+    }
     stack.stop().await;
     Ok(json!({"ok": true}))
 }
@@ -331,6 +343,10 @@ struct Driver {
     generation: u64,
     per_peer: usize,
     ident: u16,
+    /// The QUIC side's door for the devices: `None` when no port is read as QUIC.
+    quic: Option<Demux>,
+    /// Where the QUIC side puts what goes back into the tunnel: a queue of its own.
+    quic_out: mpsc::Sender<udp::Answer>,
 }
 
 impl Driver {
@@ -427,29 +443,50 @@ impl Driver {
             let key = udp::Key { peer, src: SocketAddrV4::new(src, *src_port), dst: SocketAddrV4::new(dst, super::DNS_PORT) };
             return self.dns_query(key, payload);
         }
-        let forwarded = (|| {
-            let (src_port, dst_port, payload) = datagram?;
-            if dst_port == 0 || dst.is_unspecified() || dst.is_broadcast() || dst.is_multicast() || in_subnet(dst) {
-                return None;
+        let Some((src_port, dst_port, payload)) = datagram else { return self.count(|s| s.udp_dropped += 1) };
+        if dst_port == 0 || dst.is_unspecified() || dst.is_broadcast() || dst.is_multicast() || in_subnet(dst) {
+            return self.count(|s| s.udp_dropped += 1);
+        }
+        // The rule for TCP, for the same reason: a device is not taken to what listens on
+        // this machine for this machine.
+        if crate::tls::is_local_target(IpAddr::V4(dst)) && !crate::tls::local_targets_allowed(shared.local_targets, IpAddr::V4(src)) {
+            return self.count(|s| s.udp_dropped += 1);
+        }
+        let key = udp::Key { peer, src: SocketAddrV4::new(src, src_port), dst: SocketAddrV4::new(dst, dst_port) };
+        // A port read as QUIC: the QUIC side first, which passes on what it does not read.
+        if shared.quic_ports.contains(&dst_port)
+            && let Some(demux) = self.quic.as_mut()
+        {
+            let via = Via::Tunnel { peer, name: name.clone(), asked: self.dns.names.get(peer, dst), answers: self.quic_out.clone() };
+            match demux.datagram(SocketAddr::V4(key.src), SocketAddr::V4(key.dst), payload, &via) {
+                Routed::Quic | Routed::Held => self.count(|s| s.quic_datagrams += 1),
+                Routed::Dropped => self.count(|s| s.udp_dropped += 1),
+                Routed::Pass(datagrams, passed) => self.forward(key, name, datagrams, passed),
             }
-            // The rule for TCP, for the same reason: a device is not taken to what
-            // listens on this machine for this machine.
-            if crate::tls::is_local_target(IpAddr::V4(dst)) && !crate::tls::local_targets_allowed(shared.local_targets, IpAddr::V4(src)) {
-                return None;
-            }
-            // Through an upstream proxy the sites see that proxy's address. A datagram
-            // sent from here would show them this machine's.
-            if shared.upstream_proxy.is_some() {
-                return None;
-            }
-            let key = udp::Key { peer, src: SocketAddrV4::new(src, src_port), dst: SocketAddrV4::new(dst, dst_port) };
-            self.flows.send(key, name, &payload).ok()
-        })();
-        self.count(|s| match forwarded {
-            Some(true) => s.udp_flows += 1,
-            Some(false) => {}
-            None => s.udp_dropped += 1,
-        });
+            return;
+        }
+        self.forward(key, name, vec![payload], None);
+    }
+
+    /// Sends a device's datagrams on their way untouched, through their flow; `passed` says
+    /// why the QUIC side did not read them, when it was asked.
+    fn forward(&mut self, key: udp::Key, name: &Arc<str>, datagrams: Vec<Vec<u8>>, passed: Option<Passed>) {
+        // Through an upstream proxy the sites see that proxy's address. A datagram sent from
+        // here would show them this machine's.
+        if self.shared.upstream_proxy.is_some() {
+            return self.count(|s| s.udp_dropped += datagrams.len() as u64);
+        }
+        for payload in datagrams {
+            let sent = self.flows.send(key, name, &payload);
+            self.count(|s| match sent {
+                Ok(true) => s.udp_flows += 1,
+                Ok(false) => {}
+                Err(_) => s.udp_dropped += 1,
+            });
+        }
+        if let Some(passed) = passed {
+            self.flows.note(&key, passed);
+        }
     }
 
     /// One datagram for the server's DNS. An answer that needs nobody goes back at once;
@@ -513,10 +550,23 @@ impl Driver {
         }
     }
 
-    /// What does not hang on a packet: flows that have gone silent, peers that were removed.
+    /// What does not hang on a packet: flows that have gone silent, peers that were removed,
+    /// QUIC flows whose ClientHello did not become whole in time (passed on as they are).
     fn sweep(&mut self) {
         self.flows.sweep(Instant::now());
         self.refresh();
+        let Some(demux) = self.quic.as_mut() else { return };
+        let (routes, dns, quic_out) = (&self.routes, &self.dns, &self.quic_out);
+        let decided = demux.sweep(|(client, local)| {
+            let (SocketAddr::V4(client), SocketAddr::V4(local)) = (client, local) else { return None };
+            let (peer, name) = routes.get(client.ip())?;
+            Some(Via::Tunnel { peer: *peer, name: name.clone(), asked: dns.names.get(*peer, *local.ip()), answers: quic_out.clone() })
+        });
+        for ((client, local), routed) in decided {
+            let (SocketAddr::V4(client), SocketAddr::V4(local), Routed::Pass(datagrams, passed)) = (client, local, routed) else { continue };
+            let Some((peer, name)) = self.routes.get(client.ip()).cloned() else { continue };
+            self.forward(udp::Key { peer, src: client, dst: local }, &name, datagrams, passed);
+        }
     }
 }
 
@@ -544,6 +594,8 @@ fn echo_reply(request: &[u8]) -> Option<Vec<u8>> {
 /// How many answers of the server's DNS may wait to go into the tunnel: their own queue,
 /// not the flows'.
 const DNS_ANSWERS: usize = 256;
+/// How many of the QUIC side's datagrams may wait to go into the tunnel.
+const QUIC_ANSWERS: usize = 1024;
 
 async fn run(endpoint: Endpoint, net: Arc<Net>, dns: Arc<Dns>, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     let (flows, mut answers) = Flows::new(shared.session.clone(), shared.budget.flows, shared.budget.flows_per_peer);
@@ -551,8 +603,10 @@ async fn run(endpoint: Endpoint, net: Arc<Net>, dns: Arc<Dns>, shared: Arc<Share
     let handshake = shared.limits.handshake;
     let per_peer = per_peer(shared.limits.max_connections);
     let peers = endpoint.monitor().peers().clone();
+    let (quic_out, mut quic_answers) = mpsc::channel::<udp::Answer>(QUIC_ANSWERS);
+    let quic = (!shared.quic_ports.is_empty()).then(|| QuicSide::of(&shared)).flatten().map(Demux::new);
     // (No generation of the peers is 0: the first look at them fills the routes.)
-    let mut driver = Driver { endpoint, net: net.clone(), shared, flows, dns, answers: to_tunnel, peers, routes: HashMap::new(), generation: 0, per_peer, ident: 0 };
+    let mut driver = Driver { endpoint, net: net.clone(), shared, flows, dns, answers: to_tunnel, peers, routes: HashMap::new(), generation: 0, per_peer, ident: 0, quic, quic_out };
     let mut sweep = tokio::time::interval(SWEEP);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut spins = 0u32;
@@ -605,6 +659,12 @@ async fn run(endpoint: Endpoint, net: Arc<Net>, dns: Arc<Dns>, shared: Arc<Share
                 let packets = udp::packets(answer.key.dst, answer.key.src, &answer.payload, TUNNEL_MTU, driver.ident);
                 driver.flush(packets).await;
             }
+            // What the QUIC side sends a device, from the address the device sent to.
+            Some(answer) = quic_answers.recv() => {
+                driver.ident = driver.ident.wrapping_add(1);
+                let packets = udp::packets(answer.key.dst, answer.key.src, &answer.payload, TUNNEL_MTU, driver.ident);
+                driver.flush(packets).await;
+            }
             answer = answers.recv() => {
                 if let Some(answer) = answer {
                     driver.ident = driver.ident.wrapping_add(1);
@@ -616,6 +676,13 @@ async fn run(endpoint: Endpoint, net: Arc<Net>, dns: Arc<Dns>, shared: Arc<Share
             _ = sweep.tick() => driver.sweep(),
             _ = tokio::time::sleep(wait) => {}
         }
+    }
+    // Stopping: what the QUIC side has queued for the devices goes out first (the closes of
+    // their connections, said before the stop came here).
+    while let Ok(answer) = quic_answers.try_recv() {
+        driver.ident = driver.ident.wrapping_add(1);
+        let packets = udp::packets(answer.key.dst, answer.key.src, &answer.payload, TUNNEL_MTU, driver.ident);
+        driver.flush(packets).await;
     }
     // Stopping: every connection is reset, and the resets go out before the socket closes.
     let out: Vec<Vec<u8>> = {

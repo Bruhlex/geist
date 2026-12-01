@@ -500,6 +500,7 @@ fn ruled_live(s: &mut WinState) {
             rules: Some(tmp.path().join("rules.json")),
             breakpoint_timeout: None,
             wireguard: None,
+            quic: geist_core::QuicConfig::default(),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;
@@ -695,6 +696,7 @@ fn own(s: &mut WinState) {
             rules: None,
             breakpoint_timeout: None,
             wireguard: None,
+            quic: geist_core::QuicConfig::default(),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;
@@ -974,7 +976,7 @@ fn meta(client: &str, conn: Option<u64>, stream: Option<u32>, method: &str, url:
         req_headers_normalised: false,
         req_head_raw: None,
         conn,
-        stream,
+        stream: stream.map(u64::from),
     }
 }
 

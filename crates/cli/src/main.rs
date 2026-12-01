@@ -2421,6 +2421,7 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         breakpoint_timeout: Some(Duration::from_secs(args.breakpoint_timeout)),
         // Its keys are kept where the CA's are: in the configuration directory.
         wireguard: args.wireguard.map(|listen| wg::WgConfig { listen, state: args.ca.path().join(wg::STATE_FILE), host: args.wireguard_host.clone() }),
+        quic: geist_core::QuicConfig::default(),
     };
     if let Some(warning) = network_warning(&network, args.allow_local_targets) {
         eprintln!("{warning}");

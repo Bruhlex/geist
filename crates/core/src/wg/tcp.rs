@@ -74,6 +74,9 @@ pub struct StackStats {
     /// UDP datagrams that were not forwarded: a local target, the tunnel's own network,
     /// too many flows, a fragment, an upstream proxy that UDP would go around.
     pub udp_dropped: u64,
+    /// UDP datagrams to a port read as QUIC that went to the proxy's QUIC side (or wait
+    /// there while their connection's ClientHello is not whole).
+    pub quic_datagrams: u64,
     /// DNS queries to the server's address that were answered, whatever the answer.
     pub dns_answered: u64,
     /// What arrived for the server's DNS and was dropped: not a query, or more than the

@@ -10,7 +10,9 @@
 //! ```
 //!
 //! (`t` is when the flow began; the bytes are those of the datagrams' payloads. A flow
-//! that is open when the proxy stops says so then.) A peer has at most
+//! that is open when the proxy stops says so then.) A flow to a port read as QUIC that the
+//! QUIC side passed on untouched ([`crate::quic`]) also says why, and the record of its
+//! connection when the ClientHello could be read: `"reason":"passthrough","conn":7`. A peer has at most
 //! [`MAX_FLOWS_PER_PEER`] flows, all peers together [`MAX_FLOWS`], fewer when the limit on
 //! open files is low ([`crate::fdlimit::budget`]); a datagram that would open one more is
 //! dropped.
@@ -91,6 +93,10 @@ struct Flow {
     began: OffsetDateTime,
     name: Arc<str>,
     dst: SocketAddrV4,
+    /// Why the QUIC side passed the flow on, when it did.
+    reason: Option<String>,
+    /// The record of the QUIC connection the flow is, kept open as long as the flow is.
+    record: Option<(Option<u64>, crate::connstore::Closing)>,
 }
 
 impl Drop for Flow {
@@ -98,7 +104,7 @@ impl Drop for Flow {
     fn drop(&mut self) {
         self.task.abort();
         let Some(session) = &self.session else { return };
-        let line = json!({
+        let mut line = json!({
             "kind": "udp",
             "t": crate::render::index_time(self.began),
             "peer": &*self.name,
@@ -108,6 +114,10 @@ impl Drop for Flow {
             "bytes_out": self.seen.bytes_out.load(Ordering::Relaxed),
             "bytes_in": self.seen.bytes.load(Ordering::Relaxed),
         });
+        if let Some(reason) = &self.reason {
+            line["reason"] = reason.as_str().into();
+            line["conn"] = self.record.as_ref().and_then(|(conn, _)| *conn).into();
+        }
         // A failure is the session's to complain about.
         let _ = session.append(&line, false);
     }
@@ -161,7 +171,7 @@ impl Flows {
             let (outgoing, to_send) = mpsc::channel(OUTGOING);
             let task = tokio::spawn(run(socket, to_send, key, seen.clone(), self.answers.clone(), self.start));
             let session = self.session.recording().then(|| self.session.clone());
-            self.flows.insert(key, Flow { outgoing, task, seen, last_out: Instant::now(), began: self.session.now(), session, name: name.clone(), dst: key.dst });
+            self.flows.insert(key, Flow { outgoing, task, seen, last_out: Instant::now(), began: self.session.now(), session, name: name.clone(), dst: key.dst, reason: None, record: None });
             *self.per_peer.entry(key.peer).or_default() += 1;
         }
         if let Some(flow) = self.flows.get_mut(&key) {
@@ -170,6 +180,17 @@ impl Flows {
             let _ = flow.outgoing.try_send(payload.to_vec());
         }
         Ok(opened)
+    }
+
+    /// Says why the QUIC side passed flow `key` on, and hands it the record of its
+    /// connection, which ends with it. Only the first word counts.
+    pub fn note(&mut self, key: &Key, passed: crate::quic::Passed) {
+        if let Some(flow) = self.flows.get_mut(key)
+            && flow.reason.is_none()
+        {
+            flow.reason = Some(passed.reason);
+            flow.record = passed.record.map(|record| (record.number(), record.closing()));
+        }
     }
 
     fn close(&mut self, key: &Key) {

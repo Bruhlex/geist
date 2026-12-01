@@ -54,6 +54,16 @@ md-5 = "0.10"
 # The QUIC Initial (stage 6): HKDF, AES-128-GCM and the AES header-protection mask. The ring
 # that rustls and boringtun already link, at the version in Cargo.lock: no second crypto crate.
 ring = "0.17.14"
+# QUIC and HTTP/3 (stage 6): quinn for QUIC, h3 for HTTP/3 framing and QPACK, h3-quinn (the
+# h3 project's glue between the two) for the proxy's own QUIC client and the tests' clients.
+# Pinned exactly: 0.x crates whose APIs change between minor versions (h3 0.0.x between patch
+# versions). quinn without its default features: `rustls-ring` is the ring provider rustls
+# uses here (no aws-lc next to BoringSSL), `runtime-tokio` the runtime; not
+# `platform-verifier`, `bloom` or `log`. The versions the stage 6 spike built and ran against
+# Chrome 158, and the newest on crates.io on 2026-12-01.
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h3 = "=0.0.8"
+h3-quinn = "=0.0.10"
 # WireGuard capture (stage 5), both in user space behind one UDP socket; the pair mitmproxy's
 # WireGuard mode is built on. Pinned exactly: both are 0.x crates whose APIs change between
 # minor versions, and one of them is the cryptography a phone's traffic depends on.

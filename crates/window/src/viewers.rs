@@ -1026,7 +1026,7 @@ fn http2(reader: &SessionReader, raw: &RawExchange) -> Page {
         Ok(events) => events,
         Err(e) => return Page::nothing(format!("raw/conn/{conn:06}.events.jsonl cannot be read: {e}")),
     };
-    let stream = raw.stream.map(u64::from);
+    let stream = raw.stream;
     // As the Data API selects them: an event without a stream is the connection's.
     let ours: Vec<&Value> = events
         .iter()

@@ -46,9 +46,9 @@ pub(crate) struct ExchangeView<'a> {
     /// `None` when no end was recorded.
     pub end: Option<OffsetDateTime>,
     pub notes: &'a [String],
-    /// The client connection (`tls/NNNNNN.txt`) and, on HTTP/2, the stream.
+    /// The client connection (`tls/NNNNNN.txt`) and, on HTTP/2 and HTTP/3, the stream.
     pub conn: Option<u64>,
-    pub stream: Option<u32>,
+    pub stream: Option<u64>,
     pub identity: Option<&'a str>,
     pub timings: crate::session::Timings,
     pub incomplete: bool,

@@ -40,6 +40,12 @@ geist-fingerprint = { path = "../fingerprint" }
 boringtun.workspace = true
 smoltcp.workspace = true
 qrcode.workspace = true
+# QUIC and HTTP/3: see the workspace manifest. ring for the key that marks the proxy's own
+# QUIC connection IDs (`quic::demux`).
+quinn.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+ring.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true

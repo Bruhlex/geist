@@ -563,6 +563,9 @@ pub(crate) fn rehearsal_key(hello: &ClientHello) -> String {
 /// The mirror of a client, or the nearest thing when it cannot be mirrored. `first_stream`
 /// is the id of the HTTP/2 client's first stream; `user_agent` its first request's.
 pub(crate) fn build(facts: &ClientFacts, first_stream: Option<u32>, user_agent: Option<&str>) -> Built {
+    if came_over_quic(&facts.hello) {
+        return quic_stand_in(&facts.hello, user_agent);
+    }
     let options = tls_options(&facts.hello).and_then(|tls| match &facts.h2 {
         Some(h2) => Ok((tls, Some(h2_options(h2, first_stream)?))),
         None => Ok((tls, None)),
@@ -570,6 +573,27 @@ pub(crate) fn build(facts: &ClientFacts, first_stream: Option<u32>, user_agent: 
     match options {
         Ok((tls, h2)) => Built::Mirrored(Box::new(Mirror { tls, h2, sni: facts.hello.sni(), alpn: facts.hello.alpn() })),
         Err(why) => nearest(&facts.hello, user_agent, why),
+    }
+}
+
+/// Whether a hello came over QUIC: it carries `quic_transport_parameters` (57, or the
+/// drafts' 0xffa5), which QUIC requires (RFC 9001 8.2) and TLS over TCP never sends.
+pub(crate) fn came_over_quic(hello: &ClientHello) -> bool {
+    hello.extensions.iter().any(|e| e.id == 57 || e.id == 0xffa5)
+}
+
+/// What stands in for an HTTP/3 client whose requests go to sites over TCP: never its
+/// mirror. Its hello is the one its QUIC stack sends (TLS 1.3 alone, `h3`, the transport
+/// parameters); over TCP the same browser sends another, which this one does not show. So
+/// the nearest profile of its family, by its hello's shape where that tells (a QUIC hello
+/// of Chrome has no GREASE to tell it by) and else by its User-Agent.
+pub(crate) fn quic_stand_in(hello: &ClientHello, user_agent: Option<&str>) -> Built {
+    let why = "the client's ClientHello came over QUIC (it carries quic_transport_parameters and offers h3): over TCP this client sends \
+               another hello, which this one does not show"
+        .to_string();
+    match family_of(hello) {
+        Some(shape) => nearest_of(shape, user_agent, why),
+        None => nearest_by_user_agent(user_agent, why),
     }
 }
 

@@ -111,8 +111,8 @@ pub struct ExchangeMeta {
     pub req_head_raw: Option<Vec<u8>>,
     /// The client connection the request came on (`raw/conn/NNNNNN.json`).
     pub conn: Option<u64>,
-    /// HTTP/2: the stream of that connection.
-    pub stream: Option<u32>,
+    /// HTTP/2 and HTTP/3: the stream of that connection (a QUIC stream id is 62 bits).
+    pub stream: Option<u64>,
 }
 
 /// How an exchange ended.
@@ -188,9 +188,9 @@ pub struct RawExchange {
     /// Absent in sessions recorded before connections were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conn: Option<u64>,
-    /// HTTP/2: the stream of that connection the exchange was.
+    /// HTTP/2 and HTTP/3: the stream of that connection the exchange was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream: Option<u32>,
+    pub stream: Option<u64>,
     /// What the site was shown, once that is decided per connection: `mirrored`,
     /// `nearest:chrome_149`, `profile:chrome_149`, `plain`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -328,7 +328,7 @@ struct HttpLine<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     conn: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    stream: Option<u32>,
+    stream: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     repeat_of: Option<u64>,
     file: String,
@@ -358,7 +358,7 @@ struct BeginLine<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     conn: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    stream: Option<u32>,
+    stream: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     repeat_of: Option<u64>,
     raw: String,

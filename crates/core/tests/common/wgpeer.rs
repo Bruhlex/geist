@@ -335,6 +335,8 @@ impl PhoneInner {
 struct PhoneNet {
     inner: Mutex<PhoneInner>,
     wake: Notify,
+    /// UDP packets for a port a [`PhoneUdp`] has: they go to it, not to `others`.
+    udp: Mutex<std::collections::HashMap<u16, mpsc::UnboundedSender<Vec<u8>>>>,
     /// IP packets from the server that are not TCP: UDP answers, echo replies.
     others: Mutex<VecDeque<Vec<u8>>>,
     other_arrived: Notify,
@@ -383,6 +385,7 @@ impl Phone {
         let net = Arc::new(PhoneNet {
             inner: Mutex::new(PhoneInner { iface, sockets: SocketSet::new(Vec::new()), device, start: std::time::Instant::now(), next_port: 49152 }),
             wake: Notify::new(),
+            udp: Mutex::default(),
             others: Mutex::new(VecDeque::new()),
             fins: Mutex::new(Vec::new()),
             other_arrived: Notify::new(),
@@ -464,6 +467,77 @@ impl Phone {
     pub fn rekey(&self) {
         self.cmds.send(Cmd::Rekey).unwrap();
     }
+
+    /// A UDP socket of the phone's, on a port of its own: what a QUIC client on the device
+    /// sends and receives through the tunnel (`quinn` takes it as its socket).
+    pub fn udp_socket(&self) -> PhoneUdp {
+        static NEXT: AtomicU32 = AtomicU32::new(50_000);
+        let port = NEXT.fetch_add(1, Ordering::Relaxed) as u16;
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.net.udp.lock().unwrap().insert(port, tx);
+        PhoneUdp { port, address: self.address, cmds: self.cmds.clone(), arriving: Mutex::new(rx), sent: AtomicU64::new(0) }
+    }
+}
+
+/// A UDP socket on the phone ([`Phone::udp_socket`]), as `quinn` uses one.
+#[derive(Debug)]
+pub struct PhoneUdp {
+    pub port: u16,
+    address: Ipv4Addr,
+    cmds: mpsc::UnboundedSender<Cmd>,
+    arriving: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    /// Datagrams sent.
+    pub sent: AtomicU64,
+}
+
+/// A socket the tunnel never makes wait.
+#[derive(Debug)]
+struct Writable;
+
+impl quinn::UdpPoller for Writable {
+    fn poll_writable(self: Pin<&mut Self>, _: &mut Context) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl quinn::AsyncUdpSocket for PhoneUdp {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(Writable)
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+        let SocketAddr::V4(to) = transmit.destination else { return Err(io::ErrorKind::AddrNotAvailable.into()) };
+        let size = transmit.segment_size.unwrap_or(transmit.contents.len()).max(1);
+        for datagram in transmit.contents.chunks(size) {
+            self.sent.fetch_add(1, Ordering::Relaxed);
+            let _ = self.cmds.send(Cmd::Ip(udp_packet(self.address, self.port, *to.ip(), to.port(), datagram)));
+        }
+        Ok(())
+    }
+
+    fn poll_recv(&self, cx: &mut Context, bufs: &mut [io::IoSliceMut<'_>], meta: &mut [quinn::udp::RecvMeta]) -> Poll<io::Result<usize>> {
+        let mut arriving = self.arriving.lock().unwrap();
+        match arriving.poll_recv(cx) {
+            Poll::Ready(Some(packet)) => {
+                let (src, src_port, dst, _, payload) = udp_of(&packet);
+                let len = payload.len().min(bufs[0].len());
+                bufs[0][..len].copy_from_slice(&payload[..len]);
+                let mut m = quinn::udp::RecvMeta::default();
+                m.addr = SocketAddr::from((src, src_port));
+                m.len = len;
+                m.stride = len;
+                m.dst_ip = Some(dst.into());
+                meta[0] = m;
+                Poll::Ready(Ok(1))
+            }
+            Poll::Ready(None) => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(SocketAddr::from((self.address, self.port)))
+    }
 }
 
 async fn drive(mut link: Link, net: Arc<PhoneNet>, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
@@ -503,12 +577,24 @@ async fn drive(mut link: Link, net: Arc<PhoneNet>, mut cmds: mpsc::UnboundedRece
                     net.fins.lock().unwrap().push(fin);
                 }
                 net.lock().device.rx.push_back(packet);
+            } else if let Some(socket) = udp_port_of(&packet).and_then(|port| net.udp.lock().unwrap().get(&port).cloned()) {
+                let _ = socket.send(packet);
             } else {
                 net.others.lock().unwrap().push_back(packet);
                 net.other_arrived.notify_one();
             }
         }
     }
+}
+
+/// The destination port of a UDP datagram that is whole in its packet; `None` for any
+/// other packet.
+fn udp_port_of(packet: &[u8]) -> Option<u16> {
+    let ip = Ipv4Packet::new_checked(packet).ok()?;
+    if ip.next_header() != IpProtocol::Udp || ip.more_frags() || ip.frag_offset() != 0 {
+        return None;
+    }
+    Some(UdpPacket::new_checked(ip.payload()).ok()?.dst_port())
 }
 
 /// The phone's port and the sender of a TCP segment that carries a FIN; `None` for any
