@@ -1,5 +1,8 @@
 //! The core of Geist: everything but the interface.
 
+pub mod access;
+#[cfg(test)]
+mod access_tests;
 pub mod api;
 pub mod autosave;
 pub mod bridge;
@@ -177,6 +180,10 @@ pub struct Config {
     /// Port forwards (`--forward LISTEN=HOST:PORT`): listeners whose connections are passed
     /// through to one destination, unread ([`reverse`]).
     pub forward: Vec<reverse::Forward>,
+    /// `--allow CIDR`: the only clients from the network every TCP listener serves; empty
+    /// for all of them ([`access`]). Clients on this machine and WireGuard devices are
+    /// always served.
+    pub allow: Vec<access::Cidr>,
 }
 
 /// Where the proxy reads QUIC, and how the HTTP/3 requests it reads there go on.
@@ -470,6 +477,10 @@ impl Proxy {
             replica,
             reverse: reverse_listeners.iter().map(|(listening, _)| listening.clone()).collect(),
             forward: forward_listeners.iter().map(|(forwarding, _)| forwarding.clone()).collect(),
+            allow: cfg.allow.clone(),
+            refused: access::Refusals::default(),
+            #[cfg(test)]
+            seen_as: std::sync::Mutex::new(None),
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {
@@ -621,6 +632,12 @@ impl RunningProxy {
     /// first ([`autosave`]). Those removed later are said in the index.
     pub fn removed_at_start(&self) -> &[autosave::Removed] {
         &self.removed_at_start
+    }
+
+    /// The client certificates (`--client-cert`): each one's host pattern, and what the
+    /// record calls it (`CN=client.test (/path/cert.pem)`).
+    pub fn client_certs(&self) -> Vec<(String, String)> {
+        self.shared.upstream.client_certs()
     }
 
     /// Where the reverse proxies listen, in the order they were given ([`Config::reverse`]).

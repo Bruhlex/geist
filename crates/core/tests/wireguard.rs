@@ -546,6 +546,25 @@ async fn a_plain_http_request_through_the_tunnel_is_recorded() {
     assert_eq!(phone.handshakes(), 1);
 }
 
+/// `--allow` names the clients from the network the proxy's ports serve. A device comes
+/// through the WireGuard endpoint, which takes only the peers whose keys it made: it is
+/// served whatever the list says, and so is a client on this machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn loopback_and_devices_are_never_refused_by_allow() {
+    let origin = common::origin_raw_h1();
+    // A list that holds neither the device's address in the tunnel nor this machine.
+    let tunnel = Tunnel::start(|cfg| cfg.allow = vec![geist_core::access::Cidr::parse("192.0.2.0/24").unwrap()]).await;
+    let phone = tunnel.phone().await;
+    let res = http_get(phone.connect(origin.addr).await, "site.test", "/device").await;
+    assert_eq!((res.status, &res.body[..]), (200, &b"ok"[..]));
+    let res = common::raw_exchange(tunnel.proxy.addr, "GET", format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", origin.url("/here"), origin.authority()).as_bytes()).await;
+    assert_eq!(res.status, 200);
+    let entries = tunnel.proxy.entries(2).await;
+    assert!(entries.iter().any(|entry| entry.json["client"].as_str().unwrap().starts_with(&format!("{}:", phone.address))), "{entries:#?}");
+    let targets: Vec<String> = origin.seen().iter().map(|seen| seen.target.clone()).collect();
+    assert_eq!(targets, ["/device", "/here"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_https_request_through_the_tunnel_is_intercepted_and_recorded() {
     let origin = common::origin_tls(&["http/1.1"]);

@@ -542,6 +542,7 @@ pub fn test_config(dir: &std::path::Path) -> Config {
         mirror: None,
         reverse: Vec::new(),
         forward: Vec::new(),
+        allow: Vec::new(),
     }
 }
 

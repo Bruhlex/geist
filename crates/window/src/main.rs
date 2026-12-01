@@ -166,6 +166,7 @@ fn start_proxy(args: &Args) -> io::Result<(geist_core::RunningProxy, tokio::runt
         mirror: None,
         reverse: Vec::new(),
         forward: Vec::new(),
+        allow: Vec::new(),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let running = match runtime.block_on(Proxy::start(cfg(true))) {

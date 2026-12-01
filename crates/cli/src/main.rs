@@ -992,6 +992,16 @@ struct RunArgs {
     /// through to HOST:PORT unread, recorded as a tunnel with its byte counts. Repeatable
     #[arg(long, value_name = "LISTEN=HOST:PORT", value_parser = geist_core::reverse::Forward::parse)]
     forward: Vec<geist_core::reverse::Forward>,
+    /// A client certificate for the sites whose host matches (an exact name or *.suffix),
+    /// sent when a site asks for one. The key must be PKCS#8 and readable by its owner alone
+    /// (0600), or the start is refused. Repeatable; the first that matches a host is its
+    #[arg(long, value_name = "HOST_PATTERN=CERT.pem,KEY.pem", value_parser = geist_core::upstream::ClientCert::parse)]
+    client_cert: Vec<geist_core::upstream::ClientCert>,
+    /// Serve clients from the network only when their address is in this range (192.168.1.0/24,
+    /// or one address); others are closed before a byte is answered, and counted. This machine
+    /// and WireGuard devices are always served. Repeatable
+    #[arg(long, value_name = "CIDR", value_parser = geist_core::access::Cidr::parse)]
+    allow: Vec<geist_core::access::Cidr>,
 }
 
 /// `--auto-save-max-gb`: a number of gigabytes greater than nothing.
@@ -2696,16 +2706,24 @@ fn listen_addrs(listen: Option<SocketAddr>, socks: Option<Option<SocketAddr>>, l
 
 /// What `run` says on stderr when a port is open to the network; nothing when both are on
 /// this machine only.
-fn network_warning(open: &[String], allow_local_targets: bool) -> Option<String> {
+fn network_warning(open: &[String], allow_local_targets: bool, allow: &[geist_core::access::Cidr]) -> Option<String> {
     if open.is_empty() {
         return None;
     }
+    // With --allow it is the clients of those ranges; the others are told nothing.
+    let who = match allow {
+        [] => "Anyone who can reach that address".to_string(),
+        ranges => format!("Clients from {} that can reach that address", ranges.iter().map(|range| range.to_string()).collect::<Vec<_>>().join(" and ")),
+    };
     let mut text = format!(
-        "warning: listening on {} without authentication. Anyone who can reach that address can send traffic through \
+        "warning: listening on {} without authentication. {who} can send traffic through \
          this proxy: they reach every host this machine can reach, on the internet and on its networks (other machines on \
          the LAN), as if they were this machine; and what they send is recorded here in clear text.\n",
         open.join(" and ")
     );
+    if !allow.is_empty() {
+        text.push_str("         (--allow: other clients from the network are closed unanswered.)\n");
+    }
     text.push_str(if allow_local_targets {
         "warning: --allow-local-targets: they also reach what listens on this machine's loopback interface (127.0.0.1, \
          ::1), on link-local addresses and on this machine's own addresses (its LAN address)."
@@ -2824,6 +2842,7 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
             proxy: args.upstream_proxy.clone(),
             extra_roots_pem,
             connect_timeout: Duration::from_secs(30),
+            client_certs: args.client_cert.clone(),
         },
         passthrough: args.passthrough.clone(),
         focus: args.focus.clone(),
@@ -2860,8 +2879,9 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         mirror: args.mirror.clone().map(replica::Mirror::to),
         reverse: args.reverse.clone(),
         forward: args.forward.clone(),
+        allow: args.allow.clone(),
     };
-    if let Some(warning) = network_warning(&network, args.allow_local_targets) {
+    if let Some(warning) = network_warning(&network, args.allow_local_targets, &args.allow) {
         eprintln!("{warning}");
     }
     if let Some(warning) = args.wireguard.and_then(|listen| wg::network_warning(listen, args.allow_local_targets)) {
@@ -2912,6 +2932,13 @@ fn run_with(args: RunArgs, runner: &mut dyn trust::Runner) -> io::Result<()> {
         }
         for (addr, spec) in running.forward_addrs().into_iter().zip(&args.forward) {
             say!("forward      {addr} → {} (TCP, passed through unread)", spec.target());
+        }
+        for (pattern, said) in running.client_certs() {
+            say!("client cert  {pattern} → {said}, sent when a site asks for one");
+        }
+        if !args.allow.is_empty() {
+            let ranges = args.allow.iter().map(|range| range.to_string()).collect::<Vec<_>>().join(", ");
+            say!("allow        {ranges} (other clients from the network are closed unanswered; this machine and WireGuard devices are always served)");
         }
         if let Some(control) = running.control_path() {
             say!("control      {}", control.display());
@@ -3316,14 +3343,19 @@ mod tests {
 
     #[test]
     fn the_network_warning_says_what_others_can_reach() {
-        assert_eq!(network_warning(&[], false), None);
-        assert_eq!(network_warning(&[], true), None);
-        let warning = network_warning(&["0.0.0.0:9999".to_string(), "0.0.0.0:8889".to_string()], false).unwrap();
+        assert_eq!(network_warning(&[], false, &[]), None);
+        assert_eq!(network_warning(&[], true, &[]), None);
+        let warning = network_warning(&["0.0.0.0:9999".to_string(), "0.0.0.0:8889".to_string()], false, &[]).unwrap();
         assert!(warning.contains("0.0.0.0:9999 and 0.0.0.0:8889"), "{warning}");
         assert!(warning.contains("without authentication") && warning.contains("other machines on the LAN"), "{warning}");
         assert!(warning.contains("loopback, link-local and this machine's own addresses (its LAN address included) are refused") && warning.contains("--allow-local-targets"), "{warning}");
-        let lifted = network_warning(&["192.168.1.5:9999".to_string()], true).unwrap();
+        let lifted = network_warning(&["192.168.1.5:9999".to_string()], true, &[]).unwrap();
         assert!(lifted.contains("they also reach what listens on this machine's loopback"), "{lifted}");
+        // With --allow, it is the clients of those ranges, and the others are told nothing.
+        let allow = [geist_core::access::Cidr::parse("192.168.1.0/24").unwrap(), geist_core::access::Cidr::parse("10.0.0.5").unwrap()];
+        let allowed = network_warning(&["0.0.0.0:9999".to_string()], false, &allow).unwrap();
+        assert!(allowed.contains("Clients from 192.168.1.0/24 and 10.0.0.5/32 that can reach that address") && allowed.contains("other clients from the network are closed unanswered"), "{allowed}");
+        assert!(!allowed.contains("Anyone who can reach"), "{allowed}");
     }
 
     #[test]

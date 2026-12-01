@@ -120,9 +120,29 @@ pub(crate) struct Shared {
     /// The reverse proxies and port forwards, as they listen ([`crate::reverse`]).
     pub reverse: Vec<Arc<crate::reverse::Listening>>,
     pub forward: Vec<Arc<crate::reverse::Forwarding>>,
+    /// `--allow`: the clients from the network that are served ([`crate::access`]).
+    pub allow: Vec<crate::access::Cidr>,
+    /// The clients refused, by address.
+    pub refused: crate::access::Refusals,
+    /// Tests only: the address the accept paths take every client to come from, in place of
+    /// the loopback one it has.
+    #[cfg(test)]
+    pub seen_as: Mutex<Option<std::net::IpAddr>>,
 }
 
 impl Shared {
+    /// Whether a client that connected from `peer` is served ([`crate::access::admits`]);
+    /// one that is not is counted.
+    pub fn admit(&self, peer: SocketAddr) -> bool {
+        #[cfg(test)]
+        let peer = SocketAddr::new(self.seen_as.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(peer.ip()), peer.port());
+        if crate::access::admits(peer.ip(), &self.allow) {
+            return true;
+        }
+        self.refused.count(peer.ip());
+        false
+    }
+
     /// The rule set in force now.
     pub fn rules(&self) -> Arc<crate::rules::Active> {
         self.rules.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -522,6 +542,11 @@ pub(crate) fn spawn_listeners(http: TcpListener, socks: Option<TcpListener>, sha
                     continue;
                 }
             };
+            // A client `--allow` does not let in is closed before a byte is read or written.
+            if !accept.admit(peer) {
+                drop(tcp);
+                continue;
+            }
             let _ = tcp.set_nodelay(true);
             let ctx = ConnCtx {
                 shared: accept.clone(),
@@ -584,6 +609,11 @@ where
                     continue;
                 }
             };
+            // A client `--allow` does not let in is closed before a byte is read or written.
+            if !accept.admit(peer) {
+                drop(tcp);
+                continue;
+            }
             let _ = tcp.set_nodelay(true);
             let served = serve(tcp, peer, accept.clone());
             accept.tasks.spawn(async move {

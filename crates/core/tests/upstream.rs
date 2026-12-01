@@ -16,6 +16,7 @@ fn config() -> UpstreamConfig {
         proxy: None,
         extra_roots_pem: None,
         connect_timeout: Duration::from_secs(5),
+        client_certs: Vec::new(),
     }
 }
 

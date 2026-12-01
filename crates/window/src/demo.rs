@@ -113,6 +113,22 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
             error: Some("/Volumes/team-share/2026-12-01T09-41-07-4211: No such file or directory (os error 2)".into()),
         });
     }),
+    // An exchange whose site was offered a client certificate (`--client-cert`): its
+    // Overview says which, among its notes, as the proxy writes it.
+    ("proxy-client-cert", |s| {
+        fill(s);
+        let path = s.model.dir().join(format!("raw/{CART:06}.json"));
+        if let Ok(mut raw) = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())) {
+            if let Some(notes) = raw["notes"].as_array_mut() {
+                notes.push(json!(
+                    "client certificate CN=shop-tester (/Users/you/certs/shop-client.pem), for hosts matching *.example.com (--client-cert), was offered on this request's TLS connection to shop.example.com: the site gets it when it asks for one"
+                ));
+            }
+            let _ = std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap_or_default());
+        }
+        s.select(Some(CART));
+        s.tab = Tab::Overview;
+    }),
     // The tabs of the detail pane, each on the exchange that has most to show there.
     ("proxy-overview", |s| show(s, CART, Tab::Overview)),
     ("proxy-request-headers", |s| show(s, LISTINGS, Tab::Request)),
@@ -638,6 +654,7 @@ fn ruled_live(s: &mut WinState) {
             mirror: None,
             reverse: Vec::new(),
             forward: Vec::new(),
+            allow: Vec::new(),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;
@@ -838,6 +855,7 @@ fn own(s: &mut WinState) {
             mirror: None,
             reverse: Vec::new(),
             forward: Vec::new(),
+            allow: Vec::new(),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;

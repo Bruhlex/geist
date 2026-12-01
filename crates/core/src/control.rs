@@ -17,7 +17,9 @@
 //!   copy of the session, [`crate::replica`]), and
 //!   `"reverse":[{"listen":"127.0.0.1:8443","target":"https://api.shop.example","keep_host":false,"name":"api.shop.example"}]`
 //!   and `"forward":[{"listen":"127.0.0.1:5433","target":"db.internal:5432"}]` (the reverse
-//!   proxies and port forwards, [`crate::reverse`]; empty without any)
+//!   proxies and port forwards, [`crate::reverse`]; empty without any), and
+//!   `"allow":["192.168.1.0/24"],"refused":{"198.51.100.7":3},"refused_others":0` (`--allow`,
+//!   and the clients from the network it closed on, by address, [`crate::access`])
 //! - `{"cmd":"record","on":true|false}` → recording is switched on or off
 //!   ([`crate::session::Session::set_recording`]), then `{"ok":true,"recording":true|false}`;
 //!   without an `on` that is `true` or `false`, `{"ok":false,"error":"…"}` and nothing changes
@@ -300,6 +302,10 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
                     "name": listening.spec.leaf_name(),
                 })).collect::<Vec<_>>(),
                 "forward": shared.forward.iter().map(|forwarding| json!({"listen": forwarding.addr.to_string(), "target": forwarding.spec.target()})).collect::<Vec<_>>(),
+                // `--allow`, and the clients it refused, by address.
+                "allow": shared.allow.iter().map(|cidr| cidr.to_string()).collect::<Vec<_>>(),
+                "refused": shared.refused.status().0,
+                "refused_others": shared.refused.status().1,
             }),
             // Answered once the proxy has stopped: listeners closed, connections ended,
             // exchanges in flight written, the socket file gone.

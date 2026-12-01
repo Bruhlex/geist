@@ -92,6 +92,7 @@ fn with_own_proxy(tmp: &tempfile::TempDir) -> (WinState, PathBuf) {
             mirror: None,
             reverse: Vec::new(),
             forward: Vec::new(),
+            allow: Vec::new(),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let running = runtime.block_on(Proxy::start(cfg))?;

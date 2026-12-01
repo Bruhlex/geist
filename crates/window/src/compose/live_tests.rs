@@ -93,6 +93,7 @@ pub(crate) fn config(dir: &Path) -> Config {
         mirror: None,
         reverse: Vec::new(),
         forward: Vec::new(),
+        allow: Vec::new(),
     }
 }
 

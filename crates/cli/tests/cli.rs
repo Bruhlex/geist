@@ -431,6 +431,44 @@ fn run_takes_reverse_proxies_and_forwards_and_refuses_one_to_itself() {
 }
 
 #[test]
+fn run_takes_client_certificates_and_an_allow_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    // A certificate and its key, made here: rcgen, a self-signed one.
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.distinguished_name.push(rcgen::DnType::CommonName, "client.test");
+    let cert = params.self_signed(&key).unwrap();
+    let (cert_path, key_path) = (tmp.path().join("client.pem"), tmp.path().join("client-key.pem"));
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let given = format!("*.shop.test={},{}", cert_path.display(), key_path.display());
+
+    let mut run = Run::start(tmp.path(), "session", &["--client-cert", &given, "--allow", "192.0.2.0/24", "--allow", "10.0.0.5"]);
+    let line = run.wait_for_line("client cert  ");
+    assert!(line.contains("*.shop.test") && line.contains("CN=client.test") && line.contains(&cert_path.display().to_string()), "{line}");
+    let line = run.wait_for_line("allow        ");
+    assert!(line.contains("192.0.2.0/24, 10.0.0.5/32") && line.contains("closed unanswered"), "{line}");
+    let control = run.control.to_str().unwrap().to_string();
+    let status: serde_json::Value = serde_json::from_str(stdout(&geist(&["status", "--control", &control])).trim()).unwrap();
+    assert_eq!(status["allow"], serde_json::json!(["192.0.2.0/24", "10.0.0.5/32"]), "{status}");
+    assert!(geist(&["stop", "--control", &control]).status.success());
+    assert_eq!(run.wait_exit().code(), Some(0));
+
+    // A key others can read stops the start; so does a range that is none.
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let dir = tmp.path().join("again");
+    let out = geist(&["run", "--listen", "127.0.0.1:0", "--no-socks", "--ca-dir", dir.join("ca").to_str().unwrap(), "--session", dir.join("s").to_str().unwrap(), "--client-cert", &given]);
+    assert!(!out.status.success() && stderr(&out).contains("can be read by others") && stderr(&out).contains("chmod 600"), "{out:?}");
+    assert!(!dir.join("s").exists());
+    let out = geist(&["run", "--allow", "192.168.1/24"]);
+    assert!(!out.status.success() && stderr(&out).contains("not an address range"), "{out:?}");
+    let out = geist(&["run", "--client-cert", "shop.test"]);
+    assert!(!out.status.success() && stderr(&out).contains("HOST_PATTERN=CERT.pem,KEY.pem"), "{out:?}");
+}
+
+#[test]
 fn attach_prints_index_lines_of_a_running_proxy() {
     let tmp = tempfile::tempdir().unwrap();
     let site = origin();

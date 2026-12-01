@@ -82,7 +82,7 @@ pub(crate) fn intercepts(host: &str, passthrough: &[String], focus: &[String]) -
 }
 
 /// Whether `pattern` (an exact name, or `*.suffix`) names `host`.
-fn pattern_matches(pattern: &str, host: &str) -> bool {
+pub(crate) fn pattern_matches(pattern: &str, host: &str) -> bool {
     match pattern.strip_prefix("*.") {
         // As bytes: where the suffix would begin need not be a character boundary of a
         // host that is not ASCII.
@@ -1540,6 +1540,9 @@ pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, mut head: RequestHead, sc
         "upgrade to {protocol:?}: the proxy connected to the site itself ({}), not through the browser-emulating client",
         if https { "its own TLS client, rustls" } else { "plain TCP" }
     ));
+    if let Some(note) = https.then(|| shared.upstream.cert_not_offered(&host_of(&url), "the proxy's own TLS client, which makes upgrades,")).flatten() {
+        record.note(&note);
+    }
 
     // The connection's record was given an identity when its handshake ended, before it
     // was known that its request would be this one. What the site sees for it is rustls.

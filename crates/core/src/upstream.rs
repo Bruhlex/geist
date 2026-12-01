@@ -160,6 +160,89 @@ pub enum Identity {
     Plain,
 }
 
+/// `--client-cert HOST_PATTERN=CERT.pem,KEY.pem`: a certificate offered to the sites whose
+/// host the pattern names (an exact name or `*.suffix`), when they ask for one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientCert {
+    pub pattern: String,
+    /// The certificate (PEM), followed by the certificates of its chain when there are any.
+    pub cert: std::path::PathBuf,
+    /// Its private key (PKCS#8 PEM). Must be readable by its owner alone (0600).
+    pub key: std::path::PathBuf,
+}
+
+impl ClientCert {
+    /// Reads `HOST_PATTERN=CERT.pem,KEY.pem`.
+    pub fn parse(spec: &str) -> Result<ClientCert, String> {
+        let wrong = || format!("{spec:?}: HOST_PATTERN=CERT.pem,KEY.pem, e.g. *.shop.example=client.pem,client-key.pem");
+        let (pattern, files) = spec.split_once('=').ok_or_else(wrong)?;
+        let (cert, key) = files.split_once(',').ok_or_else(wrong)?;
+        let pattern = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+        let name = pattern.strip_prefix("*.").unwrap_or(&pattern);
+        if name.is_empty() || name.contains(['*', '/', ':', ' ', '@']) || cert.is_empty() || key.is_empty() {
+            return Err(wrong());
+        }
+        Ok(ClientCert { pattern, cert: cert.into(), key: key.into() })
+    }
+
+    /// Whether the pattern names `host`: exactly, or as `*.suffix` any name below `suffix`.
+    pub fn names(&self, host: &str) -> bool {
+        crate::tls::pattern_matches(&self.pattern, host.trim_end_matches('.'))
+    }
+}
+
+/// A client certificate as it is offered: loaded once, at start.
+struct Loaded {
+    given: ClientCert,
+    identity: wreq::tls::trust::Identity,
+    /// What the record calls it: `CN=client.test (/path/cert.pem)`.
+    said: String,
+}
+
+/// Reads a client certificate and its key, or says why they cannot be used: a key others
+/// may read (not 0600), one that is not PKCS#8, a certificate that is none, two that do not
+/// belong together.
+fn load(given: &ClientCert) -> Result<Loaded, UpstreamError> {
+    use std::os::unix::fs::PermissionsExt;
+    let (cert, key) = (&given.cert, &given.key);
+    let refused = |why: String| UpstreamError::Config(format!("--client-cert {}={},{}: {why}", given.pattern, cert.display(), key.display()));
+    let meta = std::fs::metadata(key).map_err(|e| refused(format!("{}: {e}", key.display())))?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(refused(format!(
+            "the key file {} can be read by others (mode {mode:o}): a private key must be its owner's alone. `chmod 600 {}` and start again",
+            key.display(),
+            key.display()
+        )));
+    }
+    let key_pem = crate::files::read_regular(key).map_err(|e| refused(format!("{}: {e}", key.display())))?;
+    let cert_pem = crate::files::read_regular(cert).map_err(|e| refused(format!("{}: {e}", cert.display())))?;
+    if !key_pem.trim_ascii_start().starts_with(b"-----BEGIN PRIVATE KEY-----") {
+        return Err(refused(format!(
+            "the key {} is not a PKCS#8 key (-----BEGIN PRIVATE KEY-----), the one form that is taken: `openssl pkcs8 -topk8 -nocrypt -in {} -out key8.pem`",
+            key.display(),
+            key.display()
+        )));
+    }
+    let first = <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::pem_slice_iter(&cert_pem).next();
+    let der = match first {
+        Some(Ok(der)) => der,
+        _ => return Err(refused(format!("{} holds no PEM certificate", cert.display()))),
+    };
+    let subject = x509_parser::parse_x509_certificate(&der)
+        .map(|(_, parsed)| parsed.subject().to_string())
+        .map_err(|e| refused(format!("{}: the certificate cannot be read ({e})", cert.display())))?;
+    let identity = wreq::tls::trust::Identity::from_pkcs8_pem(&cert_pem, &key_pem).map_err(|e| refused(chain(&e)))?;
+    // The TLS library checks the key against the certificate when a client is made with
+    // them: better now than at the first site that asks.
+    wreq::Client::builder()
+        .tls_identity(identity.clone())
+        .no_proxy()
+        .build()
+        .map_err(|e| refused(format!("the certificate and the key do not belong together ({})", chain(&e))))?;
+    Ok(Loaded { given: given.clone(), identity, said: format!("{} ({})", if subject.is_empty() { "a certificate without a subject".to_string() } else { subject }, cert.display()) })
+}
+
 #[derive(Debug, Clone)]
 pub struct UpstreamConfig {
     pub identity: Identity,
@@ -169,6 +252,9 @@ pub struct UpstreamConfig {
     /// test origins).
     pub extra_roots_pem: Option<String>,
     pub connect_timeout: Duration,
+    /// Client certificates, each offered to the sites its pattern names; the first that
+    /// names a host is its. Loaded once, at start.
+    pub client_certs: Vec<ClientCert>,
 }
 
 impl Default for UpstreamConfig {
@@ -178,6 +264,7 @@ impl Default for UpstreamConfig {
             proxy: None,
             extra_roots_pem: None,
             connect_timeout: Duration::from_secs(30),
+            client_certs: Vec::new(),
         }
     }
 }
@@ -342,8 +429,9 @@ enum Make {
 
 /// How names resolve in a client: whether those with local addresses are refused, the
 /// address a client chose for a name, and the `dns` rules it was made under (their
-/// generation: a client made under other rules has connections to where those led).
-type Resolving = (bool, Option<(String, SocketAddr)>, u64);
+/// generation: a client made under other rules has connections to where those led); and
+/// the client certificate it offers, by its place among them.
+type Resolving = (bool, Option<(String, SocketAddr)>, u64, Option<usize>);
 
 /// The identity the requests of one client connection go to sites with.
 pub struct ClientIdentity {
@@ -465,6 +553,9 @@ struct ClientKey {
     pin: Option<(String, SocketAddr)>,
     /// The generation of the `dns` rules it was made under.
     names: u64,
+    /// The client certificate it offers: a client made with one is used for the hosts that
+    /// certificate is for, and for no other.
+    cert: Option<usize>,
 }
 
 /// The clients all requests to sites go through. They differ in identity and in how names
@@ -496,6 +587,8 @@ pub struct Upstream {
     /// The `dns` rules: how every name a request goes to is resolved, by this side and
     /// by every other path of the proxy ([`crate::spoof`]).
     resolver: Arc<crate::spoof::Resolver>,
+    /// The client certificates (`--client-cert`), loaded once.
+    certs: Vec<Loaded>,
 }
 
 fn find_profile(name: &str) -> Result<Profile, UpstreamError> {
@@ -526,7 +619,9 @@ impl Upstream {
             ),
             None => None,
         };
+        let certs = cfg.client_certs.iter().map(load).collect::<Result<Vec<_>, _>>()?;
         let upstream = Upstream {
+            certs,
             clients: Mutex::new(VecDeque::new()),
             rehearsed: Mutex::new(VecDeque::new()),
             alpn: Arc::default(),
@@ -550,7 +645,7 @@ impl Upstream {
             },
         };
         // What is wrong with the configuration (the proxy's URL, the extra roots) is found now.
-        upstream.client(&upstream.fixed, false, None)?;
+        upstream.client(&upstream.fixed, false, None, None)?;
         Ok(upstream)
     }
 
@@ -591,6 +686,7 @@ impl Upstream {
         no_local_targets: bool,
         pin: Option<(&str, SocketAddr)>,
         resolver: &Arc<crate::spoof::Resolver>,
+        cert: Option<&wreq::tls::trust::Identity>,
     ) -> Result<wreq::Client, UpstreamError> {
         let config = |e: wreq::Error| UpstreamError::Config(chain(&e));
 
@@ -620,6 +716,10 @@ impl Upstream {
         if let Some((name, addr)) = pin {
             builder = builder.resolve(name.to_string(), addr);
         }
+        // Sent only when a site asks for one; nothing of the ClientHello changes with it.
+        if let Some(identity) = cert {
+            builder = builder.tls_identity(identity.clone());
+        }
         builder.build().map_err(config)
     }
 
@@ -627,22 +727,23 @@ impl Upstream {
     /// that address and nowhere else. Made when first asked for. A mirror's is that client
     /// connection's own and kept with its identity; the others are shared by all clients
     /// of that profile: used last, forgotten last.
-    fn client(&self, identity: &ClientIdentity, no_local_targets: bool, pin: Option<(&str, SocketAddr)>) -> Result<wreq::Client, UpstreamError> {
+    fn client(&self, identity: &ClientIdentity, no_local_targets: bool, pin: Option<(&str, SocketAddr)>, cert: Option<usize>) -> Result<wreq::Client, UpstreamError> {
         let names = self.resolver.generation();
-        let resolving: Resolving = (no_local_targets, pin.map(|(name, addr)| (name.to_ascii_lowercase(), addr)), names);
+        let resolving: Resolving = (no_local_targets, pin.map(|(name, addr)| (name.to_ascii_lowercase(), addr)), names, cert);
+        let offered = cert.and_then(|n| self.certs.get(n)).map(|loaded| &loaded.identity);
         if identity.mirror().is_some() {
             let mut own = identity.own.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, client)) = own.iter().find(|(r, _)| *r == resolving) {
                 return Ok(client.clone());
             }
-            let client = Upstream::build(&self.cfg, self.roots.as_ref(), &identity.make, no_local_targets, pin, &self.resolver)?;
+            let client = Upstream::build(&self.cfg, self.roots.as_ref(), &identity.make, no_local_targets, pin, &self.resolver, offered)?;
             // Those made under other `dns` rules are not asked again (a request still in
             // flight keeps its own).
             own.retain(|(r, _)| r.2 == names);
             own.push((resolving, client.clone()));
             return Ok(client);
         }
-        let key = ClientKey { identity: identity.key.clone(), no_local_targets: resolving.0, pin: resolving.1, names };
+        let key = ClientKey { identity: identity.key.clone(), no_local_targets: resolving.0, pin: resolving.1, names, cert };
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = clients.iter().position(|(k, _)| *k == key) {
             let entry = clients.remove(at).expect("the position just found");
@@ -650,7 +751,7 @@ impl Upstream {
             clients.push_back(entry);
             return Ok(client);
         }
-        let client = Upstream::build(&self.cfg, self.roots.as_ref(), &identity.make, no_local_targets, pin, &self.resolver)?;
+        let client = Upstream::build(&self.cfg, self.roots.as_ref(), &identity.make, no_local_targets, pin, &self.resolver, offered)?;
         clients.retain(|(k, _)| k.names == names);
         if clients.len() >= MAX_CLIENTS {
             clients.pop_front();
@@ -676,10 +777,41 @@ impl Upstream {
                 return Err(UpstreamError::LocalTarget(crate::tls::local_target_refusal(&host)));
             }
         }
+        // A client certificate goes only where TLS goes, and only to the hosts it is for.
+        let https = req.url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:"));
+        let cert = self.cert_for(&host).filter(|_| https);
         match pin {
-            Some(addr) => self.client(identity, false, Some((&host, addr))),
-            None => self.client(identity, !req.allow_local, None),
+            Some(addr) => self.client(identity, false, Some((&host, addr)), cert),
+            None => self.client(identity, !req.allow_local, None, cert),
         }
+    }
+
+    /// The client certificates, as the record calls them, each with its pattern.
+    pub fn client_certs(&self) -> Vec<(String, String)> {
+        self.certs.iter().map(|loaded| (loaded.given.pattern.clone(), loaded.said.clone())).collect()
+    }
+
+    /// The client certificate offered to `host`, by its place: the first whose pattern
+    /// names it.
+    pub(crate) fn cert_for(&self, host: &str) -> Option<usize> {
+        self.certs.iter().position(|loaded| loaded.given.names(host))
+    }
+
+    /// What the record of a request to `host` says of the client certificate it was offered.
+    fn cert_note(&self, n: usize, host: &str) -> String {
+        let loaded = &self.certs[n];
+        format!(
+            "client certificate {}, for hosts matching {} (--client-cert), was offered on this request's TLS connection to {host}: the site gets it when it asks for one",
+            loaded.said, loaded.given.pattern
+        )
+    }
+
+    /// What the record says of a request to `host` that went out by another client than the
+    /// upstream one (an upgrade, the plain QUIC client), when a client certificate is for
+    /// that host: that it was not offered, and why.
+    pub(crate) fn cert_not_offered(&self, host: &str, by: &str) -> Option<String> {
+        let loaded = &self.certs[self.cert_for(host)?];
+        Some(format!("client certificate {}, for hosts matching {} (--client-cert), was not offered: {by} offers none", loaded.said, loaded.given.pattern))
     }
 
     /// Which identity requests get and which way they go, as a session records it:
@@ -693,22 +825,25 @@ impl Upstream {
     /// One ClientHello as the mirror's client sends it, caught on loopback: to a site named
     /// `name`, or, with `None`, as a client that was told to name no site sends it to a
     /// site that has a name (the client is built as [`Upstream::build`] builds the mirror).
-    async fn rehearse(tls: &wreq::tls::TlsOptions, name: Option<&str>) -> Result<geist_fingerprint::ClientHello, String> {
+    async fn rehearse(tls: &wreq::tls::TlsOptions, name: Option<&str>, cert: Option<&wreq::tls::trust::Identity>) -> Result<geist_fingerprint::ClientHello, String> {
         use tokio::io::AsyncReadExt;
         let failed = |what: &str, e: &dyn fmt::Display| format!("the rehearsal failed ({what}: {e})");
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.map_err(|e| failed("listen", &e))?;
         let addr = listener.local_addr().map_err(|e| failed("listen", &e))?;
         // Without a name of the client's, any name: that none is sent is what is rehearsed.
         let host = name.unwrap_or("a-site-with-a-name.invalid");
-        let client = wreq::Client::builder()
+        let mut builder = wreq::Client::builder()
             .tls_options(tls.clone())
             .tls_sni(name.is_some())
             .resolve(host.to_string(), addr)
             .no_proxy()
             .redirect(wreq::redirect::Policy::none())
-            .connect_timeout(REHEARSAL_TIMEOUT)
-            .build()
-            .map_err(|e| failed("the options were refused", &chain(&e)))?;
+            .connect_timeout(REHEARSAL_TIMEOUT);
+        // With the client certificate the mirror would carry, as the client is built.
+        if let Some(identity) = cert {
+            builder = builder.tls_identity(identity.clone());
+        }
+        let client = builder.build().map_err(|e| failed("the options were refused", &chain(&e)))?;
         // No version is forced, as for the requests the mirror then carries.
         let request = client.get(format!("https://{host}:{}/", addr.port())).send();
         let hello = async {
@@ -751,8 +886,11 @@ impl Upstream {
     /// Whether a mirror really sends the client's hello: `None` when it does, else what
     /// differs. Found out by rehearsal, once per hello shape and site name; a rehearsal
     /// that could not be held is held again the next time.
-    async fn mirror_differs(&self, mirror: &Mirror, hello: &geist_fingerprint::ClientHello) -> Option<String> {
-        let key = mirror::rehearsal_key(hello);
+    async fn mirror_differs(&self, mirror: &Mirror, hello: &geist_fingerprint::ClientHello, cert: Option<usize>) -> Option<String> {
+        let key = match cert {
+            Some(n) => format!("{}+cert{n}", mirror::rehearsal_key(hello)),
+            None => mirror::rehearsal_key(hello),
+        };
         {
             let mut rehearsed = self.rehearsed.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(at) = rehearsed.iter().position(|(k, _)| *k == key) {
@@ -768,7 +906,7 @@ impl Upstream {
         let failing = false;
         let rehearsed = match failing {
             true => Err("the rehearsal failed (listen: a test made it fail)".to_string()),
-            false => Upstream::rehearse(&mirror.tls, mirror.sni.as_deref()).await,
+            false => Upstream::rehearse(&mirror.tls, mirror.sni.as_deref(), cert.and_then(|n| self.certs.get(n)).map(|loaded| &loaded.identity)).await,
         };
         let found = match rehearsed {
             Ok(ours) => mirror::difference(hello, &ours),
@@ -803,11 +941,25 @@ impl Upstream {
     /// connection on record (`replay.rs`). Rehearsed like any other, and labelled by what
     /// the rehearsal found.
     pub(crate) async fn mirror_of(&self, facts: &ClientFacts, first_stream: Option<u32>, user_agent: Option<&str>, host: &str) -> Arc<ClientIdentity> {
+        // A mirror for a host a client certificate is for must carry it: rehearsed with it
+        // too, once the mirror is known to hold without it.
+        let cert = self.cert_for(host);
         let built = match mirror::build(facts, first_stream, user_agent) {
-            Built::Mirrored(candidate) => match self.mirror_differs(&candidate, &facts.hello).await {
-                None => Built::Mirrored(candidate),
-                Some(why) => mirror::nearest(&facts.hello, user_agent, why),
-            },
+            Built::Mirrored(candidate) => {
+                let found = match (self.mirror_differs(&candidate, &facts.hello, None).await, cert) {
+                    (None, Some(n)) => self.mirror_differs(&candidate, &facts.hello, Some(n)).await.map(|why| {
+                        format!(
+                            "the mirror was not seen to carry the client certificate {} for {host} with the client's hello ({why}): the nearest profile of the client's family carries it instead",
+                            self.certs[n].said
+                        )
+                    }),
+                    (found, _) => found,
+                };
+                match found {
+                    None => Built::Mirrored(candidate),
+                    Some(why) => mirror::nearest(&facts.hello, user_agent, why),
+                }
+            }
             other => other,
         };
         let Built::Mirrored(mirror) = built else { return Arc::new(ClientIdentity::stand_in(built)) };
@@ -915,6 +1067,9 @@ impl Upstream {
             && (any_version || unforced.is_some())
             && site.as_ref().and_then(|(site, offered, _)| self.alpn.chosen(site, offered)) != Some(HttpVersion::H2);
         let (headers, orig, (reordered, cookies_joined)) = forwardable(&req.headers, req.version, may_take_h1)?;
+        // The client certificate this request's connection offers, when one is for its host.
+        let host = crate::listener::host_of(&req.url);
+        let offered = self.cert_for(&host).filter(|_| req.url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:"))).map(|n| self.cert_note(n, &host));
         let mut builder = self.client_for(&req, &identity)?.request(method, req.url.as_str());
         if unforced.is_none() && !any_version {
             builder = builder.version(match req.version {
@@ -929,7 +1084,12 @@ impl Upstream {
             builder = builder.body(wreq::Body::wrap_stream(body));
         }
         let res = builder.send().await.map_err(|e| {
-            let text = chain(&e);
+            let mut text = chain(&e);
+            // A site that refused the certificate says so in the handshake: the record says
+            // which one it was.
+            if let Some(offered) = &offered {
+                text.push_str(&format!(" ({offered})"));
+            }
             match text.find(crate::tls::LOCAL_TARGET_REFUSED) {
                 Some(at) => UpstreamError::LocalTarget(text[at..].to_string()),
                 None if e.is_builder() => UpstreamError::Request(text),
@@ -966,7 +1126,7 @@ impl Upstream {
             trailers: trailers.clone(),
             body: Box::pin(Frames { response: Box::pin(res), trailers, _identity: identity }),
             reordered,
-            notes: cookies_joined.into_iter().collect(),
+            notes: cookies_joined.into_iter().chain(offered).collect(),
             informational: Vec::new(),
         })
     }
@@ -1005,6 +1165,7 @@ impl Upstream {
             });
         }
         let (headers, _, (reordered, cookies_joined)) = forwardable(&req.headers, HttpVersion::H3, false)?;
+        let not_offered = self.cert_not_offered(&host, "the plain QUIC client of --h3-upstream quic");
         let mut request = http::Request::builder().method(method).uri(req.url.as_str()).body(()).map_err(|e| UpstreamError::Request(e.to_string()))?;
         *request.headers_mut() = headers;
         let (mut send, addr, in_flight, beyond) = self.quic.connection(&self.cfg, &host, port, req.connect_to, &candidates).await?;
@@ -1072,7 +1233,7 @@ impl Upstream {
             body: Box::pin(futures_util::StreamExt::filter(body, |piece| std::future::ready(!matches!(piece, Ok(piece) if piece.is_empty())))),
             trailers,
             reordered,
-            notes: cookies_joined.into_iter().chain(beyond).collect(),
+            notes: cookies_joined.into_iter().chain(beyond).chain(not_offered).collect(),
             remote_addr: Some(addr),
             informational,
         })
@@ -1407,6 +1568,19 @@ mod tests {
     }
 
     #[test]
+    fn a_client_certificate_is_given_as_pattern_cert_and_key_and_names_its_hosts() {
+        let given = ClientCert::parse("*.Shop.Test=certs/client.pem,certs/client-key.pem").unwrap();
+        assert_eq!(given, ClientCert { pattern: "*.shop.test".into(), cert: "certs/client.pem".into(), key: "certs/client-key.pem".into() });
+        assert!(given.names("api.shop.test") && given.names("a.b.shop.test") && given.names("API.SHOP.TEST."));
+        assert!(!given.names("shop.test") && !given.names("notshop.test") && !given.names("shop.test.evil"));
+        let exact = ClientCert::parse("bank.test=c.pem,k.pem").unwrap();
+        assert!(exact.names("bank.test") && !exact.names("www.bank.test"));
+        for bad in ["bank.test", "bank.test=c.pem", "=c.pem,k.pem", "*=c.pem,k.pem", "https://bank.test=c.pem,k.pem", "bank.test=,k.pem", "bank.test=c.pem,"] {
+            assert!(ClientCert::parse(bad).is_err(), "{bad:?} was taken");
+        }
+    }
+
+    #[test]
     fn a_header_that_cannot_be_sent_is_an_error() {
         assert!(matches!(forwardable(&headers(&[("bad name", "1")]), HttpVersion::H1, false), Err(UpstreamError::Request(_))));
         assert!(matches!(forwardable(&[Header::new("X", b"a\nb")], HttpVersion::H1, false), Err(UpstreamError::Request(_))));
@@ -1417,7 +1591,7 @@ mod tests {
     /// by its spelling before this in `client_for`; here the resolver is asked directly.)
     #[tokio::test]
     async fn the_guarded_client_resolves_no_name_with_a_local_address() {
-        let client = Upstream::build(&UpstreamConfig::default(), None, &Make::Plain, true, None, &Arc::default()).unwrap();
+        let client = Upstream::build(&UpstreamConfig::default(), None, &Make::Plain, true, None, &Arc::default(), None).unwrap();
         // Port 9 (discard): nothing listens there, and nothing may be tried.
         let error = client.get("http://localhost:9/").send().await.err().expect("a request to localhost was sent");
         let text = chain(&error);
@@ -1435,21 +1609,21 @@ mod tests {
         let addr: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let fixed = upstream.fixed.clone();
         for i in 0..MAX_CLIENTS - 1 {
-            upstream.client(&fixed, false, Some((&format!("site{i}.test"), addr))).unwrap();
+            upstream.client(&fixed, false, Some((&format!("site{i}.test"), addr)), None).unwrap();
         }
         assert_eq!(held(&upstream).len(), MAX_CLIENTS);
         // Asked for again, nothing is made; used again, the first is the newest.
-        upstream.client(&fixed, false, None).unwrap();
+        upstream.client(&fixed, false, None, None).unwrap();
         assert_eq!(held(&upstream).len(), MAX_CLIENTS);
         assert_eq!(held(&upstream).last(), Some(&None));
         // One more: the one unused longest goes, which is now `site0`.
-        upstream.client(&fixed, false, Some(("one-more.test", addr))).unwrap();
+        upstream.client(&fixed, false, Some(("one-more.test", addr)), None).unwrap();
         let now = held(&upstream);
         assert_eq!(now.len(), MAX_CLIENTS);
         assert!(!now.contains(&Some("site0.test".to_string())) && now.contains(&None) && now.contains(&Some("site1.test".to_string())));
         // Another identity is another client, also for the same name and address.
         let other = ClientIdentity::new("profile", Some("chrome_149".into()), String::new(), Make::Profile(find_profile("chrome_149").unwrap()));
-        upstream.client(&other, false, Some(("one-more.test", addr))).unwrap();
+        upstream.client(&other, false, Some(("one-more.test", addr)), None).unwrap();
         let keys: Vec<String> = upstream.clients.lock().unwrap().iter().filter(|(key, _)| key.pin.as_ref().is_some_and(|(name, _)| name == "one-more.test")).map(|(key, _)| key.identity.clone()).collect();
         assert_eq!(keys, ["plain", "profile:chrome_149"]);
     }
@@ -1459,12 +1633,12 @@ mod tests {
     async fn a_rehearsal_yields_the_hello_the_options_make() {
         let profile = Emulation::builder().profile(find_profile("chrome_149").unwrap()).build();
         let tls = wreq::IntoEmulation::into_emulation(profile).tls_options.expect("the profile has TLS options");
-        let named = Upstream::rehearse(&tls, Some("a-site.example")).await.unwrap();
+        let named = Upstream::rehearse(&tls, Some("a-site.example"), None).await.unwrap();
         assert_eq!(named.sni().as_deref(), Some("a-site.example"));
         assert_eq!(named.alpn(), ["h2", "http/1.1"]);
         assert!(named.alps().is_some());
         // A site known by its address has no name to send.
-        assert_eq!(Upstream::rehearse(&tls, None).await.unwrap().sni(), None);
+        assert_eq!(Upstream::rehearse(&tls, None, None).await.unwrap().sni(), None);
     }
 
     /// What a real Chrome shows of itself to a site named `name`: the hello the profile's
@@ -1472,7 +1646,7 @@ mod tests {
     async fn chrome_facts(name: Option<&str>) -> ClientFacts {
         let profile = Emulation::builder().profile(find_profile("chrome_149").unwrap()).build();
         let tls = wreq::IntoEmulation::into_emulation(profile).tls_options.expect("the profile has TLS options");
-        ClientFacts { hello: Upstream::rehearse(&tls, name).await.unwrap(), h2: None }
+        ClientFacts { hello: Upstream::rehearse(&tls, name, None).await.unwrap(), h2: None }
     }
 
     /// A rehearsal that could not be held (no port, a timeout) says nothing about the
@@ -1491,6 +1665,40 @@ mod tests {
         upstream.failing_rehearsals.store(1, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(upstream.identity_for(Some(&facts), None, None, "a-site.example").await.kind(), "mirrored");
         assert_eq!(upstream.failing_rehearsals.load(std::sync::atomic::Ordering::SeqCst), 1, "a hello already rehearsed was rehearsed again");
+    }
+
+    /// A mirror for a host a client certificate is for is rehearsed with the certificate as
+    /// well. When that hello is not the client's (here its rehearsal is made to fail, once the
+    /// one without the certificate has held), the request goes out as the nearest profile,
+    /// which carries the certificate, and the reason says so.
+    #[tokio::test]
+    async fn a_mirror_that_cannot_carry_the_certificate_gives_way_to_the_nearest_profile() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.distinguished_name.push(rcgen::DnType::CommonName, "client.test");
+        let (cert_path, key_path) = (tmp.path().join("cert.pem"), tmp.path().join("key.pem"));
+        std::fs::write(&cert_path, params.self_signed(&key).unwrap().pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = UpstreamConfig { client_certs: vec![ClientCert { pattern: "a-site.example".into(), cert: cert_path, key: key_path }], ..UpstreamConfig::default() };
+        let facts = chrome_facts(Some("a-site.example")).await;
+
+        // As it is, the mirror carries it: the hello is the same with the certificate.
+        let upstream = Upstream::new(&config).unwrap();
+        assert_eq!(upstream.identity_for(Some(&facts), None, None, "a-site.example").await.label(), "mirrored");
+
+        let upstream = Upstream::new(&config).unwrap();
+        let Built::Mirrored(candidate) = mirror::build(&facts, None, None) else { panic!("Chrome's hello is mirrored") };
+        assert_eq!(upstream.mirror_differs(&candidate, &facts.hello, None).await, None);
+        upstream.failing_rehearsals.store(1, std::sync::atomic::Ordering::SeqCst);
+        let instead = upstream.identity_for(Some(&facts), None, None, "a-site.example").await;
+        assert_eq!(instead.label(), "nearest:chrome_149");
+        assert!(instead.why().contains("carry the client certificate CN=client.test") && instead.why().contains("the nearest profile"), "{}", instead.why());
+        // A host the certificate is not for is mirrored as ever.
+        let other = chrome_facts(Some("b-site.example")).await;
+        assert_eq!(upstream.identity_for(Some(&other), None, None, "b-site.example").await.label(), "mirrored");
     }
 
     /// The mirror is the client's hello where the upstream library sends the name the
@@ -1575,9 +1783,9 @@ mod tests {
         // targets and an address the client chose are clients of their own.
         let guarded = upstream.send(request(&identity, false)).await;
         assert!(matches!(guarded, Err(UpstreamError::LocalTarget(_))), "a client from the network was taken to loopback");
-        let _ = upstream.client(&identity, true, None).unwrap();
-        let _ = upstream.client(&identity, false, Some(("a-site.example", addr))).unwrap();
-        let _ = upstream.client(&identity, false, Some(("A-Site.Example", addr))).unwrap();
+        let _ = upstream.client(&identity, true, None, None).unwrap();
+        let _ = upstream.client(&identity, false, Some(("a-site.example", addr)), None).unwrap();
+        let _ = upstream.client(&identity, false, Some(("A-Site.Example", addr)), None).unwrap();
         assert_eq!(identity.own.lock().unwrap().len(), 3);
 
         // The client connection ends: its identity is let go of. The response goes on.

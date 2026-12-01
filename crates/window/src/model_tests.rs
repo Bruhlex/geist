@@ -585,6 +585,7 @@ fn config(dir: &Path, control: Control) -> Config {
         mirror: None,
         reverse: Vec::new(),
         forward: Vec::new(),
+        allow: Vec::new(),
     }
 }
 

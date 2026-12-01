@@ -117,6 +117,7 @@ fn config(dir: &Path, control: &Path) -> Config {
         mirror: None,
         reverse: Vec::new(),
         forward: Vec::new(),
+        allow: Vec::new(),
     }
 }
 

@@ -99,6 +99,8 @@ ca           /Users/you/Library/Application Support/geist/ca.pem (Geist CA (your
 | `--auto-save-keep N`, `--auto-save-max-gb G` | Keep at most `N` sessions, or `G` gigabytes (10⁹ bytes) of them, in the sessions directory, this run's among them: older ones the proxy made there itself are removed, the oldest first, at the start and every minute. Off unless asked for. See "Keeping sessions". |
 | `--reverse LISTEN=TARGET` | A reverse proxy: every request that comes to `LISTEN` goes to `TARGET`, recorded. Repeatable. See "A reverse proxy and port forwarding". |
 | `--forward LISTEN=HOST:PORT` | Port forwarding: every TCP connection to `LISTEN` is passed through to `HOST:PORT` unread and recorded as a tunnel. Repeatable. See "A reverse proxy and port forwarding". |
+| `--client-cert HOST_PATTERN=CERT.pem,KEY.pem` | A client certificate for the sites whose host matches (exact name or `*.suffix`), sent when one asks. The key must be PKCS#8 and `0600`, or the start is refused. Repeatable. See "Client certificates". |
+| `--allow CIDR` | Serve clients from the network only from these ranges (`192.168.1.0/24`, or one address); others are closed before a byte is answered, and counted. This machine and WireGuard devices are always served. Repeatable. See "Who may connect". |
 | `--mirror DIR` | Also write every file of the session into `DIR/<session name>` as it is written: a shared folder, a second disk. Recording never waits for it; a mirror that fails is said once and tried again. See "Keeping sessions". |
 | `--ca-dir DIR`, `--control PATH` | The CA directory; the control socket. Default socket: `geist-<port>.sock` in `$TMPDIR` (on macOS the user's own temporary directory, mode 0700) when it is a directory only this user can enter and the path fits a Unix socket's 103 bytes, else in the default configuration directory; never in `/tmp`. At the control path only a stale socket of this user's is ever replaced: any other file there, or a socket of another user, is an error and is left alone. |
 
@@ -752,7 +754,8 @@ anyone who can reach the port can send traffic through it: they reach every host
 machine can reach, on the internet and on its networks (other machines on the LAN), as
 if they were this machine, and what they send is
 recorded here in clear text. `run` says so on stderr when a port is open that way. Use it
-on networks you trust, for as long as you need it.
+on networks you trust, for as long as you need it, and narrow it to the clients you mean
+with `--allow` (see "Who may connect").
 
 One thing is refused for clients that come over the network: targets on loopback
 (`127.0.0.1`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`) and unspecified
@@ -764,6 +767,31 @@ refused: …`), or for a tunnel a `tunnel` line saying the same. Clients on this
 not restricted. `--allow-local-targets` lifts it for everyone. With `--upstream-proxy`
 names are resolved by that proxy, so only literal addresses and `localhost` names can be
 refused.
+
+### Who may connect: `--allow`
+
+The proxy has no passwords; what it can have is a list of the networks it serves:
+
+```
+geist run --lan --allow 192.168.1.0/24 --allow 10.0.0.5
+```
+
+```
+allow        192.168.1.0/24, 10.0.0.5/32 (other clients from the network are closed unanswered; this machine and WireGuard devices are always served)
+```
+
+A client whose address is in none of the ranges is closed the moment its connection is
+accepted, before a byte is read or written: no TLS handshake, no HTTP answer, no SOCKS5
+reply, nothing that says what is listening. It is not recorded (no exchange, no
+connection, no tunnel); it is counted, per address, in `status`
+(`"refused":{"198.51.100.7":3}`, up to 1024 addresses, the rest in `"refused_others"`),
+beside `"allow"`. Without `--allow` everybody who can reach a port is served, as before.
+It applies to every TCP listener: the HTTP and SOCKS5 ports, the reverse proxies and port
+forwards. Clients on this machine (loopback, also written as IPv6) are always served.
+WireGuard devices are not subject to it: they come through the endpoint, which takes only
+the peers whose keys it made. `--h3`, the Data API and the bridge listen on loopback only.
+What the operating system has said before the proxy is asked — that something accepts
+connections on that port — cannot be taken back; a packet filter can.
 
 ### A reverse proxy and port forwarding
 
@@ -2705,6 +2733,44 @@ What follows from mirroring:
 - Not mirrored, and not claimed: HPACK choices, frame sizes and timing, TCP and IP. The
   header order and casing are the client's in every mode (see "What the record does and does not promise").
 
+## Client certificates
+
+A site that asks its clients for a certificate (mutual TLS) is given the one configured for
+its host:
+
+```
+geist run --client-cert '*.api.shop.example=certs/client.pem,certs/client-key.pem'
+```
+
+```
+client cert  *.api.shop.example → CN=shop-tester (certs/client.pem), sent when a site asks for one
+```
+
+`CERT.pem` is the certificate, followed by those of its chain when there are any;
+`KEY.pem` its private key in PKCS#8 (`-----BEGIN PRIVATE KEY-----`; `openssl pkcs8
+-topk8 -nocrypt -in key.pem -out key8.pem` converts another form). The key file must be
+its owner's alone (`0600`): one that its group or others may read stops the start, and
+so does a key that is not PKCS#8, a certificate that cannot be read, or a key and a
+certificate that do not belong together. Both are read once, at start. The pattern is an
+exact name or `*.suffix` (any name below it); the first pattern that names a host is its,
+and a certificate is offered to the hosts its pattern names and to no other — over TLS
+only, and only when the site asks for one (nothing of the ClientHello changes with it).
+
+It goes out with the identity the request goes out with. The mirror carries it: a
+mirror for a host a certificate is for is rehearsed with the certificate as well, and is
+called `mirrored` only when its hello is still the client's. Should it not be, the request
+goes out as the nearest profile of the client's family with the certificate, and the
+identity's reason says so. A fixed profile and the plain client carry it too. The record
+of each request that offered one says which, in a note:
+`client certificate CN=shop-tester (certs/client.pem), for hosts matching *.api.shop.example
+(--client-cert), was offered on this request's TLS connection to a.api.shop.example: the
+site gets it when it asks for one` — the upstream library does not say whether the site
+asked, so "offered" is all that is claimed. A request that failed says the same in its
+error. What the proxy sends by other means does not carry it, and says so in a note: an
+upgrade (WebSocket: the proxy's own TLS client), and HTTP/3 over QUIC (`--h3-upstream
+quic`). The ALPN probe does not offer it either; a site that will not finish a handshake
+without one is then offered both HTTP versions, as when a probe fails.
+
 ## Limits of this stage
 
 - **An upgrade does not look like the browser.** For an upgrade (WebSocket) the proxy
@@ -2729,6 +2795,11 @@ What follows from mirroring:
   upstream proxy resolves the name itself); each such exchange then has the note `client
   connected to <ip:port> for <name>; the request went through the upstream proxy…`.
 - An `https://` upstream proxy is not supported; use `http://` or `socks5://`.
+- **Client certificates** are taken as PEM with a PKCS#8 key without a password; no
+  PKCS#12, no encrypted key, no key in the keychain. Upgrades and `--h3-upstream quic`
+  offer none.
+- **`--allow` is decided after the connection is accepted**: a refused client learns
+  nothing from the proxy, but that the port is open it learns from the operating system.
 - **Auto-save removes only sessions made by this version or later** (they carry
   `auto-save.json`); older ones are left for you to delete. A mirror is a copy, not a
   second recording: what failed to be copied while the mirror was failing is copied when
