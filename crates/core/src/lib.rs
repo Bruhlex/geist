@@ -24,6 +24,7 @@ pub mod rules;
 pub mod session;
 mod socks5;
 pub mod sysproxy;
+pub mod throttle;
 mod tls;
 pub mod trust;
 pub mod upstream;
@@ -376,6 +377,7 @@ impl Proxy {
             browser: std::sync::Mutex::new(None),
             instance: browser::new_instance(),
             shares: Arc::default(),
+            throttles: throttle::Hosts::default(),
         });
         // Last, when the session is there to be read: it serves that one directory.
         let api_addr = match api {

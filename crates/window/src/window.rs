@@ -1344,6 +1344,12 @@ pub fn view(s: &WinState, cx: &mut Cx<WinState>) -> El {
     if let Some(panel) = &s.rules.panel {
         layer.push(crate::rules_view::panel(s, &ui, panel));
     }
+    if s.screen == Screen::Traffic && s.rules.throttle_menu {
+        layer.push(crate::rules_view::throttle_menu(s, &ui));
+    }
+    if let Some(form) = &s.rules.throttle_form {
+        layer.push(crate::rules_view::throttle_sheet(&ui, form));
+    }
     // What the window holds lands at once: a page, a tab's body, another exchange or draft
     // takes the place of what was there in the same frame. Left to itself the toolkit fades
     // every element in and out on a press and moves what it takes for the same element, so

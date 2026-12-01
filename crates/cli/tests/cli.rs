@@ -2080,3 +2080,38 @@ fn a_launch_after_the_proxy_was_killed_ends_the_browser_it_left() {
     assert!(geist(&["stop", "--control", &control]).status.success());
     assert_eq!(second.wait_exit().code(), Some(0));
 }
+
+#[test]
+fn rules_throttle_sets_a_preset_or_numbers_of_ones_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("rules.json");
+    let path = file.to_str().unwrap();
+    let throttle = |args: &[&str]| geist_with(&[&["rules", "throttle"], args, &["--file", path]].concat(), &[], None);
+    let shown = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap()["throttle"].clone();
+
+    // One of Chrome DevTools' presets, for every host.
+    let out = throttle(&["slow-4g"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "throttle on: Slow 4G as Chrome DevTools defines it (1440 kbit/s down, 675 kbit/s up, 562.5 ms latency), for every host, each connection its own\n");
+    assert_eq!(shown(), serde_json::json!({"on": true, "preset": "slow-4g", "down_kbps": 0, "up_kbps": 0, "latency_ms": 0, "match": [], "per_host": false}));
+    // Numbers of one's own, for some hosts, a host's connections together.
+    let out = throttle(&["custom", "--down", "1600", "--up", "750", "--latency", "150", "--only", "*.shop.example", "--only", "api.example.org:8443", "--per-host"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "throttle on: 1600 kbit/s down, 750 kbit/s up, 150 ms latency, for what matches *.shop.example or api.example.org:8443, shared by the connections to a host\n");
+    assert_eq!(
+        shown(),
+        serde_json::json!({"on": true, "preset": null, "down_kbps": 1600, "up_kbps": 750, "latency_ms": 150, "per_host": true,
+            "match": [{"scheme": null, "host": "*.shop.example", "port": null, "path": null, "query": null, "method": null}, {"scheme": null, "host": "api.example.org", "port": 8443, "path": null, "query": null, "method": null}]})
+    );
+    // Off keeps what it was; on brings it back.
+    assert_eq!(stdout(&throttle(&["off"])), "throttle off\n");
+    assert_eq!((shown()["on"].clone(), shown()["down_kbps"].clone()), (serde_json::json!(false), serde_json::json!(1600)));
+    assert!(stdout(&throttle(&["on", "--every-host", "--per-connection"])).starts_with("throttle on: 1600 kbit/s down, 750 kbit/s up, 150 ms latency, for every host, each connection its own"));
+    // What cannot be is refused, by its name, and nothing changes.
+    let before = std::fs::read(&file).unwrap();
+    let out = throttle(&["custom", "--down", "99999999999"]);
+    assert!(out.status.code() == Some(1) && stderr(&out).contains("throttle: down_kbps"), "{out:?}");
+    let out = throttle(&["dsl"]);
+    assert!(!out.status.success() && stderr(&out).contains("dsl"), "{out:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}

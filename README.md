@@ -263,6 +263,9 @@ geist rules rewrite add 'example.com/api/*' --response --status --set --value 50
 geist rules rewrite list                 # rewrite#0  on   api.example.com/*: request header set Authorization = "Bearer test"
 geist rules no-caching on|off
 geist rules block-cookies on|off
+geist rules throttle slow-4g             # Chrome DevTools' Slow 4G for every host (also fast-4g, 3g)
+geist rules throttle custom --down 1600 --up 750 --latency 150 --only '*.shop.example' --per-host
+geist rules throttle off                 # `on` switches it back on as it was
 geist breakpoint add 'example.com/checkout/*'            # hold such requests before they are sent
 geist breakpoint add 'example.com/api/*' --response      # hold the responses before they are delivered
 geist breakpoint list                    # and `remove N`, as for the rules
@@ -290,7 +293,8 @@ message names.
  "rewrite":      [{"on":true,"match":M,"steps":[S]}],
  "breakpoints":  [{"on":true,"match":M,"request":true,"response":false}],
  "no_caching":   {"on":false,"match":[M]},
- "block_cookies":{"on":false,"match":[M]}}
+ "block_cookies":{"on":false,"match":[M]},
+ "throttle":     {"on":false,"preset":null|"fast-4g"|"slow-4g"|"3g","down_kbps":0,"up_kbps":0,"latency_ms":0,"match":[M],"per_host":false}}
 ```
 
 A list that is left out is empty; `on` left out is `true`; a block rule's `action` left
@@ -582,6 +586,42 @@ or at both — until somebody says what becomes of it.
   command, or by the client going away) or `"timeout"`.
 - **Repeat and compose** are held like a client's request; nobody waits for their answer,
   so nothing goes away while they are held.
+
+**Throttle: a slower network.** `"throttle": {"on":true,"preset":"slow-4g"}`, or numbers of
+one's own: `{"on":true,"down_kbps":1600,"up_kbps":750,"latency_ms":150,"match":[M],"per_host":false}`.
+It slows what it matches (every request and every tunnel when `match` is empty) and changes
+nothing else: not a byte, not the order of a byte.
+
+- **Bandwidth**, each direction its own: `down_kbps` from the site to the client, `up_kbps`
+  from the client to the site, in kbit/s (1000 bits); `0` is not limited. It is a token
+  bucket per direction for each client connection — the streams of one HTTP/2 or HTTP/3
+  connection share it, as do the requests of a keep-alive connection — or, with
+  `"per_host":true`, one for all the connections to a host together. It is applied where
+  the bytes are copied: the bodies of HTTP/1, HTTP/2 and HTTP/3 exchanges, the bytes of a
+  tunnel that is not read and of a WebSocket (any upgrade) after its `101`. A body is
+  passed on a piece at a time (a twentieth of a second's worth, 512 bytes to 16 KiB) and
+  nothing more is taken from the side that sends it than may go on: a throttled 1 GB
+  download holds a piece, not the body, and the site is slowed down by it as by a slow
+  network.
+- **Latency** is added once per request, before the first byte of its response: the
+  response head is not delivered earlier than `latency_ms` after the request was sent (Chrome
+  DevTools' "minimum latency from request sent to response headers received"). A site
+  slower than that adds nothing more. A tunnel's first byte from the site waits once; a
+  WebSocket's `101` waits, its frames do not.
+- **The presets are Chrome DevTools' own** (its `NetworkManager.ts`, with its adjustment
+  factors): `fast-4g` "Fast 4G" 8100 kbit/s down, 1350 up, 165 ms; `slow-4g` "Slow 4G"
+  1440 down, 675 up, 562.5 ms; `3g` "3G" 400 down, 400 up, 2000 ms. Chrome called the last
+  two "Fast 3G" and "Slow 3G" until 2024; those names are read as `slow-4g` and `3g`. With a
+  preset its values are in force; the numbers stay in the file for when it is taken off.
+  "DSL" has not been a preset since 2017, and Offline is a block rule that drops.
+- **The record says so.** A throttled exchange has `"rules": ["throttle"]` and a note,
+  `throttle: Slow 4G as Chrome DevTools defines it (1440 kbit/s down, 675 kbit/s up, 562.5 ms
+  latency), for this client connection`; a throttled tunnel's line says the same in its
+  `reason`. What the record says of the site's own timings stays the site's: the latency
+  waited for is not in `wait`.
+- **Not throttled:** answers the proxy gives itself (a block's 403, Map Local), requests the
+  proxy makes itself (Repeat, Compose: there is no client connection to slow), and UDP that
+  is forwarded unread (a datagram cannot be held back without being lost).
 
 **Only what is read can be changed.** A tunnel that is passed through unread
 (`--passthrough`, outside `--focus`, not TLS) shows no requests. It can be blocked, and
@@ -885,11 +925,16 @@ Under the Traffic screen stands what changes the traffic (see "Changing traffic:
 rules"):
 
 ```text
-Rules  Block (2/3)  Map Local (1)  Map Remote (1)  Rewrite (1)  Breakpoints (1)  |  No Caching ●  Block Cookies ○        ⏸ 2 held
+Rules  Block (2/3)  Map Local (1)  Map Remote (1)  Rewrite (1)  Breakpoints (1)  |  No Caching ●  Block Cookies ○  |  ● Throttle: Slow 4G        ⏸ 2 held
 ```
 
 A list's number is how many of its rules are switched on, `2/3` when some are off. The two
-switches switch at once. A press on a list opens its **panel**: every rule on one line
+switches switch at once. **Throttle** says what is set (`Throttle off`, `Throttle: Slow 4G`,
+`Throttle: 1600↓ 750↑ kbit/s`) and opens a menu: Off, Chrome DevTools' three presets with
+what each sets, and **Custom…** — a sheet with Down and Up in kbit/s, Latency in ms, the
+patterns it is only for, and whether a host's connections share one bandwidth. A choice is
+one `rules set` that changes the throttle and nothing else; one asked for on a throttle
+somebody else has changed meanwhile is not made, and the status line says so. A press on a list opens its **panel**: every rule on one line
 (its pattern, an arrow, what it does), with a tick to switch it on or off, ↑ ↓ to move it
 (the order is the order rules are asked in), **Edit**, **Duplicate**, × to remove it, and
 **Add rule**.

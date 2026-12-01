@@ -12,7 +12,7 @@ use geist_core::bridge;
 use geist_core::http1::Header;
 use geist_core::marks::{self, Mark, Marks};
 use geist_core::replay::{self, ComposeRequest};
-use geist_core::rules::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Match, Op, Rewrite, Rules, Step, Toggle, What, Where};
+use geist_core::rules::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Match, Op, Rewrite, Rules, Step, Throttle, ThrottlePreset, Toggle, What, Where};
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
@@ -66,7 +66,7 @@ enum Command {
     /// written down in a file, or one made of flags alone; prints the new exchange's number
     Compose(ComposeArgs),
     /// The rules by which the proxy changes traffic: the block list, Map Local, Map
-    /// Remote, Rewrite, No Caching, Block Cookies (breakpoints: `breakpoint`). They are a running proxy's (set at once, and written to its rule file),
+    /// Remote, Rewrite, No Caching, Block Cookies, Throttle (breakpoints: `breakpoint`). They are a running proxy's (set at once, and written to its rule file),
     /// or, with --file, a rule file's
     Rules {
         #[command(subcommand)]
@@ -352,6 +352,53 @@ enum RulesCommand {
         #[command(flatten)]
         at: RulesAt,
     },
+    /// Throttle: a slower network for every host (or what --only matches): one of Chrome
+    /// DevTools' presets, or numbers of your own (`custom`). Bandwidth per direction, and a
+    /// latency added once per request before its response
+    Throttle {
+        /// fast-4g, slow-4g, 3g (Chrome DevTools' presets), custom (--down, --up, --latency),
+        /// off, or on (back on as it was)
+        #[arg(value_name = "SETTING")]
+        setting: ThrottleArg,
+        /// From the site to the client, in kbit/s (0: not limited) [default: as it was]
+        #[arg(long, value_name = "KBPS")]
+        down: Option<u64>,
+        /// From the client to the site, in kbit/s (0: not limited) [default: as it was]
+        #[arg(long, value_name = "KBPS")]
+        up: Option<u64>,
+        /// Added once per request, before its response, in milliseconds [default: as it was]
+        #[arg(long, value_name = "MS")]
+        latency: Option<u64>,
+        /// Only what matches this pattern (`[scheme://]host[:port][/path][?query]`);
+        /// repeatable, and in place of the patterns it had
+        #[arg(long = "only", value_name = "PATTERN", conflicts_with = "every_host")]
+        only: Vec<String>,
+        /// For every host again
+        #[arg(long)]
+        every_host: bool,
+        /// One bandwidth for all the connections to a host together
+        #[arg(long, conflicts_with = "per_connection")]
+        per_host: bool,
+        /// Each connection a bandwidth of its own (the default)
+        #[arg(long)]
+        per_connection: bool,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+}
+
+/// What `rules throttle` sets.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ThrottleArg {
+    Off,
+    On,
+    #[value(name = "fast-4g")]
+    Fast4g,
+    #[value(name = "slow-4g")]
+    Slow4g,
+    #[value(name = "3g")]
+    ThreeG,
+    Custom,
 }
 
 #[derive(Subcommand)]
@@ -1267,6 +1314,19 @@ fn breakpoint(command: BreakpointCommand) -> io::Result<()> {
     }
 }
 
+/// The throttle as `rules throttle` says it: `throttle off`, or what it sets and for what.
+fn throttle_line(throttle: &Throttle) -> String {
+    if !throttle.on {
+        return "throttle off\n".to_string();
+    }
+    let what = match throttle.r#match.as_slice() {
+        [] => "every host".to_string(),
+        patterns => format!("what matches {}", patterns.iter().map(Match::describe).collect::<Vec<_>>().join(" or ")),
+    };
+    let whose = if throttle.per_host { "shared by the connections to a host" } else { "each connection its own" };
+    format!("throttle on: {}, for {what}, {whose}\n", geist_core::throttle::speeds(throttle).said())
+}
+
 fn switch_line(name: &str, toggle: &Toggle) -> String {
     match (toggle.on, toggle.r#match.len()) {
         (false, _) => format!("{name} off\n"),
@@ -1428,6 +1488,30 @@ fn rules(command: RulesCommand) -> io::Result<()> {
             rules.block_cookies.on = state == OnOff::On;
             rules_put(&at, &rules)?;
             print(&switch_line("block cookies", &rules.block_cookies))
+        }
+        RulesCommand::Throttle { setting, down, up, latency, only, every_host, per_host, per_connection, at } => {
+            let patterns = only.iter().map(|pattern| Match::from_pattern(pattern)).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+            let mut rules = rules_get(&at)?;
+            let throttle = &mut rules.throttle;
+            (throttle.on, throttle.preset) = match setting {
+                ThrottleArg::Off => (false, throttle.preset),
+                ThrottleArg::On => (true, throttle.preset),
+                ThrottleArg::Fast4g => (true, Some(ThrottlePreset::Fast4g)),
+                ThrottleArg::Slow4g => (true, Some(ThrottlePreset::Slow4g)),
+                ThrottleArg::ThreeG => (true, Some(ThrottlePreset::ThreeG)),
+                ThrottleArg::Custom => (true, None),
+            };
+            throttle.down_kbps = down.unwrap_or(throttle.down_kbps);
+            throttle.up_kbps = up.unwrap_or(throttle.up_kbps);
+            throttle.latency_ms = latency.unwrap_or(throttle.latency_ms);
+            if !patterns.is_empty() || every_host {
+                throttle.r#match = patterns;
+            }
+            if per_host || per_connection {
+                throttle.per_host = per_host;
+            }
+            rules_put(&at, &rules)?;
+            print(&throttle_line(&rules.throttle))
         }
     }
 }

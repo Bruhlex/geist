@@ -46,6 +46,8 @@ mod rules_ui;
 mod rules_tests;
 mod rules_view;
 mod theme;
+#[cfg(test)]
+mod throttle_tests;
 mod viewers;
 #[cfg(test)]
 mod viewers_tests;

@@ -331,6 +331,25 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         s.select(Some(CART));
         s.rule_from_entry(CART, Preset::Breakpoint);
     }),
+    // The rules bar's throttle: its menu of Chrome DevTools' presets, Slow 4G on.
+    ("proxy-throttle-menu", |s| {
+        ruled_live(s);
+        s.select(Some(CART));
+        s.open_throttle_menu();
+    }),
+    // "Custom…": numbers of one's own, for one host, its connections together.
+    ("proxy-throttle-editor", |s| {
+        ruled_live(s);
+        s.select(Some(CART));
+        s.edit_throttle();
+        if let Some(form) = s.rules.throttle_form.as_mut() {
+            form.down.replace_text("1600");
+            form.up.replace_text("750");
+            form.latency.replace_text("150");
+            form.only.replace_text("shop.example.com  *.cdn.example.net");
+            form.per_host = true;
+        }
+    }),
     // A request held before it leaves: its head and body, to be changed and let go.
     ("proxy-breakpoint", |s| {
         ruled_live(s);
@@ -484,7 +503,8 @@ fn demo_rules() -> Value {
             {"where": "response", "what": "body", "op": "replace", "find": "\"price\":\\d+", "regex": true, "value": "\"price\":1"},
             {"where": "response", "what": "header", "op": "remove", "name": "vary"}]}],
         "breakpoints": [{"match": {"host": "shop.example.com", "path": "/api/checkout/*"}, "request": true, "response": true}],
-        "no_caching": {"on": true, "match": [{"host": "m.example.com"}]}})
+        "no_caching": {"on": true, "match": [{"host": "m.example.com"}]},
+        "throttle": {"on": true, "preset": "slow-4g", "down_kbps": 1600, "up_kbps": 750, "latency_ms": 150, "match": [{"host": "shop.example.com"}]}})
 }
 
 /// The body the held request carries.

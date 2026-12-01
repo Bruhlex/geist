@@ -4,12 +4,12 @@
 
 use std::rc::Rc;
 
-use rune::{Color, Cursor, El, FileDialogOptions, FileDialogResult, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cursor, El, FileDialogOptions, FileDialogResult, Side, TextEdit, Tx, col, el, row, text, text_input};
 use serde_json::Value;
 use geist_core::rules::rewrite::Takes;
 
 use crate::compose::view::{chip, mini, primary, small, title};
-use crate::rules_ui::{Kind, NO_PROXY, Panel, RuleForm, Slot, StepForm, Switch, WHERES, describe, word};
+use crate::rules_ui::{Kind, NO_PROXY, Panel, RuleForm, Slot, StepForm, Switch, ThrottleChoice, ThrottleForm, WHERES, describe, word};
 use crate::parts;
 use crate::theme::{self, R_L, R_S, S3, SetIn, Ui, scroll, tool_button};
 use crate::window::WinState;
@@ -69,8 +69,99 @@ fn bar_switch(s: &WinState, ui: &Ui, switch: Switch) -> El {
     item
 }
 
+/// Where the throttle's menu is anchored.
+const THROTTLE_KEY: &str = "rules-bar-throttle";
+
+/// The bar's "Throttle": a light that is on or off and what is set, a press for the menu.
+fn bar_throttle(s: &WinState, ui: &Ui) -> El {
+    let throttle = s.rules.throttle();
+    let on = throttle.as_ref().is_some_and(|throttle| throttle.on);
+    let live = throttle.is_some() && !s.rules.busy;
+    let light = el().size(8.0, 8.0).radius(4.0)
+        .fill(if on { ui.accent_amber } else { Color::TRANSPARENT })
+        .border(1.2, if on { ui.accent_amber } else { ui.text_muted });
+    let mut item = row().key(THROTTLE_KEY).h(24.0).px(8.0).gap(7.0).center_y().radius(R_S)
+        .fill(if s.rules.throttle_menu { ui.selected() } else { Color::TRANSPARENT })
+        .role("button").label("Throttle")
+        .help("A slower network for what it matches: bandwidth each way and a latency per request, as Chrome DevTools' presets have them or as you set them. Press for the presets")
+        .child(light)
+        .child(text(s.rules.throttle_label()).set_in(theme::small_strong()).color(if on { ui.text_primary } else { ui.text_muted }));
+    if live {
+        item = item.hover(theme::ink().alpha(0.06)).cursor(Cursor::Pointer).on_press(|s: &mut WinState| s.open_throttle_menu());
+    } else {
+        item = item.opacity(0.6).disabled(true);
+    }
+    item
+}
+
+/// The throttle's menu, over the bar: off, Chrome DevTools' presets with what each sets,
+/// and numbers of one's own.
+pub fn throttle_menu(s: &WinState, ui: &Rc<Ui>) -> El {
+    let items = s.rules.throttle_items();
+    let mut menu = parts::menu_surface(ui, "throttle-menu", 300.0)
+        .anchored(THROTTLE_KEY, Side::Top, Align::Start, 4.0)
+        .role("menu").label("Throttle")
+        .modal(true, |s: &mut WinState| s.rules.throttle_menu = false);
+    for (at, (label, note, on)) in items.iter().enumerate() {
+        let key = format!("throttle-menu-{at}");
+        if at + 1 == items.len() {
+            menu = menu.child(parts::menu_rule(ui)).child(parts::menu_check(ui, label, *on, note).key(key).on_press(|s: &mut WinState| s.edit_throttle()));
+            continue;
+        }
+        let choice = match at.checked_sub(1) {
+            None => ThrottleChoice::Off,
+            Some(n) => ThrottleChoice::Preset(geist_core::rules::ThrottlePreset::ALL[n]),
+        };
+        menu = menu.child(parts::menu_check(ui, label, *on, note).key(key).on_press(move |s: &mut WinState| s.choose_throttle(choice)));
+        if at == 0 {
+            menu = menu.child(parts::menu_rule(ui));
+        }
+    }
+    menu
+}
+
+/// A number field of the throttle's sheet.
+fn throttle_field(ui: &Ui, edit: &TextEdit, slot: Slot, hint: &str) -> El {
+    text_input(edit, theme::data()).single_line().key(format!("throttle-{slot:?}"))
+        .cursor(Cursor::Text).color(theme::ink())
+        .placeholder(hint, ui.text_faint).label(hint)
+        .grow(1.0).min_w(0.0).h(18.0)
+        .on_edit(move |s: &mut WinState| s.rules.edit(slot))
+        .on_submit(|s: &mut WinState, _: &mut Tx| s.save_throttle())
+}
+
+/// "Custom…": the throttle's own numbers, what it is for, and whether a host's connections
+/// share one bandwidth. Over the dimmed window.
+pub fn throttle_sheet(ui: &Rc<Ui>, form: &ThrottleForm) -> El {
+    let numbers = row().w_full().gap(10.0).items_end()
+        .child(named(ui, "Down, kbit/s", throttle_field(ui, &form.down, Slot::ThrottleDown, "0: not limited").autofocus()).grow(1.0))
+        .child(named(ui, "Up, kbit/s", throttle_field(ui, &form.up, Slot::ThrottleUp, "0: not limited")).grow(1.0))
+        .child(named(ui, "Latency, ms", throttle_field(ui, &form.latency, Slot::ThrottleLatency, "0: none")).grow(1.0));
+    let mut body = col().w_full().gap(14.0)
+        .child(numbers)
+        .child(named(ui, "Only for", throttle_field(ui, &form.only, Slot::ThrottleOnly, "every host   (or patterns: *.example.com  api.example.org:8443)")).w_full())
+        .child(ticked(ui, form.per_host, "One bandwidth for all of a host's connections together").key("throttle-per-host").on_press(|s: &mut WinState| {
+            if let Some(form) = s.rules.throttle_form.as_mut() {
+                form.per_host = !form.per_host;
+            }
+        }))
+        .child(small(ui, "Without the tick each connection has a bandwidth of its own. The latency is added once per request, before its response; the bandwidth as bytes pass, both ways. Chrome DevTools' presets are in the bar's menu.").wrap());
+    if !form.error.is_empty() {
+        body = body.child(parts::banner(ui.accent_red).child(text(form.error.clone()).key("throttle-error").set_in(theme::label()).color(ui.accent_red).wrap().selectable(true).grow(1.0).min_w(0.0)));
+    }
+    let save = primary(ui, if form.saving { "Saving…" } else { "Throttle" }, "↵").key("throttle-save").opacity(if form.saving { 0.6 } else { 1.0 })
+        .help("Switch the throttle on with these numbers").on_press(|s: &mut WinState| s.save_throttle());
+    body = body.child(parts::sheet_foot()
+        .child(tool_button(ui, "Cancel", false).key("throttle-cancel").h(30.0).px(14.0).on_press(|s: &mut WinState| s.cancel_throttle()))
+        .child(save));
+    let sheet = parts::sheet(ui, "throttle-dialog", 560.0, "Throttle", "A slower network than the one there is, for every host or for those the patterns match.")
+        .modal(true, |s: &mut WinState| s.cancel_throttle())
+        .child(body);
+    parts::backdrop(ui, "throttle-backdrop", sheet)
+}
+
 /// The bar under the Traffic screen: the lists of rules with how many are switched on, the
-/// two switches, and what is held.
+/// two switches, the throttle, and what is held.
 pub fn bar(s: &WinState, ui: &Rc<Ui>) -> El {
     let mut bar = row().key("rules-bar").w_full().h(32.0).px(S3).gap(2.0).center_y()
         .fill(ui.bg_secondary).border_sides([1.0, 0.0, 0.0, 0.0], ui.border)
@@ -83,6 +174,7 @@ pub fn bar(s: &WinState, ui: &Rc<Ui>) -> El {
     for switch in Switch::ALL {
         bar = bar.child(bar_switch(s, ui, switch));
     }
+    bar = bar.child(el().w(1.0).h(14.0).mx(8.0).fill(ui.border_subtle)).child(bar_throttle(s, ui));
     bar = bar.child(el().grow(1.0));
     let held = s.held_count();
     if held > 0 {

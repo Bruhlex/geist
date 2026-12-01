@@ -213,6 +213,7 @@ async fn serve(side: Arc<QuicSide>, shared: Arc<Shared>, incoming: quinn::Incomi
         identity: None,
         peer,
         asked,
+        throttle: Arc::default(),
     };
     let authority = crate::listener::authority_for("https", &site, if tunnel { local.port() } else { 443 });
     let stopped = Stopped::default();

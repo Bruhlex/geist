@@ -632,8 +632,24 @@ impl Drop for TunnelGuard {
 }
 
 /// Copies until `from` ends, counting, then closes `to` for writing. `passed` is shown what
-/// was forwarded, after it was: it sees the bytes and has no say in them.
-async fn copy_counting<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(from: &mut R, to: &mut W, count: &AtomicU64, passed: impl Fn(&[u8])) -> io::Result<()> {
+/// was forwarded, after it was: it sees the bytes and has no say in them. With `shaped`
+/// (the throttle, whether this is the way down, and when the first byte may go at the
+/// earliest) it goes no faster than the throttle lets it.
+async fn copy_counting<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    from: &mut R,
+    to: &mut W,
+    count: &AtomicU64,
+    passed: impl Fn(&[u8]),
+    shaped: Option<(&crate::throttle::Shaper, bool, Option<tokio::time::Instant>)>,
+) -> io::Result<()> {
+    if let Some((shaper, down, hold_until)) = shaped {
+        return shaper
+            .copy(down, from, to, hold_until, |bytes| {
+                count.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                passed(bytes);
+            })
+            .await;
+    }
     let mut buf = vec![0u8; 32 * 1024];
     loop {
         let n = from.read(&mut buf).await?;
@@ -649,8 +665,18 @@ async fn copy_counting<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(from: &mut R
 }
 
 /// Joins two connections until both directions have ended, or one has failed. With
-/// `frames`, what passed is read as WebSocket and recorded.
-async fn copy_both<A: Io, B: Io>(client: A, site: B, up: &AtomicU64, down: &AtomicU64, frames: Option<&crate::ws::Recorder>) {
+/// `frames`, what passed is read as WebSocket and recorded. With `shaper`, each direction
+/// goes as fast as the throttle lets it, and the first byte from the site not before
+/// `hold_until`.
+async fn copy_both<A: Io, B: Io>(
+    client: A,
+    site: B,
+    up: &AtomicU64,
+    down: &AtomicU64,
+    frames: Option<&crate::ws::Recorder>,
+    shaper: Option<&crate::throttle::Shaper>,
+    hold_until: Option<tokio::time::Instant>,
+) {
     let (mut client_r, mut client_w) = tokio::io::split(client);
     let (mut site_r, mut site_w) = tokio::io::split(site);
     let show = |from_client: bool| {
@@ -660,8 +686,8 @@ async fn copy_both<A: Io, B: Io>(client: A, site: B, up: &AtomicU64, down: &Atom
             }
         }
     };
-    let upward = copy_counting(&mut client_r, &mut site_w, up, show(true));
-    let downward = copy_counting(&mut site_r, &mut client_w, down, show(false));
+    let upward = copy_counting(&mut client_r, &mut site_w, up, show(true), shaper.map(|shaper| (shaper, false, None)));
+    let downward = copy_counting(&mut site_r, &mut client_w, down, show(false), shaper.map(|shaper| (shaper, true, hold_until)));
     tokio::pin!(upward, downward);
     let (mut up_done, mut down_done) = (false, false);
     while !(up_done && down_done) {
@@ -717,12 +743,21 @@ async fn tunnel<IO: Io>(io: IO, host: &str, port: u16, reason: &str, carried: Ca
             guard.reason = reason.clone();
         }
     }
+    // The throttle, when one slows this tunnel: by its host, as a rule judges a tunnel.
+    let names: Vec<&str> = [Some(host), carried.site.filter(|site| *site != host)].into_iter().flatten().collect();
+    let shaper = ctx.tunnel_shaper(&rules, &names, port, carried.scheme);
+    if let Some(shaper) = &shaper {
+        reason = format!("{reason}; {}", shaper.note);
+        guard.reason = reason.clone();
+    }
+    // The site's first byte waits for the throttle's latency, counted from now.
+    let hold_until = shaper.as_ref().filter(|shaper| !shaper.latency.is_zero()).map(|shaper| tokio::time::Instant::now() + shaper.latency);
     let reason = reason.as_str();
     if let Some(site) = dialed {
-        return copy_both(io, site, &guard.up, &guard.down, None).await;
+        return copy_both(io, site, &guard.up, &guard.down, None, shaper.as_ref(), hold_until).await;
     }
     match tokio::time::timeout(shared.connect_timeout, dial(host, port, shared.upstream_proxy.as_deref(), ctx.local_ok)).await {
-        Ok(Ok(site)) => copy_both(io, site, &guard.up, &guard.down, None).await,
+        Ok(Ok(site)) => copy_both(io, site, &guard.up, &guard.down, None, shaper.as_ref(), hold_until).await,
         Ok(Err(e)) => guard.reason = format!("{reason}; connect failed: {e}"),
         Err(_) => guard.reason = format!("{reason}; connect timed out"),
     }
@@ -1352,6 +1387,13 @@ pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, head: RequestHead, scheme
     for note in ctx.notes.iter().cloned().chain(http1::spelling_notes(&head)) {
         record.note(&note);
     }
+    // The throttle, when one slows this request: its latency before the site's answer is
+    // delivered, its bandwidth on what the connection then carries.
+    let shaper = ctx.shaper(&head.method, &url);
+    if let Some(shaper) = &shaper {
+        record.rules(&["throttle".to_string()]);
+        record.note(&shaper.note);
+    }
     let for_the_proxy: Vec<&str> = head.headers.iter().filter(|h| is_for_the_proxy(&h.name)).map(|h| h.name.as_str()).collect();
     if !for_the_proxy.is_empty() {
         record.note(&format!("not forwarded to the site: {} (they are for the proxy)", for_the_proxy.join(", ")));
@@ -1377,6 +1419,7 @@ pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, head: RequestHead, scheme
 
     // The proxy is its own upstream client here; the head goes out once the site is reached.
     record.upstream_called();
+    let hold_head = shaper.as_ref().filter(|shaper| !shaper.latency.is_zero()).map(|shaper| tokio::time::Instant::now() + shaper.latency);
     let connected = async {
         let (host, port) = url_target(&url, scheme).ok_or_else(|| other(format!("no host in {url:?}")))?;
         // At the address the client chose for the name, when it chose one.
@@ -1433,6 +1476,9 @@ pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, head: RequestHead, scheme
     let websocket = response.status == 101 && protocol.trim().eq_ignore_ascii_case("websocket");
     let frames = websocket.then(|| crate::ws::Recorder::open(&shared.session, &record, &crate::ws::extensions(&res_headers))).flatten();
     record.response_head(response.status, res_headers);
+    if let Some(at) = hold_head {
+        tokio::time::sleep_until(at).await;
+    }
     if io.write_all(&raw).await.is_err() || io.flush().await.is_err() {
         drop(frames);
         let _ = record.finish(Outcome::Incomplete);
@@ -1440,7 +1486,7 @@ pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, head: RequestHead, scheme
     }
     let (up, down) = (AtomicU64::new(0), AtomicU64::new(0));
     let buffered = Bytes::copy_from_slice(site.buffer());
-    copy_both(io, Rewind::new(site.into_inner(), buffered), &up, &down, frames.as_ref()).await;
+    copy_both(io, Rewind::new(site.into_inner(), buffered), &up, &down, frames.as_ref(), shaper.as_ref(), None).await;
     let carried = format!(
         "after the response head the connection carried {} bytes from the client and {} bytes from the site",
         up.load(Ordering::Relaxed),

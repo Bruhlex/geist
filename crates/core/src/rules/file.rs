@@ -8,7 +8,8 @@
 //!  "rewrite":      [{"on":true,"match":M,"steps":[S]}],
 //!  "breakpoints":  [{"on":true,"match":M,"request":true,"response":false}],
 //!  "no_caching":   {"on":false,"match":[M]},
-//!  "block_cookies":{"on":false,"match":[M]}}
+//!  "block_cookies":{"on":false,"match":[M]},
+//!  "throttle":     {"on":false,"preset":null|"fast-4g"|"slow-4g"|"3g","down_kbps":0,"up_kbps":0,"latency_ms":0,"match":[M],"per_host":false}}
 //! ```
 //!
 //! `M` is a [`Match`]; `S` a [`Step`]. A list that is left out is empty, `on` left out is
@@ -178,6 +179,80 @@ pub struct Toggle {
     pub r#match: Vec<Match>,
 }
 
+/// The fastest a throttle may be set to, in kbit/s: 10 Gbit/s.
+pub const MAX_KBPS: u64 = 10_000_000;
+
+/// The longest latency a throttle may add, in milliseconds.
+pub const MAX_LATENCY_MS: u64 = 60_000;
+
+/// A network throttling preset as Chrome DevTools defines it ([`crate::throttle::preset`]
+/// has the values and where they come from). The two names Chrome used before it renamed
+/// them in May 2024 are read as the presets they became.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ThrottlePreset {
+    /// "Fast 4G".
+    #[serde(rename = "fast-4g")]
+    Fast4g,
+    /// "Slow 4G", called "Fast 3G" until 2024.
+    #[serde(rename = "slow-4g", alias = "fast-3g")]
+    Slow4g,
+    /// "3G", called "Slow 3G" until 2024.
+    #[serde(rename = "3g", alias = "slow-3g")]
+    ThreeG,
+}
+
+impl ThrottlePreset {
+    /// In the order of Chrome DevTools' menu.
+    pub const ALL: [ThrottlePreset; 3] = [ThrottlePreset::Fast4g, ThrottlePreset::Slow4g, ThrottlePreset::ThreeG];
+
+    /// The name in the rule file: `fast-4g`, `slow-4g`, `3g`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ThrottlePreset::Fast4g => "fast-4g",
+            ThrottlePreset::Slow4g => "slow-4g",
+            ThrottlePreset::ThreeG => "3g",
+        }
+    }
+
+    /// As Chrome DevTools' menu says it.
+    pub fn title(self) -> &'static str {
+        match self {
+            ThrottlePreset::Fast4g => "Fast 4G",
+            ThrottlePreset::Slow4g => "Slow 4G",
+            ThrottlePreset::ThreeG => "3G",
+        }
+    }
+}
+
+/// `throttle`: the bandwidth of each direction and a latency per request, for the requests
+/// (and tunnels) one of `match` matches — every one when the list is empty. With a
+/// `preset` its values are in force and the three numbers are kept for when it is taken
+/// off; without one the numbers are, `0` meaning "not limited" (or no latency).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Throttle {
+    #[serde(default)]
+    pub on: bool,
+    #[serde(default)]
+    pub preset: Option<ThrottlePreset>,
+    /// From the site to the client, in kbit/s (1000 bits).
+    #[serde(default)]
+    pub down_kbps: u64,
+    /// From the client to the site, in kbit/s.
+    #[serde(default)]
+    pub up_kbps: u64,
+    /// Added once per request, before the first byte of its response: the response head is
+    /// not delivered earlier than this long after the request was sent.
+    #[serde(default)]
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub r#match: Vec<Match>,
+    /// One bandwidth for every connection to a host together; otherwise each connection
+    /// has its own.
+    #[serde(default)]
+    pub per_host: bool,
+}
+
 /// The rule set, as the file has it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Rules {
@@ -189,6 +264,7 @@ pub struct Rules {
     pub breakpoints: Vec<Breakpoint>,
     pub no_caching: Toggle,
     pub block_cookies: Toggle,
+    pub throttle: Throttle,
 }
 
 impl Default for Rules {
@@ -203,6 +279,7 @@ impl Default for Rules {
             breakpoints: Vec::new(),
             no_caching: Toggle::default(),
             block_cookies: Toggle::default(),
+            throttle: Throttle::default(),
         }
     }
 }
@@ -214,7 +291,7 @@ impl<'de> Deserialize<'de> for Rules {
 }
 
 /// The fields of the file, in its order.
-const FIELDS: [&str; 8] = ["version", "block", "map_local", "map_remote", "rewrite", "breakpoints", "no_caching", "block_cookies"];
+const FIELDS: [&str; 9] = ["version", "block", "map_local", "map_remote", "rewrite", "breakpoints", "no_caching", "block_cookies", "throttle"];
 
 fn invalid(why: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
@@ -248,6 +325,10 @@ impl Rules {
             breakpoints: list(object, "breakpoints")?,
             no_caching: toggle("no_caching")?,
             block_cookies: toggle("block_cookies")?,
+            throttle: match object.get("throttle") {
+                None | Some(Value::Null) => Throttle::default(),
+                Some(value) => Throttle::deserialize(value).map_err(|e| format!("throttle: {e}"))?,
+            },
         })
     }
 
@@ -290,8 +371,14 @@ impl Rules {
         written.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
     }
 
-    /// How many rules are switched on, the two switches counted as one each.
+    /// How many rules are switched on, the switches (and the throttle) counted as one each.
     pub fn switched_on(&self) -> usize {
+        self.changing_requests() + usize::from(self.throttle.on)
+    }
+
+    /// How many of the rules that are switched on change, answer or hold requests and
+    /// responses: all but the throttle, which changes how fast bytes pass and nothing else.
+    pub(crate) fn changing_requests(&self) -> usize {
         self.block.iter().filter(|r| r.on).count()
             + self.map_local.iter().filter(|r| r.on).count()
             + self.map_remote.iter().filter(|r| r.on).count()
@@ -343,6 +430,7 @@ mod tests {
             breakpoints: vec![Breakpoint { on: true, r#match: host("pay.example"), request: true, response: true }],
             no_caching: Toggle { on: true, r#match: vec![host("*.example")] },
             block_cookies: Toggle { on: false, r#match: Vec::new() },
+            throttle: Throttle { on: true, preset: Some(ThrottlePreset::Slow4g), down_kbps: 1600, up_kbps: 750, latency_ms: 150, r#match: vec![host("*.cdn.example")], per_host: true },
         }
     }
 
@@ -393,6 +481,54 @@ mod tests {
         std::fs::write(dir.path().join("bad.json"), "{\"version\":1,").unwrap();
         let bad = Rules::load(&dir.path().join("bad.json")).unwrap_err();
         assert!(bad.kind() == io::ErrorKind::InvalidData && bad.to_string().contains("bad.json") && bad.to_string().contains("not JSON"), "{bad}");
+    }
+
+    #[test]
+    fn a_throttle_reads_and_writes_as_the_plan_fixes_it() {
+        // The format as the plan fixes it, every field written out, `per_host` after it.
+        let fixed = json!({"version": 1, "throttle": {"on": true, "preset": null, "down_kbps": 1600, "up_kbps": 750, "latency_ms": 150, "match": [{"host": "*.shop.example"}], "per_host": false}});
+        let read = Rules::from_json(&fixed).unwrap();
+        read.validate().unwrap();
+        assert_eq!(
+            read.throttle,
+            Throttle { on: true, preset: None, down_kbps: 1600, up_kbps: 750, latency_ms: 150, r#match: vec![Match { host: text("*.shop.example"), ..Match::default() }], per_host: false }
+        );
+        let written = read.to_json();
+        assert_eq!(written["throttle"]["down_kbps"], 1600);
+        assert_eq!(written["throttle"].as_object().unwrap().keys().collect::<Vec<_>>(), ["on", "preset", "down_kbps", "up_kbps", "latency_ms", "match", "per_host"]);
+        assert_eq!(read.switched_on(), 1);
+        // Chrome DevTools' presets by the names this build gives them; the two they had
+        // before Chrome renamed them in 2024 are read as the presets they became.
+        for (name, preset) in [("fast-4g", ThrottlePreset::Fast4g), ("slow-4g", ThrottlePreset::Slow4g), ("3g", ThrottlePreset::ThreeG), ("fast-3g", ThrottlePreset::Slow4g), ("slow-3g", ThrottlePreset::ThreeG)] {
+            let rules = Rules::from_json(&json!({"version": 1, "throttle": {"on": true, "preset": name}})).unwrap();
+            assert_eq!(rules.throttle.preset, Some(preset), "{name}");
+        }
+        assert_eq!(serde_json::to_value(ThrottlePreset::ThreeG).unwrap(), "3g");
+        // Left out: off, no preset, nothing limited, every host, a bucket per connection.
+        assert_eq!(Rules::from_json(&json!({"version": 1})).unwrap().throttle, Throttle::default());
+        assert_eq!(Throttle::default(), Throttle { on: false, preset: None, down_kbps: 0, up_kbps: 0, latency_ms: 0, r#match: Vec::new(), per_host: false });
+        let short = Rules::from_json(&json!({"version": 1, "throttle": {"on": true, "latency_ms": 300}})).unwrap();
+        assert_eq!((short.throttle.on, short.throttle.latency_ms, short.throttle.down_kbps), (true, 300, 0));
+    }
+
+    #[test]
+    fn a_throttle_that_cannot_work_is_refused_by_name() {
+        let refused = |value: Value| Rules::from_json(&value).expect_err(&format!("{value} was taken"));
+        let dsl = refused(json!({"version": 1, "throttle": {"on": true, "preset": "dsl"}}));
+        assert!(dsl.starts_with("throttle: ") && dsl.contains("dsl"), "{dsl}");
+        let typo = refused(json!({"version": 1, "throttle": {"on": true, "down": 10}}));
+        assert!(typo.starts_with("throttle: ") && typo.contains("down"), "{typo}");
+        assert!(refused(json!({"version": 1, "throttle": {"down_kbps": -1}})).starts_with("throttle: "));
+        assert!(refused(json!({"version": 1, "throttle": true})).starts_with("throttle: "));
+        // Well-formed and impossible: refused when the rules are set, switched on or not.
+        let invalid = |value: Value| Rules::from_json(&value).unwrap().validate().expect_err(&format!("{value} is valid"));
+        let fast = invalid(json!({"version": 1, "throttle": {"on": false, "down_kbps": MAX_KBPS + 1}}));
+        assert!(fast.starts_with("throttle: ") && fast.contains("down_kbps"), "{fast}");
+        assert!(invalid(json!({"version": 1, "throttle": {"up_kbps": MAX_KBPS + 1}})).contains("up_kbps"));
+        let slow = invalid(json!({"version": 1, "throttle": {"latency_ms": MAX_LATENCY_MS + 1}}));
+        assert!(slow.starts_with("throttle: ") && slow.contains("latency_ms"), "{slow}");
+        let pattern = invalid(json!({"version": 1, "throttle": {"on": true, "match": [{"host": "a.test"}, {"host": "a.test/x"}]}}));
+        assert!(pattern.starts_with("throttle: match 1: "), "{pattern}");
     }
 
     #[test]

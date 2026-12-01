@@ -13,6 +13,8 @@
 //! compiled when the rules are set, under a size limit, never per request. Breakpoints
 //! ([`hold`]) hold an exchange at its request, at its response or at both, last of all:
 //! what is held is the request as it would leave, the response as it would be delivered.
+//! The throttle ([`file::Throttle`], [`crate::throttle`]) changes no request and no response:
+//! it slows the bytes of what it matches, and is asked by itself ([`Active::throttle`]).
 //!
 //! **What a rule is matched against** is the request as the client asked for it: its
 //! method and its URL ([`Outgoing::asked_url`]), on the request side and on the response
@@ -40,7 +42,7 @@ pub mod map;
 pub mod matcher;
 pub mod rewrite;
 
-pub use file::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Op, REGEX_SIZE_LIMIT, Rewrite, Rules, Step, Toggle, What, Where};
+pub use file::{Block, BlockAction, Breakpoint, MAX_KBPS, MAX_LATENCY_MS, MapLocal, MapRemote, Op, REGEX_SIZE_LIMIT, Rewrite, Rules, Step, Throttle, ThrottlePreset, Toggle, What, Where};
 pub use hold::{BREAKPOINT_TIMEOUT, Decision, Edit, Held, HeldHead, Holding, Holds, MAX_HELD, Phase};
 pub use matcher::{Match, Matcher, Url};
 
@@ -223,11 +225,55 @@ pub struct Active {
     block_cookies: Option<Vec<Matcher>>,
     /// Every rule that is on and names a host, for [`Active::on_tunnel`].
     hosts: Vec<(String, Matcher)>,
+    /// The throttle, when it is on.
+    throttle: Option<CompiledThrottle>,
 }
 
 impl Default for Active {
     fn default() -> Active {
-        Active { rules: Rules::default(), block: Vec::new(), map_local: Vec::new(), map_remote: Vec::new(), rewrite: Vec::new(), breakpoints: Vec::new(), no_caching: None, block_cookies: None, hosts: Vec::new() }
+        Active {
+            rules: Rules::default(),
+            block: Vec::new(),
+            map_local: Vec::new(),
+            map_remote: Vec::new(),
+            rewrite: Vec::new(),
+            breakpoints: Vec::new(),
+            no_caching: None,
+            block_cookies: None,
+            hosts: Vec::new(),
+            throttle: None,
+        }
+    }
+}
+
+/// The throttle, made ready: how fast each direction may go, the latency of a request, and
+/// what it is for ([`crate::throttle`] does the slowing).
+#[derive(Debug, Clone)]
+pub struct CompiledThrottle {
+    /// From the site to the client, in bytes per second; `0.0`: not limited.
+    pub down: f64,
+    /// From the client to the site, in bytes per second; `0.0`: not limited.
+    pub up: f64,
+    /// Added once per request, before the first byte of its response.
+    pub latency: std::time::Duration,
+    /// One bandwidth for every connection to a host together.
+    pub per_host: bool,
+    /// Empty: every request and tunnel.
+    matchers: Vec<Matcher>,
+    /// What it is, for the record: `Slow 4G (1440 kbit/s down, 675 kbit/s up, 562.5 ms)`.
+    pub said: String,
+}
+
+impl CompiledThrottle {
+    /// Whether it slows a request for `url` (the client's), by `method`.
+    pub fn for_request(&self, method: &str, url: &str) -> bool {
+        self.matchers.is_empty() || Url::parse(url).is_some_and(|url| self.matchers.iter().any(|matcher| matcher.matches(method, &url)))
+    }
+
+    /// Whether it slows a tunnel to `port` of a host known by `names` that carries `scheme`
+    /// (when that is known): as [`Active::on_tunnel`] judges a rule by host and port.
+    pub fn for_tunnel(&self, names: &[&str], port: u16, scheme: Option<&str>) -> bool {
+        self.matchers.is_empty() || self.matchers.iter().any(|matcher| names.iter().any(|name| matcher.names_host(name, port, scheme)))
     }
 }
 
@@ -310,6 +356,31 @@ fn compile_step(step: &Step) -> Result<CompiledStep, String> {
         _ => None,
     };
     Ok(CompiledStep { step: step.clone(), regex })
+}
+
+/// Checks the throttle, switched on or not, and makes it ready when it is on.
+fn compile_throttle(throttle: &file::Throttle) -> Result<Option<CompiledThrottle>, String> {
+    for (field, kbps) in [("down_kbps", throttle.down_kbps), ("up_kbps", throttle.up_kbps)] {
+        if kbps > file::MAX_KBPS {
+            return Err(format!("throttle: {field} {kbps} is more than {} (10 Gbit/s), the most a throttle is set to; 0 is not limited", file::MAX_KBPS));
+        }
+    }
+    if throttle.latency_ms > file::MAX_LATENCY_MS {
+        return Err(format!("throttle: latency_ms {} is more than {} (a minute), the most a throttle adds to a request", throttle.latency_ms, file::MAX_LATENCY_MS));
+    }
+    let matchers = throttle.r#match.iter().enumerate().map(|(n, m)| Matcher::compile(m).map_err(|e| format!("throttle: match {n}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+    if !throttle.on {
+        return Ok(None);
+    }
+    let speeds = crate::throttle::speeds(throttle);
+    Ok(Some(CompiledThrottle {
+        down: speeds.down,
+        up: speeds.up,
+        latency: std::time::Duration::from_secs_f64(speeds.latency_ms / 1000.0),
+        per_host: throttle.per_host,
+        matchers,
+        said: speeds.said(),
+    }))
 }
 
 /// Checks the `to` of a Map Remote rule: `http[s]://host[:port][/prefix]`.
@@ -407,6 +478,7 @@ impl Active {
         let block_cookies = switch("block_cookies", &rules.block_cookies)?;
         active.no_caching = no_caching;
         active.block_cookies = block_cookies;
+        active.throttle = compile_throttle(&rules.throttle)?;
         // Only a rule that names a host says anything about a tunnel to one.
         active.hosts.retain(|(_, matcher)| matcher.has_host());
         active.rules = rules;
@@ -418,9 +490,16 @@ impl Active {
         &self.rules
     }
 
-    /// Whether no rule is switched on: nothing is then asked of the rules at all.
+    /// Whether no rule that changes, answers or holds requests is switched on: nothing is
+    /// then asked of the rules about an exchange at all. (The throttle is not such a rule: it
+    /// is asked by itself, [`Active::throttle`].)
     pub fn is_empty(&self) -> bool {
-        self.rules.switched_on() == 0
+        self.rules.changing_requests() == 0
+    }
+
+    /// The throttle, when it is on.
+    pub fn throttle(&self) -> Option<&CompiledThrottle> {
+        self.throttle.as_ref()
     }
 
     /// The rewrite rules that are on.

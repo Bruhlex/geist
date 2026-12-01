@@ -106,6 +106,8 @@ pub(crate) struct Shared {
     /// This run's own id among proxies: the browser profile's lock names it (two proxies in
     /// one process have one process id).
     pub instance: String,
+    /// The bandwidth a `per_host` throttle gives each host ([`crate::throttle`]).
+    pub throttles: crate::throttle::Hosts,
 }
 
 impl Shared {
@@ -159,6 +161,9 @@ pub(crate) struct ConnCtx {
     /// launched ([`crate::browser`]): where its requests go is their own `Host` (or
     /// `:authority`), never the tunnel's, and never the proxy itself.
     pub transparent: bool,
+    /// The connection's bandwidth when a throttle slows it ([`crate::throttle`]): shared by
+    /// everything that comes on it, its streams and the tunnel it asked for among them.
+    pub throttle: Arc<crate::throttle::Pair>,
 }
 
 /// Who opened a connection that did not come to one of the proxy's ports: a WireGuard
@@ -195,6 +200,7 @@ pub(crate) async fn serve_redirected<IO: Io>(io: IO, dst: SocketAddr, origin: Re
         peer: Some(origin.peer),
         asked: origin.asked,
         transparent: false,
+        throttle: Arc::default(),
     };
     crate::tls::after_connect(io, &dst.ip().to_string(), dst.port(), "wireguard", &ctx).await;
 }
@@ -320,6 +326,21 @@ impl ConnCtx {
             });
         }
         conn
+    }
+
+    /// What the throttle, when it is on and matches, makes of an exchange for `url` (the
+    /// client's), by `method`: on this connection's buckets, or the host's.
+    pub fn shaper(&self, method: &str, url: &str) -> Option<crate::throttle::Shaper> {
+        let rules = self.shared.rules();
+        let throttle = rules.throttle().filter(|throttle| throttle.for_request(method, url))?;
+        Some(crate::throttle::Shaper::new(throttle, &self.throttle, &self.shared.throttles, &host_of(url)))
+    }
+
+    /// The same for a tunnel to `port` of a host known by `names` (the site's name last,
+    /// when it has one), carrying `scheme` when that is known.
+    pub fn tunnel_shaper(&self, rules: &crate::rules::Active, names: &[&str], port: u16, scheme: Option<&str>) -> Option<crate::throttle::Shaper> {
+        let throttle = rules.throttle().filter(|throttle| throttle.for_tunnel(names, port, scheme))?;
+        Some(crate::throttle::Shaper::new(throttle, &self.throttle, &self.shared.throttles, names.last().copied().unwrap_or_default()))
     }
 
     /// The address the client chose for the host of `url`, when it chose one: requests for
@@ -481,6 +502,7 @@ pub(crate) fn spawn_listeners(http: TcpListener, socks: Option<TcpListener>, sha
                 peer: None,
                 asked: None,
                 transparent: false,
+                throttle: Arc::default(),
             };
             accept.tasks.spawn(async move {
                 let _place = place;
@@ -983,6 +1005,8 @@ where
     if crate::caserve::is_magic(&url) {
         return answer_magic(w, &head.method, &url, record, shared, ctx.peer.as_deref()).await;
     }
+    // The throttle, when one slows this request ([`crate::throttle`]).
+    let shaper = ctx.shaper(&head.method, &url);
     // The rules, before anything is said to the client or to a site.
     let mut ruled = match crate::rules::apply::request(shared, &mut record, &head.method, &url, &head.headers) {
         crate::rules::apply::Request::Untouched => None,
@@ -1117,6 +1141,16 @@ where
         }
         None => (None, None),
     };
+    // A throttled request body goes as fast as the throttle lets it, and no faster is it
+    // taken from the client: what waits is a piece, never the body.
+    let body = match &shaper {
+        Some(shaper) => {
+            record.rules(&["throttle".to_string()]);
+            record.note(&shaper.note);
+            body.map(|body| shaper.upload(body))
+        }
+        None => body,
+    };
     let connect_to = ctx.chosen_for(&url);
     let url_for_note = connect_to.map(|_| url.clone());
     let mut upload = Upload { body: reader, tx, pending: read_ahead, broken: false };
@@ -1124,6 +1158,8 @@ where
     if !upload.active() {
         record.request_sent();
     }
+    // The response head is not delivered before the throttle's latency has passed since now.
+    let hold_head = shaper.as_ref().filter(|shaper| !shaper.latency.is_zero()).map(|shaper| tokio::time::Instant::now() + shaper.latency);
     let send = shared.upstream.send(UpstreamRequest {
         method,
         url,
@@ -1257,6 +1293,24 @@ where
     let whole_response = whole.is_some();
     if let Some(whole) = whole {
         body = crate::upstream::body_from(whole);
+    }
+    // The throttle's latency: the client is watched while it passes.
+    if let Some(at) = hold_head {
+        let waiting = tokio::time::sleep_until(at);
+        tokio::pin!(waiting);
+        loop {
+            tokio::select! {
+                () = &mut waiting => break,
+                gone = upload.step(&mut record) => if gone {
+                    record.note("the client closed its connection while the throttle's latency held the response back; nothing of it had been delivered");
+                    let _ = record.finish(Outcome::Incomplete);
+                    return Next::Close;
+                },
+            }
+        }
+    }
+    if let Some(shaper) = &shaper {
+        body = shaper.download(body);
     }
     let (status, res_headers) = (answer.status, &answer.headers);
 
@@ -1648,6 +1702,9 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
     }
 
     crate::bridge::link(shared, bridged, &mut record);
+    // The throttle, when one slows this request ([`crate::throttle`]): on the buckets of the
+    // client's connection, which its streams share.
+    let shaper = ctx.shaper(&method, &url);
     // The rules, before anything is said to the client or to a site.
     let mut ruled = match crate::rules::apply::request(shared, &mut record, &method, &url, &req_headers) {
         crate::rules::apply::Request::Untouched => None,
@@ -1772,6 +1829,14 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
             (Some(tx), Some(channel_body(rx)))
         }
     };
+    let body = match &shaper {
+        Some(shaper) => {
+            record.rules(&["throttle".to_string()]);
+            record.note(&shaper.note);
+            body.map(|body| shaper.upload(body))
+        }
+        None => body,
+    };
     let mut upload = StreamUpload { recv, tx, pending: read_ahead, broken: false };
     let connect_to = ctx.chosen_for(&url);
     let url_for_note = connect_to.map(|_| url.clone());
@@ -1779,6 +1844,7 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
     if !upload.active() {
         record.request_sent();
     }
+    let hold_head = shaper.as_ref().filter(|shaper| !shaper.latency.is_zero()).map(|shaper| tokio::time::Instant::now() + shaper.latency);
     let upstream_request = UpstreamRequest {
         method,
         url,
@@ -1951,6 +2017,28 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
     let whole_response = whole.is_some();
     if let Some(whole) = whole {
         body = crate::upstream::body_from(whole);
+    }
+    // The throttle's latency: the client's stream is watched while it passes.
+    if let Some(at) = hold_head {
+        let waiting = tokio::time::sleep_until(at);
+        tokio::pin!(waiting);
+        let cut = loop {
+            tokio::select! {
+                () = &mut waiting => break false,
+                _ = upload.step(&mut record), if upload.active() => {}
+                why = out.cancelled() => {
+                    cut_off(&mut record, &why);
+                    break true;
+                }
+            }
+        };
+        if cut {
+            let _ = record.finish(Outcome::Incomplete);
+            return;
+        }
+    }
+    if let Some(shaper) = &shaper {
+        body = shaper.download(body);
     }
     if out.send_head(answer.status, for_stream_client(&answer.headers), false).is_err() {
         let _ = record.finish(Outcome::Incomplete);

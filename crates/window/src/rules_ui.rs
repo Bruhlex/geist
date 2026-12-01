@@ -16,7 +16,7 @@ use std::path::Path;
 use rune::TextEdit;
 use serde_json::{Value, json};
 use geist_core::rules::rewrite::{StepShape, Takes, step_shape};
-use geist_core::rules::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Match, Op, Rewrite, Step, Url, What, Where};
+use geist_core::rules::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Match, Op, Rewrite, Step, Throttle, ThrottlePreset, Url, What, Where};
 
 use crate::actions::{Done, ask};
 use crate::window::WinState;
@@ -121,6 +121,8 @@ pub enum Change {
     Add { kind: Kind, rule: Value },
     Replace { kind: Kind, at: usize, shown: Value, rule: Value },
     Switch { switch: Switch, on: bool },
+    /// The throttle in place of the one that was shown.
+    Throttle { shown: Value, to: Value },
 }
 
 /// Makes `change` to `rules` (the rule set as the proxy's `rules get` gives it). Nothing
@@ -172,8 +174,114 @@ pub fn apply(rules: &mut Value, change: &Change) -> Result<(), String> {
             }
             slot["on"] = (*on).into();
         }
+        Change::Throttle { shown, to } => {
+            if !rules.is_object() {
+                return Err("the proxy's answer holds no rule set".to_string());
+            }
+            if rules["throttle"] != *shown {
+                return Err("the throttle was changed from somewhere else meanwhile: nothing was set, and the bar now shows it as it is".to_string());
+            }
+            rules["throttle"] = to.clone();
+        }
     }
     Ok(())
+}
+
+// ── The throttle ────────────────────────────────────────────────────────────────────────────
+
+/// What the throttle's menu sets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThrottleChoice {
+    Off,
+    Preset(ThrottlePreset),
+}
+
+/// kbit/s of bytes per second, as Chrome DevTools shows them.
+fn kbps(bytes_per_second: f64) -> f64 {
+    bytes_per_second * 8.0 / 1000.0
+}
+
+/// A throttle's numbers in a few signs: `1440↓ 675↑ kbit/s · 562.5 ms`, `∞` for a direction
+/// that is not limited.
+fn throttle_numbers(speeds: &geist_core::throttle::Speeds, latency: bool) -> String {
+    let rate = |bytes: f64| if bytes > 0.0 { kbps(bytes).to_string() } else { "∞".to_string() };
+    let mut said = String::new();
+    if speeds.down > 0.0 || speeds.up > 0.0 {
+        said = format!("{}↓ {}↑ kbit/s", rate(speeds.down), rate(speeds.up));
+    }
+    if (latency || said.is_empty()) && speeds.latency_ms > 0.0 {
+        if !said.is_empty() {
+            said.push_str(" · ");
+        }
+        said.push_str(&format!("{} ms", speeds.latency_ms));
+    }
+    said
+}
+
+/// The throttle's numbers as the sheet of "Custom…" has them, being typed.
+pub struct ThrottleForm {
+    /// kbit/s; `0` for not limited.
+    pub down: TextEdit,
+    pub up: TextEdit,
+    /// Milliseconds.
+    pub latency: TextEdit,
+    /// Patterns, separated by spaces or commas; empty for every host.
+    pub only: TextEdit,
+    /// One bandwidth for every connection to a host together.
+    pub per_host: bool,
+    /// The throttle as the proxy had it when the sheet was opened: what is set over is that.
+    pub shown: Value,
+    pub error: String,
+    /// It is with the proxy, not answered yet.
+    pub saving: bool,
+}
+
+impl ThrottleForm {
+    /// The sheet on `shown`: its numbers, or what its preset sets when it has one (what the
+    /// numbers would have to be to be that).
+    pub fn of(shown: &Value) -> ThrottleForm {
+        let throttle: Throttle = serde_json::from_value(shown.clone()).unwrap_or_default();
+        let speeds = geist_core::throttle::speeds(&throttle);
+        let number = |value: f64| format!("{}", value.round() as u64);
+        ThrottleForm {
+            down: TextEdit::new(number(kbps(speeds.down))),
+            up: TextEdit::new(number(kbps(speeds.up))),
+            latency: TextEdit::new(number(speeds.latency_ms)),
+            only: TextEdit::new(throttle.r#match.iter().map(Match::describe).collect::<Vec<_>>().join(" ")),
+            per_host: throttle.per_host,
+            shown: shown.clone(),
+            error: String::new(),
+            saving: false,
+        }
+    }
+
+    /// The throttle the sheet says, switched on with numbers of its own; or what is not a
+    /// number, or not a pattern.
+    pub fn to_json(&self) -> Result<Value, String> {
+        let number = |edit: &TextEdit, what: &str, unit: &str| {
+            let text = edit.text.trim();
+            if text.is_empty() {
+                return Ok(0);
+            }
+            text.parse::<u64>().map_err(|_| format!("{what}: {text:?} is not a whole number of {unit}"))
+        };
+        let down_kbps = number(&self.down, "Down", "kbit/s (0 for not limited)")?;
+        let up_kbps = number(&self.up, "Up", "kbit/s (0 for not limited)")?;
+        let latency_ms = number(&self.latency, "Latency", "milliseconds")?;
+        let r#match = self.only.text.split([' ', ',', '\n', '\t']).filter(|pattern| !pattern.trim().is_empty()).map(Match::from_pattern).collect::<Result<Vec<_>, _>>()?;
+        let throttle = Throttle { on: true, preset: None, down_kbps, up_kbps, latency_ms, r#match, per_host: self.per_host };
+        serde_json::to_value(throttle).map_err(|e| e.to_string())
+    }
+
+    fn edit(&mut self, slot: Slot) -> Option<&mut TextEdit> {
+        match slot {
+            Slot::ThrottleDown => Some(&mut self.down),
+            Slot::ThrottleUp => Some(&mut self.up),
+            Slot::ThrottleLatency => Some(&mut self.latency),
+            Slot::ThrottleOnly => Some(&mut self.only),
+            _ => None,
+        }
+    }
 }
 
 /// The `match` of a rule on one line, as the command line takes it.
@@ -457,6 +565,10 @@ pub enum Slot {
     StepName(usize),
     StepFind(usize),
     StepValue(usize),
+    ThrottleDown,
+    ThrottleUp,
+    ThrottleLatency,
+    ThrottleOnly,
 }
 
 /// One rule, being made or changed. It is a rule of the list only once the proxy has taken
@@ -600,6 +712,7 @@ impl RuleForm {
             Slot::StepName(at) => &mut self.steps.get_mut(at)?.name,
             Slot::StepFind(at) => &mut self.steps.get_mut(at)?.find,
             Slot::StepValue(at) => &mut self.steps.get_mut(at)?.value,
+            Slot::ThrottleDown | Slot::ThrottleUp | Slot::ThrottleLatency | Slot::ThrottleOnly => return None,
         })
     }
 
@@ -690,11 +803,25 @@ pub struct RulesUi {
     /// When the proxy was last asked.
     pub(crate) read_at: f64,
     scratch: TextEdit,
+    /// The throttle's menu is open, over the bar.
+    pub throttle_menu: bool,
+    /// The sheet of the throttle's own numbers ("Custom…"), when it is open.
+    pub throttle_form: Option<ThrottleForm>,
 }
 
 impl Default for RulesUi {
     fn default() -> Self {
-        RulesUi { known: None, panel: None, error: String::new(), busy: false, reading: false, read_at: f64::MIN, scratch: TextEdit::new("") }
+        RulesUi {
+            known: None,
+            panel: None,
+            error: String::new(),
+            busy: false,
+            reading: false,
+            read_at: f64::MIN,
+            scratch: TextEdit::new(""),
+            throttle_menu: false,
+            throttle_form: None,
+        }
     }
 }
 
@@ -730,11 +857,44 @@ impl RulesUi {
         self.count(Kind::Breakpoints).is_some_and(|(on, _)| on > 0)
     }
 
+    /// The throttle as the proxy reported it. `None` while it has not said.
+    pub fn throttle(&self) -> Option<Throttle> {
+        let known = self.known.as_ref()?;
+        Some(serde_json::from_value(known["throttle"].clone()).unwrap_or_default())
+    }
+
+    /// What the bar says of the throttle: `Throttle off`, `Throttle: Slow 4G`,
+    /// `Throttle: 1600↓ 750↑ kbit/s`; `Throttle` while nothing is known.
+    pub fn throttle_label(&self) -> String {
+        match self.throttle() {
+            None => "Throttle".to_string(),
+            Some(throttle) if !throttle.on => "Throttle off".to_string(),
+            Some(Throttle { preset: Some(preset), .. }) => format!("Throttle: {}", preset.title()),
+            Some(throttle) => format!("Throttle: {}", throttle_numbers(&geist_core::throttle::speeds(&throttle), false)),
+        }
+    }
+
+    /// The lines of the throttle's menu: what each is called, what it sets, and whether it
+    /// is what is on.
+    pub fn throttle_items(&self) -> Vec<(String, String, bool)> {
+        let throttle = self.throttle().unwrap_or_default();
+        let mut items = vec![("Off".to_string(), String::new(), !throttle.on)];
+        for preset in ThrottlePreset::ALL {
+            items.push((preset.title().to_string(), throttle_numbers(&geist_core::throttle::preset(preset), true), throttle.on && throttle.preset == Some(preset)));
+        }
+        let own = Throttle { preset: None, ..throttle.clone() };
+        items.push(("Custom…".to_string(), throttle_numbers(&geist_core::throttle::speeds(&own), true), throttle.on && throttle.preset.is_none()));
+        items
+    }
+
     /// What the rule of this id is, on one line, as the rules are now: the rule that
     /// touched a recorded exchange may have been another one then.
     pub fn describe_id(&self, id: &str) -> Option<String> {
         if let Some(switch) = Switch::ALL.into_iter().find(|switch| switch.name() == id) {
             return Some(switch.title().to_string());
+        }
+        if id == "throttle" {
+            return Some(self.throttle_label());
         }
         let (kind, at) = Kind::of_id(id)?;
         self.list(kind).get(at).map(|rule| describe(kind, rule))
@@ -744,6 +904,7 @@ impl RulesUi {
     pub fn descriptions(&self) -> Vec<(String, String)> {
         let mut all: Vec<(String, String)> = Kind::ALL.into_iter().flat_map(|kind| self.list(kind).iter().enumerate().map(move |(at, rule)| (format!("{}#{at}", kind.list()), describe(kind, rule)))).collect();
         all.extend(Switch::ALL.into_iter().map(|switch| (switch.name().to_string(), switch.title().to_string())));
+        all.push(("throttle".to_string(), self.throttle_label()));
         all
     }
 
@@ -757,6 +918,12 @@ impl RulesUi {
 
     /// The field a handler asked for; a scratch field when its rule is not open any more.
     pub fn edit(&mut self, slot: Slot) -> &mut TextEdit {
+        if matches!(slot, Slot::ThrottleDown | Slot::ThrottleUp | Slot::ThrottleLatency | Slot::ThrottleOnly) {
+            return match self.throttle_form.as_mut().and_then(|form| form.edit(slot)) {
+                Some(edit) => edit,
+                None => &mut self.scratch,
+            };
+        }
         match self.panel.as_mut().and_then(|panel| panel.form.as_mut()).and_then(|form| form.edit(slot)) {
             Some(edit) => edit,
             None => &mut self.scratch,
@@ -827,6 +994,15 @@ impl WinState {
     /// its place is not the one it was opened on) then stands on the rule as it now is:
     /// what was typed stays, and Save again puts it in that rule's place.
     fn rules_refused(&mut self, why: String) {
+        // The throttle's sheet, when it is what was being saved.
+        if let Some(form) = self.rules.throttle_form.as_mut().filter(|form| form.saving) {
+            (form.error, form.saving) = (why, false);
+            if let Some(known) = &self.rules.known {
+                // Saved again, it goes over the throttle as it now is.
+                form.shown = known["throttle"].clone();
+            }
+            return;
+        }
         let known = self.rules.known.clone();
         match &mut self.rules.panel {
             Some(Panel { kind, form: Some(form) }) => {
@@ -887,6 +1063,10 @@ impl WinState {
             None => {
                 self.rules.error.clear();
                 self.status.error.clear();
+                // The throttle that was being saved is in force now.
+                if self.rules.throttle_form.as_ref().is_some_and(|form| form.saving) {
+                    self.rules.throttle_form = None;
+                }
                 // The rule that was being saved is a rule of the list now.
                 if let Some(panel) = &mut self.rules.panel
                     && panel.form.as_ref().is_some_and(|form| form.saving)
@@ -1011,6 +1191,81 @@ impl WinState {
             form.error.clear();
         }
         self.change_rules(wanted);
+    }
+
+    /// The bar's "Throttle": its menu, open or closed; the rules read afresh for it.
+    pub fn open_throttle_menu(&mut self) {
+        self.menu = false;
+        self.context = None;
+        self.rules.throttle_menu = !self.rules.throttle_menu;
+        if self.rules.throttle_menu {
+            self.read_rules();
+        }
+    }
+
+    /// A line of the throttle's menu: off, or a preset (the throttle's own numbers and what
+    /// it is for are kept). One `rules set`, of the throttle alone.
+    pub fn choose_throttle(&mut self, choice: ThrottleChoice) {
+        self.rules.throttle_menu = false;
+        let Some(known) = &self.rules.known else {
+            match self.proxy() {
+                None => self.status.error = "no proxy is running here: there is nobody to set rules".into(),
+                Some(_) => self.read_rules(),
+            }
+            return;
+        };
+        let shown = known["throttle"].clone();
+        let mut to = if shown.is_object() { shown.clone() } else { serde_json::to_value(Throttle::default()).unwrap_or_default() };
+        match choice {
+            ThrottleChoice::Off => to["on"] = json!(false),
+            ThrottleChoice::Preset(preset) => {
+                to["on"] = json!(true);
+                to["preset"] = json!(preset.name());
+            }
+        }
+        self.change_rules(Change::Throttle { shown, to });
+    }
+
+    /// "Custom…": the sheet of the throttle's own numbers.
+    pub fn edit_throttle(&mut self) {
+        self.rules.throttle_menu = false;
+        match &self.rules.known {
+            Some(known) => self.rules.throttle_form = Some(ThrottleForm::of(&known["throttle"])),
+            None if self.proxy().is_none() => self.status.error = "no proxy is running here: there is nobody to set rules".into(),
+            None => self.read_rules(),
+        }
+    }
+
+    /// The sheet's "Save": the throttle, switched on with its numbers, to the proxy. The
+    /// sheet closes when the proxy has taken it, and says the proxy's reason when not.
+    pub fn save_throttle(&mut self) {
+        let busy = self.rules.busy;
+        let asks = self.proxy().is_some() && !busy;
+        let Some(form) = self.rules.throttle_form.as_mut() else { return };
+        if form.saving {
+            return;
+        }
+        if busy {
+            form.error = "Another change is still with the proxy: Save again once it has answered.".to_string();
+            return;
+        }
+        let to = match form.to_json() {
+            Ok(to) => to,
+            Err(why) => {
+                form.error = why;
+                return;
+            }
+        };
+        if asks {
+            form.saving = true;
+            form.error.clear();
+        }
+        let shown = form.shown.clone();
+        self.change_rules(Change::Throttle { shown, to });
+    }
+
+    pub fn cancel_throttle(&mut self) {
+        self.rules.throttle_form = None;
     }
 
     /// From a row's menu: the editor of a new rule, filled in from exchange `seq`. Nothing
