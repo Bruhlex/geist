@@ -9,7 +9,8 @@
 //!  "breakpoints":  [{"on":true,"match":M,"request":true,"response":false}],
 //!  "no_caching":   {"on":false,"match":[M]},
 //!  "block_cookies":{"on":false,"match":[M]},
-//!  "throttle":     {"on":false,"preset":null|"fast-4g"|"slow-4g"|"3g","down_kbps":0,"up_kbps":0,"latency_ms":0,"match":[M],"per_host":false}}
+//!  "throttle":     {"on":false,"preset":null|"fast-4g"|"slow-4g"|"3g","down_kbps":0,"up_kbps":0,"latency_ms":0,"match":[M],"per_host":false},
+//!  "dns":          [{"on":true,"host":"*.shop.example","to":"127.0.0.1"|"other.host.example"}]}
 //! ```
 //!
 //! `M` is a [`Match`]; `S` a [`Step`]. A list that is left out is empty, `on` left out is
@@ -253,6 +254,18 @@ pub struct Throttle {
     pub per_host: bool,
 }
 
+/// One rule of `dns`: the names `host` matches (`*` any run of characters, `?` exactly one,
+/// as in a match's host) resolve to `to` — an address, or another name, resolved in its
+/// place — wherever the proxy looks a name up ([`crate::spoof`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dns {
+    #[serde(default = "yes")]
+    pub on: bool,
+    pub host: String,
+    pub to: String,
+}
+
 /// The rule set, as the file has it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Rules {
@@ -265,6 +278,7 @@ pub struct Rules {
     pub no_caching: Toggle,
     pub block_cookies: Toggle,
     pub throttle: Throttle,
+    pub dns: Vec<Dns>,
 }
 
 impl Default for Rules {
@@ -280,6 +294,7 @@ impl Default for Rules {
             no_caching: Toggle::default(),
             block_cookies: Toggle::default(),
             throttle: Throttle::default(),
+            dns: Vec::new(),
         }
     }
 }
@@ -291,7 +306,7 @@ impl<'de> Deserialize<'de> for Rules {
 }
 
 /// The fields of the file, in its order.
-const FIELDS: [&str; 9] = ["version", "block", "map_local", "map_remote", "rewrite", "breakpoints", "no_caching", "block_cookies", "throttle"];
+const FIELDS: [&str; 10] = ["version", "block", "map_local", "map_remote", "rewrite", "breakpoints", "no_caching", "block_cookies", "throttle", "dns"];
 
 fn invalid(why: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
@@ -329,6 +344,7 @@ impl Rules {
                 None | Some(Value::Null) => Throttle::default(),
                 Some(value) => Throttle::deserialize(value).map_err(|e| format!("throttle: {e}"))?,
             },
+            dns: list(object, "dns")?,
         })
     }
 
@@ -373,11 +389,12 @@ impl Rules {
 
     /// How many rules are switched on, the switches (and the throttle) counted as one each.
     pub fn switched_on(&self) -> usize {
-        self.changing_requests() + usize::from(self.throttle.on)
+        self.changing_requests() + usize::from(self.throttle.on) + self.dns.iter().filter(|r| r.on).count()
     }
 
     /// How many of the rules that are switched on change, answer or hold requests and
-    /// responses: all but the throttle, which changes how fast bytes pass and nothing else.
+    /// responses: all but the throttle, which changes how fast bytes pass, and the `dns`
+    /// rules, which change where names lead.
     pub(crate) fn changing_requests(&self) -> usize {
         self.block.iter().filter(|r| r.on).count()
             + self.map_local.iter().filter(|r| r.on).count()
@@ -431,6 +448,7 @@ mod tests {
             no_caching: Toggle { on: true, r#match: vec![host("*.example")] },
             block_cookies: Toggle { on: false, r#match: Vec::new() },
             throttle: Throttle { on: true, preset: Some(ThrottlePreset::Slow4g), down_kbps: 1600, up_kbps: 750, latency_ms: 150, r#match: vec![host("*.cdn.example")], per_host: true },
+            dns: vec![Dns { on: true, host: "*.shop.example".into(), to: "127.0.0.1".into() }, Dns { on: false, host: "api.example".into(), to: "other.example".into() }],
         }
     }
 
@@ -529,6 +547,51 @@ mod tests {
         assert!(slow.starts_with("throttle: ") && slow.contains("latency_ms"), "{slow}");
         let pattern = invalid(json!({"version": 1, "throttle": {"on": true, "match": [{"host": "a.test"}, {"host": "a.test/x"}]}}));
         assert!(pattern.starts_with("throttle: match 1: "), "{pattern}");
+    }
+
+    #[test]
+    fn a_dns_rule_reads_writes_and_is_checked_by_its_id() {
+        // The format as the plan fixes it.
+        let fixed = json!({"version": 1, "dns": [
+            {"on": true, "host": "*.shop.example", "to": "127.0.0.1"},
+            {"on": false, "host": "api.example", "to": "10.0.0.5"},
+            {"host": "cdn.example", "to": "other.host.example"},
+            {"host": "v6.example", "to": "::1"}]});
+        let read = Rules::from_json(&fixed).unwrap();
+        read.validate().unwrap();
+        assert_eq!(read.dns[0], Dns { on: true, host: "*.shop.example".into(), to: "127.0.0.1".into() });
+        // `on` left out is true, as for every list.
+        assert!(read.dns[2].on);
+        assert_eq!(read.to_json()["dns"][1], json!({"on": false, "host": "api.example", "to": "10.0.0.5"}));
+        assert_eq!(Rules::from_json(&read.to_json()).unwrap(), read);
+        assert_eq!(read.switched_on(), 3);
+        assert!(Rules::from_json(&json!({"version": 1})).unwrap().dns.is_empty());
+
+        // What is not a rule of the list is refused by its id.
+        let refused = |value: Value| Rules::from_json(&value).expect_err(&format!("{value} was taken"));
+        let typo = refused(json!({"version": 1, "dns": [{"host": "a.example", "to": "1.2.3.4"}, {"host": "b.example", "ip": "1.2.3.4"}]}));
+        assert!(typo.starts_with("dns#1: ") && typo.contains("ip"), "{typo}");
+        assert!(refused(json!({"version": 1, "dns": [{"host": "a.example"}]})).starts_with("dns#0: "));
+        // What cannot work is refused when the rules are set, switched on or not.
+        let invalid = |value: Value| Rules::from_json(&value).unwrap().validate().expect_err(&format!("{value} is valid"));
+        for (host, to, why) in [
+            ("", "1.2.3.4", "empty"),
+            ("a.example:443", "1.2.3.4", "port"),
+            ("https://a.example", "1.2.3.4", "name"),
+            ("a.example/x", "1.2.3.4", "name"),
+            ("1.2.3.4", "5.6.7.8", "address"),
+            ("[::1]", "5.6.7.8", "address"),
+            ("a.example", "", "empty"),
+            ("a.example", "*.example", "wildcard"),
+            ("a.example", "b.example:8080", "port"),
+            ("a.example", "http://b.example", "name"),
+            ("a.example", "b example", "name"),
+        ] {
+            let said = invalid(json!({"version": 1, "dns": [{"host": "fine.example", "to": "1.2.3.4"}, {"on": false, "host": host, "to": to}]}));
+            assert!(said.starts_with("dns#1: ") && said.contains(why), "{host} → {to}: {said}");
+        }
+        // An address in brackets is an address.
+        Rules::from_json(&json!({"version": 1, "dns": [{"host": "a.example", "to": "[::1]"}]})).unwrap().validate().unwrap();
     }
 
     #[test]

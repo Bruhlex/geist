@@ -23,6 +23,7 @@ pub mod replay;
 pub mod rules;
 pub mod session;
 mod socks5;
+pub mod spoof;
 pub mod sysproxy;
 pub mod throttle;
 mod tls;
@@ -339,6 +340,8 @@ impl Proxy {
             }
         };
 
+        // The `dns` rules, for every path that resolves a name.
+        upstream.resolver().set(active.dns().to_vec());
         let alpn = upstream.alpn();
         let holds = rules::Holds::new(session.clone(), cfg.breakpoint_timeout.unwrap_or(rules::BREAKPOINT_TIMEOUT));
         let shared = Arc::new(Shared {

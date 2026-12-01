@@ -1860,3 +1860,64 @@ async fn wireguard_is_switched_on_and_off_on_a_running_proxy() {
     tokio::time::timeout(LONG, proxy.running.take().unwrap().stop()).await.expect("the stop waited");
     drop(UdpSocket::bind(addr).await.expect("the port is still taken after the proxy stopped"));
 }
+
+/// The `dns` rules (stage 7): a device that asks the proxy's DNS for a spoofed name is told
+/// what the rule says — the address, or the addresses of the name it leads to — and the
+/// system's resolver is not asked for the spoofed name. What the device then connects to is
+/// held to the local-target rule like any address.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dns_answers_a_spoofed_name_with_what_the_rule_says() {
+    let plain = common::origin_raw_h1();
+    let tunnel = Tunnel::start(|_| {}).await;
+    let rules = geist_core::rules::Rules::from_json(&serde_json::json!({"version": 1, "dns": [
+        {"host": "*.spoofed.test", "to": "127.0.0.1"},
+        {"host": "alias.test", "to": "localhost"},
+        {"host": "v6.test", "to": "::1"},
+        {"on": false, "host": "off.test", "to": "127.0.0.1"}]}))
+    .unwrap();
+    tunnel.proxy.running().set_rules(rules).unwrap();
+    let asked_for = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let names = asked_for.clone();
+    tunnel.stack().set_resolver(Arc::new(move |name: &str| {
+        names.lock().unwrap().push(name.to_string());
+        if name == "localhost" { Lookup::Found(vec![Ipv4Addr::LOCALHOST]) } else { Lookup::NoSuchName }
+    }));
+    let phone = tunnel.phone().await;
+
+    // The address of the rule, without the system's resolver being asked.
+    let answer = ask(&phone, 5301, "www.spoofed.test", A).await;
+    assert_eq!((answer.rcode, &answer.addresses[..]), (0, &[Ipv4Addr::LOCALHOST][..]), "{answer:?}");
+    // A name that leads to a name: that name's addresses, asked of the resolver.
+    let answer = ask(&phone, 5302, "alias.test", A).await;
+    assert_eq!((answer.rcode, &answer.addresses[..]), (0, &[Ipv4Addr::LOCALHOST][..]), "{answer:?}");
+    // An IPv6 address is no A record (IPv6 is not routed in the tunnel); AAAA is nothing.
+    assert_eq!(ask(&phone, 5303, "v6.test", A).await.addresses, Vec::<Ipv4Addr>::new());
+    assert_eq!(ask(&phone, 5304, "www.spoofed.test", AAAA).await.addresses, Vec::<Ipv4Addr>::new());
+    // A rule that is off spoofs nothing: the resolver is asked, and knows no such name.
+    assert_eq!(ask(&phone, 5305, "off.test", A).await.rcode, 3);
+    assert_eq!(*asked_for.lock().unwrap(), ["localhost", "off.test"]);
+
+    // The device goes where it was told (asked again: it asks before every connection, and
+    // the last name it was told an address for is the connection's), and the exchange is
+    // the name's and says why.
+    assert_eq!(ask(&phone, 5307, "www.spoofed.test", A).await.addresses, [Ipv4Addr::LOCALHOST]);
+    let res = http_get(phone.connect(plain.addr).await, &format!("www.spoofed.test:{}", plain.addr.port()), "/spoofed").await;
+    assert_eq!(res.status, 200);
+    let entries = tunnel.proxy.entries(1).await;
+    let raw = tunnel.proxy.reader().raw(entries[0].seq).unwrap();
+    assert_eq!(raw.url, format!("http://www.spoofed.test:{}/spoofed", plain.addr.port()));
+    assert!(raw.rules.contains(&"dns#0".to_string()) && raw.notes.iter().any(|n| n.starts_with("dns#0: ") && n.contains("the proxy's DNS answered")), "{raw:#?}");
+
+    // Without --allow-local-targets a device is not taken to this machine's services, be
+    // the address the system's or a rule's.
+    let guarded = Tunnel::start(|cfg| cfg.local_targets = LocalTargets::FromLoopbackOnly).await;
+    guarded.proxy.running().set_rules(geist_core::rules::Rules::from_json(&serde_json::json!({"version": 1, "dns": [{"host": "*.spoofed.test", "to": "127.0.0.1"}]})).unwrap()).unwrap();
+    let phone = guarded.phone().await;
+    assert_eq!(ask(&phone, 5306, "www.spoofed.test", A).await.addresses, [Ipv4Addr::LOCALHOST]);
+    let mut stream = phone.connect(plain.addr).await;
+    stream.write_all(format!("GET /guarded HTTP/1.1\r\nHost: www.spoofed.test:{}\r\n\r\n", plain.addr.port()).as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(LONG, stream.read_to_end(&mut answer)).await;
+    assert!(!String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&answer));
+    assert_eq!(plain.seen().len(), 1, "the site was reached from a device that may not go there");
+}

@@ -237,6 +237,11 @@ impl TlsOrigin {
 /// A server configuration with a certificate for `localhost` and `127.0.0.1` from a new
 /// test CA, and that CA's certificate.
 pub fn test_server_config(alpn: &[&str]) -> (ServerConfig, String) {
+    test_server_config_for(alpn, &["localhost", "127.0.0.1"])
+}
+
+/// [`test_server_config`] with a certificate for `names` (wildcards may be among them).
+pub fn test_server_config_for(alpn: &[&str], names: &[&str]) -> (ServerConfig, String) {
     let ca_key = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::default();
     // A name of its own for each: two roots of one name and different keys cannot be told
@@ -249,7 +254,7 @@ pub fn test_server_config(alpn: &[&str]) -> (ServerConfig, String) {
     let issuer = Issuer::new(ca, ca_key);
 
     let leaf_key = KeyPair::generate().unwrap();
-    let leaf = CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+    let leaf = CertificateParams::new(names.iter().map(|name| name.to_string()).collect::<Vec<_>>()).unwrap();
     let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
 
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
@@ -270,6 +275,12 @@ pub fn origin_tls(alpn: &[&str]) -> TlsOrigin {
     origin_tls_on(listen(), alpn)
 }
 
+/// A TLS origin on 127.0.0.1 whose certificate is for `names` (and nothing else): a site
+/// that is reached by a name a test makes up, which only a DNS rule resolves.
+pub fn origin_tls_for(alpn: &[&str], names: &[&str]) -> TlsOrigin {
+    origin_tls_with(listen(), test_server_config_for(alpn, names))
+}
+
 /// Two TLS origins on one port number: the first on `127.0.0.1`, the second on `[::1]`.
 /// Both loopback; which of them a request reached tells which address was connected to.
 pub fn origin_tls_pair(alpn: &[&str]) -> (TlsOrigin, TlsOrigin) {
@@ -284,7 +295,10 @@ pub fn origin_tls_pair(alpn: &[&str]) -> (TlsOrigin, TlsOrigin) {
 }
 
 fn origin_tls_on((listener, addr): (TcpListener, SocketAddr), alpn: &[&str]) -> TlsOrigin {
-    let (config, root_pem) = test_server_config(alpn);
+    origin_tls_with((listener, addr), test_server_config(alpn))
+}
+
+fn origin_tls_with((listener, addr): (TcpListener, SocketAddr), (config, root_pem): (ServerConfig, String)) -> TlsOrigin {
     let acceptor = TlsAcceptor::from(Arc::new(config));
 
     let shared = Shared::new();

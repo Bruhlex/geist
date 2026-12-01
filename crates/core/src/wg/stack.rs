@@ -128,7 +128,8 @@ impl Stack {
         let net = Net::new(u64::from_le_bytes(seed));
         let monitor = endpoint.monitor();
         let (stop, stopping) = watch::channel(false);
-        let dns = Dns::new();
+        // The proxy's `dns` rules answer before the resolver is asked.
+        let dns = Dns::with_spoofs(shared.upstream.resolver().clone());
         let task = tokio::spawn(run(endpoint, net.clone(), dns.clone(), shared, stopping));
         Stack { net, dns, host, monitor, stop, task: Mutex::new(Some(task)) }
     }

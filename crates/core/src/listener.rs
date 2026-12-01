@@ -123,6 +123,7 @@ impl Shared {
         let active = crate::rules::Active::compile(rules)?;
         let _one_at_a_time = self.rules_setting.lock().unwrap_or_else(|e| e.into_inner());
         active.rules().save(&self.rules_file).map_err(|e| format!("the rules were not set: the rule file could not be written ({e}); the rules in force are the ones from before"))?;
+        self.upstream.resolver().set(active.dns().to_vec());
         *self.rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(active);
         Ok(())
     }
@@ -551,8 +552,9 @@ pub(crate) async fn is_the_proxy(shared: &Shared, host: &str, port: u16) -> bool
     if crate::tls::is_localhost_name(host) {
         return true;
     }
-    match tokio::time::timeout(shared.connect_timeout, tokio::net::lookup_host((host, port))).await {
-        Ok(Ok(found)) => found.into_iter().any(|addr| crate::tls::is_local_target(addr.ip())),
+    // As every path resolves it: a name a `dns` rule sends here is the proxy too.
+    match tokio::time::timeout(shared.connect_timeout, shared.upstream.resolver().lookup(host, port)).await {
+        Ok(Ok(found)) => found.addrs.into_iter().any(|addr| crate::tls::is_local_target(addr.ip())),
         _ => false,
     }
 }
@@ -861,6 +863,15 @@ pub(crate) fn note_request_trailers(record: &mut ExchangeWriter, trailers: Vec<H
     record.request_trailers(trailers);
 }
 
+/// Puts on an exchange's record which `dns` rule resolves the host of `url`, when one does
+/// ([`crate::upstream::Upstream::spoof_note`]).
+pub(crate) fn note_spoof(shared: &Shared, record: &mut ExchangeWriter, url: &str, connect_to: Option<SocketAddr>) {
+    if let Some((id, note)) = shared.upstream.spoof_note(url, connect_to) {
+        record.rules(&id.into_iter().collect::<Vec<_>>());
+        record.note(&note);
+    }
+}
+
 /// The fields a response ended with, taken out of the slot the upstream client filled.
 pub(crate) fn take_trailers(slot: &crate::upstream::Trailers) -> Vec<Header> {
     slot.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()
@@ -1152,6 +1163,7 @@ where
         None => body,
     };
     let connect_to = ctx.chosen_for(&url);
+    note_spoof(shared, &mut record, &url, connect_to);
     let url_for_note = connect_to.map(|_| url.clone());
     let mut upload = Upload { body: reader, tx, pending: read_ahead, broken: false };
     record.upstream_called();
@@ -1839,6 +1851,7 @@ pub(crate) async fn serve_stream<B: StreamBody, O: StreamOut>(request: StreamReq
     };
     let mut upload = StreamUpload { recv, tx, pending: read_ahead, broken: false };
     let connect_to = ctx.chosen_for(&url);
+    note_spoof(shared, &mut record, &url, connect_to);
     let url_for_note = connect_to.map(|_| url.clone());
     record.upstream_called();
     if !upload.active() {

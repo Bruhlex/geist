@@ -639,6 +639,7 @@ async fn exchange(shared: &Shared, prepared: &Prepared, mut record: ExchangeWrit
             record.note("the rules sent this request to an http:// URL: without TLS the site was asked in HTTP/1.1, which is all the upstream client speaks there");
         }
     }
+    crate::listener::note_spoof(shared, &mut record, &url, None);
     let request = UpstreamRequest {
         method,
         url,

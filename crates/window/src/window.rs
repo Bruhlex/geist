@@ -1563,6 +1563,12 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         None => String::new(),
     };
     let devices = menu_item(ui, "Devices…", &devices, true).key("menu-devices").on_press(|s: &mut WinState| s.open_devices());
+    // DNS spoofing: a list of rules like the bar's, that changes where names lead.
+    let dns = match s.rules.count(crate::rules_ui::Kind::Dns) {
+        Some((on, _)) if on > 0 => format!("{on} on"),
+        _ => String::new(),
+    };
+    let dns = menu_item(ui, "DNS…", &dns, true).key("menu-dns").on_press(|s: &mut WinState| s.open_dns());
     let browser = menu_item(ui, "Open a browser through the proxy…", if s.browser.started { "running" } else { "HTTP/3" }, true).key("menu-browser").on_press(|s: &mut WinState| s.open_browser());
     let reopen = menu_item(ui, "Reopen closed draft", "⇧⌘T", !s.compose.closed.is_empty()).on_press(|s: &mut WinState| {
         s.menu = false;
@@ -1595,6 +1601,7 @@ fn menu(s: &WinState, ui: &Rc<Ui>) -> El {
         .child(certificate)
         .child(extension)
         .child(devices)
+        .child(dns)
         .child(browser)
         .child(rule())
         .child(placement)

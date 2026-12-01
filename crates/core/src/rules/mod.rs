@@ -15,6 +15,8 @@
 //! what is held is the request as it would leave, the response as it would be delivered.
 //! The throttle ([`file::Throttle`], [`crate::throttle`]) changes no request and no response:
 //! it slows the bytes of what it matches, and is asked by itself ([`Active::throttle`]).
+//! Nor do the `dns` rules ([`file::Dns`]): they change where a name leads, for every path
+//! that resolves one ([`crate::spoof`], [`Active::dns`]).
 //!
 //! **What a rule is matched against** is the request as the client asked for it: its
 //! method and its URL ([`Outgoing::asked_url`]), on the request side and on the response
@@ -42,7 +44,7 @@ pub mod map;
 pub mod matcher;
 pub mod rewrite;
 
-pub use file::{Block, BlockAction, Breakpoint, MAX_KBPS, MAX_LATENCY_MS, MapLocal, MapRemote, Op, REGEX_SIZE_LIMIT, Rewrite, Rules, Step, Throttle, ThrottlePreset, Toggle, What, Where};
+pub use file::{Block, BlockAction, Breakpoint, Dns, MAX_KBPS, MAX_LATENCY_MS, MapLocal, MapRemote, Op, REGEX_SIZE_LIMIT, Rewrite, Rules, Step, Throttle, ThrottlePreset, Toggle, What, Where};
 pub use hold::{BREAKPOINT_TIMEOUT, Decision, Edit, Held, HeldHead, Holding, Holds, MAX_HELD, Phase};
 pub use matcher::{Match, Matcher, Url};
 
@@ -227,6 +229,8 @@ pub struct Active {
     hosts: Vec<(String, Matcher)>,
     /// The throttle, when it is on.
     throttle: Option<CompiledThrottle>,
+    /// The `dns` rules that are on ([`crate::spoof`]).
+    dns: Vec<crate::spoof::Spoof>,
 }
 
 impl Default for Active {
@@ -242,6 +246,7 @@ impl Default for Active {
             block_cookies: None,
             hosts: Vec::new(),
             throttle: None,
+            dns: Vec::new(),
         }
     }
 }
@@ -479,6 +484,14 @@ impl Active {
         active.no_caching = no_caching;
         active.block_cookies = block_cookies;
         active.throttle = compile_throttle(&rules.throttle)?;
+        for (i, rule) in rules.dns.iter().enumerate() {
+            let id = format!("dns#{i}");
+            let host = crate::spoof::check_host(&rule.host).map_err(|e| format!("{id}: {e}"))?;
+            let to = crate::spoof::check_to(&rule.to).map_err(|e| format!("{id}: {e}"))?;
+            if rule.on {
+                active.dns.push(crate::spoof::Spoof { id, host, to });
+            }
+        }
         // Only a rule that names a host says anything about a tunnel to one.
         active.hosts.retain(|(_, matcher)| matcher.has_host());
         active.rules = rules;
@@ -500,6 +513,11 @@ impl Active {
     /// The throttle, when it is on.
     pub fn throttle(&self) -> Option<&CompiledThrottle> {
         self.throttle.as_ref()
+    }
+
+    /// The `dns` rules that are on, in the order of the file.
+    pub fn dns(&self) -> &[crate::spoof::Spoof] {
+        &self.dns
     }
 
     /// The rewrite rules that are on.

@@ -295,13 +295,14 @@ impl AlpnCache {
     /// A probe that fails is not remembered: the next connection asks again.
     ///
     /// `at` is where to connect: `host` itself, or the address a client chose for it.
-    pub async fn get(&self, host: &str, at: &str, port: u16, via: Option<&str>, allow_local: bool, timeout: Duration) -> io::Result<Vec<String>> {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get(&self, resolver: &crate::spoof::Resolver, host: &str, at: &str, port: u16, via: Option<&str>, allow_local: bool, timeout: Duration) -> io::Result<Vec<String>> {
         let cell = {
             let mut sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
             sites.entry(AlpnCache::site(host, at, port)).or_default().clone()
         };
         cell.get_or_try_init(|| async {
-            tokio::time::timeout(timeout, probe_alpn(host, at, port, via, allow_local))
+            tokio::time::timeout(timeout, probe_alpn(resolver, host, at, port, via, allow_local))
                 .await
                 .map_err(|_| other("the ALPN probe timed out"))?
         })
@@ -400,14 +401,16 @@ fn parse_via(url: &str) -> io::Result<Via> {
 /// configured (`CONNECT` for an http proxy, SOCKS5 with the name left to the proxy to
 /// resolve otherwise).
 ///
-/// Without `allow_local` a target on a loopback, link-local or unspecified address is
-/// refused: judged after resolution, and by all the addresses a name has (a name that
-/// answers with a public and a local address is refused, not tried). Through an upstream
-/// proxy the name is resolved there; then only what can be told from the text is refused.
-pub(crate) async fn dial(host: &str, port: u16, via: Option<&str>, allow_local: bool) -> io::Result<TcpStream> {
+/// Directly, the name is resolved by `resolver`: the `dns` rules, then the system
+/// ([`crate::spoof`]). Without `allow_local` a target on a loopback, link-local or
+/// unspecified address is refused: judged after resolution (a spoofed one too), and by all
+/// the addresses a name has (a name that answers with a public and a local address is
+/// refused, not tried). Through an upstream proxy the name is resolved there (and the `dns`
+/// rules are not applied); then only what can be told from the text is refused.
+pub(crate) async fn dial(resolver: &crate::spoof::Resolver, host: &str, port: u16, via: Option<&str>, allow_local: bool) -> io::Result<TcpStream> {
     let refused = || other(local_target_refusal(&format!("{host}:{port}")));
     let Some(via) = via else {
-        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+        let addrs: Vec<std::net::SocketAddr> = resolver.lookup(host, port).await?.addrs;
         if !allow_local && addrs.iter().any(|addr| is_local_target(addr.ip())) {
             return Err(refused());
         }
@@ -564,8 +567,8 @@ fn tls_error(e: rustls::Error) -> io::Error {
 ///
 /// `at` is where to connect (`host`, or an address the client chose for it); `host` is the
 /// name in the handshake either way.
-pub(crate) async fn probe_alpn(host: &str, at: &str, port: u16, via: Option<&str>, allow_local: bool) -> io::Result<Vec<String>> {
-    let tcp = dial(at, port, via, allow_local).await?;
+pub(crate) async fn probe_alpn(resolver: &crate::spoof::Resolver, host: &str, at: &str, port: u16, via: Option<&str>, allow_local: bool) -> io::Result<Vec<String>> {
+    let tcp = dial(resolver, at, port, via, allow_local).await?;
     let mut config = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(tls_error)?
@@ -752,15 +755,30 @@ async fn tunnel<IO: Io>(io: IO, host: &str, port: u16, reason: &str, carried: Ca
     }
     // The site's first byte waits for the throttle's latency, counted from now.
     let hold_until = shaper.as_ref().filter(|shaper| !shaper.latency.is_zero()).map(|shaper| tokio::time::Instant::now() + shaper.latency);
-    let reason = reason.as_str();
     if let Some(site) = dialed {
         return copy_both(io, site, &guard.up, &guard.down, None, shaper.as_ref(), hold_until).await;
     }
-    match tokio::time::timeout(shared.connect_timeout, dial(host, port, shared.upstream_proxy.as_deref(), ctx.local_ok)).await {
+    // The `dns` rule that resolves the host, when one does: said on the tunnel's line.
+    if let Some(said) = spoof_said(shared, host) {
+        reason = format!("{reason}; {said}");
+        guard.reason = reason.clone();
+    }
+    let reason = reason.as_str();
+    match tokio::time::timeout(shared.connect_timeout, dial(shared.upstream.resolver(), host, port, shared.upstream_proxy.as_deref(), ctx.local_ok)).await {
         Ok(Ok(site)) => copy_both(io, site, &guard.up, &guard.down, None, shaper.as_ref(), hold_until).await,
         Ok(Err(e)) => guard.reason = format!("{reason}; connect failed: {e}"),
         Err(_) => guard.reason = format!("{reason}; connect timed out"),
     }
+}
+
+/// What a tunnel's line says of the `dns` rule that resolves `host`, when one does: that it
+/// did, or (through an upstream proxy, which resolves names itself) that it was not applied.
+fn spoof_said(shared: &listener::Shared, host: &str) -> Option<String> {
+    let spoof = shared.upstream.resolver().spoof(host)?;
+    Some(match shared.upstream_proxy {
+        Some(_) => format!("{}: not applied: the tunnel went through the upstream proxy, which resolves {host} itself", spoof.id),
+        None => spoof.note(host),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -814,7 +832,7 @@ async fn first_bytes<IO: Io>(io: &mut IO, first: &mut BytesMut, early: Option<(&
                     // A site that cannot be reached now is no site that speaks first: the
                     // client is waited for as before, and what serves it says why.
                     dialing = Some(Box::pin(async move {
-                        tokio::time::timeout(shared.connect_timeout, dial(host, port, shared.upstream_proxy.as_deref(), ctx.local_ok)).await.ok()?.ok()
+                        tokio::time::timeout(shared.connect_timeout, dial(shared.upstream.resolver(), host, port, shared.upstream_proxy.as_deref(), ctx.local_ok)).await.ok()?.ok()
                     }));
                 }
             }
@@ -1167,7 +1185,7 @@ async fn terminate<IO: Io>(io: IO, host: &str, port: u16, ctx: &ConnCtx) {
         (Some(crate::upstream::HttpVersion::H1), _) => Some(vec![HTTP11.to_string()]),
         // The probe asks the site where the client's request will go: at the address the
         // client connected to.
-        (None, Probe::Rustls) => match shared.alpn.get(site, host, port, shared.upstream_proxy.as_deref(), ctx.local_ok, shared.connect_timeout).await {
+        (None, Probe::Rustls) => match shared.alpn.get(shared.upstream.resolver(), site, host, port, shared.upstream_proxy.as_deref(), ctx.local_ok, shared.connect_timeout).await {
             Ok(speaks) => Some(speaks),
             // Every exchange on this connection is told: what the client was offered was
             // a guess.
@@ -1417,6 +1435,11 @@ pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, head: RequestHead, scheme
         );
     }
 
+    // The `dns` rule that resolves the host, when one does (the client did not choose an
+    // address for it).
+    if ctx.chosen_for(&url).is_none() {
+        crate::listener::note_spoof(shared, &mut record, &url, None);
+    }
     // The proxy is its own upstream client here; the head goes out once the site is reached.
     record.upstream_called();
     let hold_head = shaper.as_ref().filter(|shaper| !shaper.latency.is_zero()).map(|shaper| tokio::time::Instant::now() + shaper.latency);
@@ -1424,7 +1447,7 @@ pub(crate) async fn tunnel_upgrade<IO: Io>(mut io: IO, head: RequestHead, scheme
         let (host, port) = url_target(&url, scheme).ok_or_else(|| other(format!("no host in {url:?}")))?;
         // At the address the client chose for the name, when it chose one.
         let at = ctx.chosen_for(&url).map_or_else(|| host.clone(), |addr| addr.ip().to_string());
-        let tcp = tokio::time::timeout(shared.connect_timeout, dial(&at, port, shared.upstream_proxy.as_deref(), ctx.local_ok))
+        let tcp = tokio::time::timeout(shared.connect_timeout, dial(shared.upstream.resolver(), &at, port, shared.upstream_proxy.as_deref(), ctx.local_ok))
             .await
             .map_err(|_| other("connect timed out"))??;
         let reached = tcp.peer_addr().ok();

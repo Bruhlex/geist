@@ -2115,3 +2115,31 @@ fn rules_throttle_sets_a_preset_or_numbers_of_ones_own() {
     assert!(!out.status.success() && stderr(&out).contains("dsl"), "{out:?}");
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
+
+#[test]
+fn rules_dns_adds_lists_and_removes_spoofed_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("rules.json");
+    let path = file.to_str().unwrap();
+    let dns = |args: &[&str]| geist_with(&[&["rules", "dns"], args, &["--file", path]].concat(), &[], None);
+    let ok = |args: &[&str]| {
+        let out = dns(args);
+        assert!(out.status.success(), "rules dns {args:?}: {}", stderr(&out));
+        stdout(&out)
+    };
+    assert_eq!(ok(&["list"]), "no dns rules\n");
+    assert_eq!(ok(&["add", "*.shop.example", "127.0.0.1"]), "dns#0  on   *.shop.example → 127.0.0.1\n");
+    assert_eq!(ok(&["add", "api.example", "other.host.example"]), "dns#1  on   api.example → other.host.example\n");
+    assert_eq!(ok(&["list"]), "dns#0  on   *.shop.example → 127.0.0.1\ndns#1  on   api.example → other.host.example\n");
+    let shown: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(shown["dns"], serde_json::json!([{"on": true, "host": "*.shop.example", "to": "127.0.0.1"}, {"on": true, "host": "api.example", "to": "other.host.example"}]));
+    // What cannot be is refused by its id, and nothing changes.
+    let before = std::fs::read(&file).unwrap();
+    let out = dns(&["add", "10.0.0.1", "127.0.0.1"]);
+    assert!(out.status.code() == Some(1) && stderr(&out).contains("dns#2: ") && stderr(&out).contains("address"), "{out:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(ok(&["remove", "0"]), "removed dns#0  *.shop.example → 127.0.0.1\n");
+    assert_eq!(ok(&["list"]), "dns#0  on   api.example → other.host.example\n");
+    let out = dns(&["remove", "5"]);
+    assert!(!out.status.success() && stderr(&out).contains("there is no dns#5"), "{out:?}");
+}

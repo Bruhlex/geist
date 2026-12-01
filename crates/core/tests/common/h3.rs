@@ -344,6 +344,11 @@ pub fn hex(bytes: &[u8]) -> String {
 /// A test CA and a leaf from it for `localhost` and `127.0.0.1`: the chain, the key, and
 /// the CA's certificate.
 pub fn test_leaf() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String) {
+    test_leaf_for(&["localhost", "127.0.0.1"])
+}
+
+/// [`test_leaf`] for `names`.
+pub fn test_leaf_for(names: &[&str]) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String) {
     let ca_key = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::default();
     static MADE: AtomicUsize = AtomicUsize::new(0);
@@ -353,7 +358,7 @@ pub fn test_leaf() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, Str
     let root_pem = ca.self_signed(&ca_key).unwrap().pem();
     let issuer = Issuer::new(ca, ca_key);
     let leaf_key = KeyPair::generate().unwrap();
-    let leaf = CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+    let leaf = CertificateParams::new(names.iter().map(|name| name.to_string()).collect::<Vec<_>>()).unwrap();
     let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
     (vec![leaf_cert.der().clone()], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())), root_pem)
 }
@@ -406,7 +411,15 @@ impl Drop for H3Site {
 /// An HTTP/3 site. With `zero_rtt` it hands out session tickets and takes 0-RTT data, as
 /// many real sites do.
 pub fn h3_site(zero_rtt: bool) -> H3Site {
-    let (chain, key, root_pem) = test_leaf();
+    h3_site_with(zero_rtt, test_leaf())
+}
+
+/// An HTTP/3 site whose certificate is for `names`.
+pub fn h3_site_for(names: &[&str]) -> H3Site {
+    h3_site_with(false, test_leaf_for(names))
+}
+
+fn h3_site_with(zero_rtt: bool, (chain, key, root_pem): (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String)) -> H3Site {
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

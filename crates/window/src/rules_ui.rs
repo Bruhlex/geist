@@ -16,7 +16,7 @@ use std::path::Path;
 use rune::TextEdit;
 use serde_json::{Value, json};
 use geist_core::rules::rewrite::{StepShape, Takes, step_shape};
-use geist_core::rules::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Match, Op, Rewrite, Step, Throttle, ThrottlePreset, Url, What, Where};
+use geist_core::rules::{Block, BlockAction, Breakpoint, Dns, MapLocal, MapRemote, Match, Op, Rewrite, Step, Throttle, ThrottlePreset, Url, What, Where};
 
 use crate::actions::{Done, ask};
 use crate::window::WinState;
@@ -32,10 +32,16 @@ pub enum Kind {
     MapRemote,
     Rewrite,
     Breakpoints,
+    /// DNS spoofing: not a list of the bar (it changes where names lead, not what is in an
+    /// exchange), opened from the Menu.
+    Dns,
 }
 
 impl Kind {
+    /// The lists of the bar.
     pub const ALL: [Kind; 5] = [Kind::Block, Kind::MapLocal, Kind::MapRemote, Kind::Rewrite, Kind::Breakpoints];
+    /// Every list of the rule file.
+    pub const LISTS: [Kind; 6] = [Kind::Block, Kind::MapLocal, Kind::MapRemote, Kind::Rewrite, Kind::Breakpoints, Kind::Dns];
 
     /// The list's name in the rule file, which is also what a rule's id begins with.
     pub fn list(self) -> &'static str {
@@ -45,6 +51,7 @@ impl Kind {
             Kind::MapRemote => "map_remote",
             Kind::Rewrite => "rewrite",
             Kind::Breakpoints => "breakpoints",
+            Kind::Dns => "dns",
         }
     }
 
@@ -55,6 +62,7 @@ impl Kind {
             Kind::MapRemote => "Map Remote",
             Kind::Rewrite => "Rewrite",
             Kind::Breakpoints => "Breakpoints",
+            Kind::Dns => "DNS",
         }
     }
 
@@ -66,13 +74,14 @@ impl Kind {
             Kind::MapRemote => "A request that matches goes to another site: scheme, host and port of the target, its path in place of the pattern's fixed beginning.",
             Kind::Rewrite => "The steps of every rule that matches change the request before it leaves and the response before it is delivered, in the order of the list.",
             Kind::Breakpoints => "An exchange that matches is held, before its request leaves or before its response is delivered, until you let it go on, changed or not.",
+            Kind::Dns => "A name that matches resolves to the address given, or to another name's addresses, wherever the proxy looks it up; a WireGuard device that asks for it is answered so. The first rule that matches decides.",
         }
     }
 
     /// The list and the place a rule's id names: `rewrite#2`.
     pub fn of_id(id: &str) -> Option<(Kind, usize)> {
         let (list, at) = id.split_once('#')?;
-        Some((Kind::ALL.into_iter().find(|kind| kind.list() == list)?, at.parse().ok()?))
+        Some((Kind::LISTS.into_iter().find(|kind| kind.list() == list)?, at.parse().ok()?))
     }
 }
 
@@ -306,9 +315,13 @@ pub fn describe_step(step: &Value) -> String {
     said
 }
 
-/// A rule on one line: its pattern, an arrow, what it does.
+/// A rule on one line: its pattern, an arrow, what it does (a DNS rule: its name, an
+/// arrow, where it leads).
 pub fn describe(kind: Kind, rule: &Value) -> String {
     let text = |key: &str| rule[key].as_str().unwrap_or_default();
+    if kind == Kind::Dns {
+        return format!("{} → {}", text("host"), text("to"));
+    }
     let does = match kind {
         Kind::Block => match text("action") {
             "drop" => "close the connection".to_string(),
@@ -336,6 +349,7 @@ pub fn describe(kind: Kind, rule: &Value) -> String {
             (false, true) => "hold the response".to_string(),
             _ => "hold the request".to_string(),
         },
+        Kind::Dns => String::new(),
     };
     format!("{} → {does}", pattern_of(rule))
 }
@@ -565,6 +579,8 @@ pub enum Slot {
     StepName(usize),
     StepFind(usize),
     StepValue(usize),
+    /// The name a DNS rule spoofs.
+    DnsHost,
     ThrottleDown,
     ThrottleUp,
     ThrottleLatency,
@@ -593,6 +609,8 @@ pub struct RuleForm {
     /// Breakpoint.
     pub request: bool,
     pub response: bool,
+    /// DNS: the name it spoofs (where it leads is `to`).
+    pub name: TextEdit,
     /// Why it was not saved: the proxy's words where it was the proxy that refused.
     pub error: String,
     /// The proxy has been asked to take it and has not answered yet.
@@ -616,6 +634,7 @@ impl RuleForm {
             steps: if kind == Kind::Rewrite { vec![StepForm::new()] } else { Vec::new() },
             request: true,
             response: false,
+            name: TextEdit::new(m.host.as_deref().unwrap_or_default()),
             error: String::new(),
             saving: false,
         }
@@ -653,6 +672,11 @@ impl RuleForm {
                 (form.on, form.request, form.response) = (rule.on, rule.request, rule.response);
                 rule.r#match
             }
+            Kind::Dns => {
+                let rule: Dns = serde_json::from_value(rule.clone()).map_err(unread)?;
+                (form.on, form.name, form.to) = (rule.on, TextEdit::new(rule.host), TextEdit::new(rule.to));
+                Match::default()
+            }
         };
         form.m = MatchForm::of(&m);
         Ok(form)
@@ -676,6 +700,8 @@ impl RuleForm {
             Kind::MapRemote => serde_json::to_value(MapRemote { on, r#match, to: self.to.text.trim().to_string(), keep_host: self.keep_host }),
             Kind::Rewrite => serde_json::to_value(Rewrite { on, r#match, steps: self.steps.iter().map(StepForm::to_step).collect() }),
             Kind::Breakpoints => serde_json::to_value(Breakpoint { on, r#match, request: self.request, response: self.response }),
+            // A name and where it leads; its pattern of requests is none.
+            Kind::Dns => serde_json::to_value(Dns { on, host: self.name.text.trim().to_string(), to: self.to.text.trim().to_string() }),
         };
         made.map_err(|e| e.to_string())
     }
@@ -712,6 +738,7 @@ impl RuleForm {
             Slot::StepName(at) => &mut self.steps.get_mut(at)?.name,
             Slot::StepFind(at) => &mut self.steps.get_mut(at)?.find,
             Slot::StepValue(at) => &mut self.steps.get_mut(at)?.value,
+            Slot::DnsHost => &mut self.name,
             Slot::ThrottleDown | Slot::ThrottleUp | Slot::ThrottleLatency | Slot::ThrottleOnly => return None,
         })
     }
@@ -902,7 +929,7 @@ impl RulesUi {
 
     /// The ids of every rule there is now, each with what it is.
     pub fn descriptions(&self) -> Vec<(String, String)> {
-        let mut all: Vec<(String, String)> = Kind::ALL.into_iter().flat_map(|kind| self.list(kind).iter().enumerate().map(move |(at, rule)| (format!("{}#{at}", kind.list()), describe(kind, rule)))).collect();
+        let mut all: Vec<(String, String)> = Kind::LISTS.into_iter().flat_map(|kind| self.list(kind).iter().enumerate().map(move |(at, rule)| (format!("{}#{at}", kind.list()), describe(kind, rule)))).collect();
         all.extend(Switch::ALL.into_iter().map(|switch| (switch.name().to_string(), switch.title().to_string())));
         all.push(("throttle".to_string(), self.throttle_label()));
         all
@@ -1075,6 +1102,11 @@ impl WinState {
                 }
             }
         }
+    }
+
+    /// Menu, "DNS…": the panel of the DNS rules.
+    pub fn open_dns(&mut self) {
+        self.open_rules(Kind::Dns);
     }
 
     /// A press on a list of the bar: its panel, with the rules read afresh.

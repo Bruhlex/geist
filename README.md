@@ -266,6 +266,9 @@ geist rules block-cookies on|off
 geist rules throttle slow-4g             # Chrome DevTools' Slow 4G for every host (also fast-4g, 3g)
 geist rules throttle custom --down 1600 --up 750 --latency 150 --only '*.shop.example' --per-host
 geist rules throttle off                 # `on` switches it back on as it was
+geist rules dns add '*.shop.example' 127.0.0.1         # those names resolve to this address
+geist rules dns add api.example other.host.example     # … or to another name's addresses
+geist rules dns list                     # dns#0  on   *.shop.example → 127.0.0.1; `remove N` as for block
 geist breakpoint add 'example.com/checkout/*'            # hold such requests before they are sent
 geist breakpoint add 'example.com/api/*' --response      # hold the responses before they are delivered
 geist breakpoint list                    # and `remove N`, as for the rules
@@ -294,7 +297,8 @@ message names.
  "breakpoints":  [{"on":true,"match":M,"request":true,"response":false}],
  "no_caching":   {"on":false,"match":[M]},
  "block_cookies":{"on":false,"match":[M]},
- "throttle":     {"on":false,"preset":null|"fast-4g"|"slow-4g"|"3g","down_kbps":0,"up_kbps":0,"latency_ms":0,"match":[M],"per_host":false}}
+ "throttle":     {"on":false,"preset":null|"fast-4g"|"slow-4g"|"3g","down_kbps":0,"up_kbps":0,"latency_ms":0,"match":[M],"per_host":false},
+ "dns":          [{"on":true,"host":"*.shop.example","to":"127.0.0.1"|"other.host.example"}]}
 ```
 
 A list that is left out is empty; `on` left out is `true`; a block rule's `action` left
@@ -623,6 +627,42 @@ nothing else: not a byte, not the order of a byte.
   proxy makes itself (Repeat, Compose: there is no client connection to slow), and UDP that
   is forwarded unread (a datagram cannot be held back without being lost).
 
+**DNS: names that lead elsewhere.** `"dns": [{"on":true,"host":"*.shop.example","to":"127.0.0.1"}]`.
+A name `host` matches (`*` any run of characters, `?` one, as in a match's host:
+`*.shop.example` is every name below `shop.example` and not that name itself; case and a
+last dot do not matter) resolves to `to`: an address (IPv4 or IPv6), or another name, whose
+addresses the system's resolver is asked for in its place (once: a rule does not lead to
+another rule). The first rule that is on and matches decides; an address is never spoofed,
+and a `host` that is one is refused, as are a port, a wildcard in `to`, or anything that is
+not a name. Ids are `dns#N`.
+
+- **Every path that resolves a name** asks the rules first, through one function
+  (`spoof::Resolver`): the upstream client of HTTP/1, HTTP/2 and HTTP/3 over TCP; the
+  HTTP/3 client over QUIC (`--h3-upstream quic`); what the proxy dials itself — a tunnel
+  asked for by name (`CONNECT`, SOCKS by name), an upgrade or WebSocket, the ALPN probe;
+  Repeat and Compose; the launched browser's connections (by the name in their hello or
+  their `Host`); the check whether a name is the proxy itself (a name sent to this machine
+  at the proxy's port is refused as a loop); and the WireGuard DNS, which answers a device
+  that asks for a spoofed name with the rule's address (an IPv6 address is no A record), or
+  with the addresses of the name it leads to, without asking for the spoofed name.
+- **Nothing else.** What a client chose by address — SOCKS by address, a tunnel to an
+  address, a device that connects where the DNS told it — goes there. TLS, `Host` and
+  `:authority` stay the name: the site is asked for the name, at the rule's address.
+- **The local-target rule holds.** A spoofed address is an address like any other: a client
+  from the network (`--lan`, a device) is not taken to this machine's own services by a rule
+  either, without `--allow-local-targets`. A device told a loopback address goes to its own
+  loopback, as with any name of that address: to send a device's name to a service on this
+  Mac, spoof it to the Mac's network address and start with `--allow-local-targets`.
+- **The record says so.** The exchange has the rule among its `rules`, `"dns#0"`, and a note,
+  `dns#0: api.shop.example was resolved by the DNS rule *.shop.example → 127.0.0.1, not by the
+  system's resolver`; a device's exchange, `dns#0: the client connected to 127.0.0.1:443 for
+  api.shop.example: the address the proxy's DNS answered it with by the DNS rule …`; a
+  tunnel's line the same in its `reason`. `remote_addr` is where the connection went.
+- **Through an upstream proxy** names are resolved by that proxy: the rules are not applied,
+  and the record says `dns#0: not applied: …`.
+- A change takes effect for the next connection: connections the upstream client keeps open
+  under the old rules are not used again for requests under the new ones.
+
 **Only what is read can be changed.** A tunnel that is passed through unread
 (`--passthrough`, outside `--focus`, not TLS) shows no requests. It can be blocked, and
 only by a block rule that asks for nothing a tunnel hides — host, port and scheme; no
@@ -840,6 +880,11 @@ is searched as it was when the last key was typed.
   The window installs nothing and trusts nothing itself.
 - **Devices…**: phones and other devices that join the proxy through WireGuard, see
   "Devices" below and "Capturing a phone".
+- **DNS…**: the DNS rules (see "DNS: names that lead elsewhere"), in a panel like those of
+  the rules bar's lists: each rule on one line (`*.shop.example → 127.0.0.1`), a tick to
+  switch it, ↑ ↓, Edit, Duplicate, ×, and **Add rule** with two fields, the name and what
+  it resolves to. Every change is one `rules set`, refused when the rule was changed from
+  somewhere else meanwhile; what the proxy refuses is said in its words.
 - **Detail pane under the list / beside the list** and **Reset layout**, see "Layout".
 - **Copy Data API address**, when the proxy has one.
 
@@ -1379,8 +1424,8 @@ intercepted, passed through (`--passthrough`, `--focus`) or tunnelled by the sam
 and rules and breakpoints apply.
 
 The proxy is also the device's **DNS server** (`DNS = 10.77.0.1` in the profile). It
-answers `A` queries through this machine's own resolver, with a time to live of 30
-seconds, and remembers per device which name each address was given for (the last 10,000
+answers `A` queries through this machine's own resolver — or, for a name a `dns` rule
+spoofs, as the rule says — with a time to live of 30 seconds, and remembers per device which name each address was given for (the last 10,000
 addresses). A device connects to addresses, not names; a connection is then called by
 
 1. the name in its TLS ClientHello (SNI) — nearly every connection has one;

@@ -669,3 +669,41 @@ async fn plain_http_in_origin_form_reaches_its_site_by_host_and_never_the_proxy_
     let refused = raw_exchange(proxy.addr, "GET", format!("GET /late HTTP/1.1\r\nHost: {}\r\n\r\n", origin.authority()).as_bytes()).await;
     assert_eq!(refused.status, 400, "{}", refused.head);
 }
+
+/// The `dns` rules (stage 7) hold for the launched browser's connections as for every
+/// client's: its TLS by the name in its hello, its plain HTTP by `Host`. And a name spoofed
+/// to the proxy's own address is the proxy itself: refused, not sent round.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launched_browsers_connections_resolve_spoofed_names_by_the_rules() {
+    let origin = origin_tls_for(&["http/1.1"], &["*.spoofed.test"]);
+    let plain = origin_raw_h1();
+    let proxy = proxy(|cfg| cfg.upstream.extra_roots_pem = Some(origin.root_pem.clone())).await;
+    proxy.running().set_rules(geist_core::rules::Rules::from_json(&json!({"version": 1, "dns": [{"host": "*.spoofed.test", "to": "127.0.0.1"}]})).unwrap()).unwrap();
+    let fake = Fake::new(proxy.tmp.path(), false);
+    assert_eq!(proxy.ask(json!({"cmd": "browser", "op": "launch", "executable": fake.script}))["ok"], true);
+    fake.argv().await;
+
+    // TLS straight to the proxy port, the site named in the hello.
+    let host = format!("b.spoofed.test:{}", origin.addr.port());
+    let io = TcpStream::connect(proxy.addr).await.unwrap();
+    let mut tls = tls_connect(io, &proxy.ca_pem(), "b.spoofed.test", &["http/1.1"]).await.unwrap();
+    tls.write_all(format!("GET /by-sni HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = tls.read_to_end(&mut answer).await;
+    assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&answer));
+    // Plain HTTP in origin form, by its Host.
+    let res = raw_exchange(proxy.addr, "GET", format!("GET /by-host HTTP/1.1\r\nHost: p.spoofed.test:{}\r\n\r\n", plain.addr.port()).as_bytes()).await;
+    assert_eq!(res.status, 200, "{}", res.head);
+    // A name the rule sends to this machine, at the proxy's own port: the proxy itself.
+    let res = raw_exchange(proxy.addr, "GET", format!("GET /loop HTTP/1.1\r\nHost: me.spoofed.test:{}\r\n\r\n", proxy.addr.port()).as_bytes()).await;
+    assert_eq!(res.status, 400, "{}", res.head);
+
+    let entries = proxy.entries(3).await;
+    for entry in &entries[..2] {
+        let raw = proxy.reader().raw(entry.seq).unwrap();
+        assert!(raw.rules.contains(&"dns#0".to_string()) && raw.notes.iter().any(|n| n.starts_with("dns#0: ")), "{raw:#?}");
+    }
+    assert!(entries[2].json["err"].as_str().unwrap().contains("the proxy itself"), "{}", entries[2].line);
+    assert_eq!((origin.seen()[0].target.as_str(), plain.seen()[0].target.as_str(), plain.seen().len()), ("/by-sni", "/by-host", 1));
+    assert_eq!(proxy.ask(json!({"cmd": "browser", "op": "quit"}))["ok"], true);
+}

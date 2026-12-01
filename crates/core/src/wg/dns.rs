@@ -12,6 +12,12 @@
 //! - Every other type, class and operation is answered `NOTIMP`.
 //! - `geist.proxy` is the server's own address ([`super::SERVER_ADDR`]), where port 80
 //!   serves the certificate page. Nobody else is asked for that name.
+//! - A name a `dns` rule spoofs ([`crate::spoof`]) is answered as the rule says: with its
+//!   address (an IPv6 one is no A record), or with the addresses the resolver gives for the
+//!   name it leads to. The resolver is not asked for the spoofed name. The answer is what
+//!   the system's would be for a name of that address: a device that is told a loopback
+//!   address goes to its own, and one told this machine's address is held to the
+//!   local-target rule when it connects there.
 //! - What is not a query this parser can read is dropped without an answer.
 //!
 //! **Bounds.** A peer is answered at most [`QUERIES_PER_SECOND`] times a second (what is
@@ -334,6 +340,8 @@ impl Bucket {
 /// The DNS service of one stack.
 pub(crate) struct Dns {
     resolver: Mutex<Arc<dyn Resolver>>,
+    /// The proxy's `dns` rules, asked before the resolver.
+    spoofs: Arc<crate::spoof::Resolver>,
     pub names: Names,
     buckets: Mutex<HashMap<PeerId, Bucket>>,
     lookups: Arc<Semaphore>,
@@ -358,14 +366,24 @@ pub(crate) struct Pending {
     dns: Arc<Dns>,
     peer: PeerId,
     query: Query,
+    /// The name the resolver is asked for: the query's, or the one a `dns` rule leads it to.
+    lookup: String,
     limit: usize,
     place: OwnedSemaphorePermit,
 }
 
 impl Dns {
+    /// Without `dns` rules.
+    #[cfg(test)]
     pub fn new() -> Arc<Dns> {
+        Dns::with_spoofs(Arc::default())
+    }
+
+    /// With the proxy's `dns` rules, asked before the resolver.
+    pub fn with_spoofs(spoofs: Arc<crate::spoof::Resolver>) -> Arc<Dns> {
         Arc::new(Dns {
             resolver: Mutex::new(Arc::new(SystemResolver)),
+            spoofs,
             names: Names::default(),
             buckets: Mutex::new(HashMap::new()),
             lookups: Arc::new(Semaphore::new(MAX_LOOKUPS)),
@@ -404,11 +422,26 @@ impl Dns {
         if query.opcode != 0 || query.qclass != CLASS_IN {
             return reply(NOTIMP, &[]);
         }
+        // A name a `dns` rule spoofs is answered as the rule says.
+        // (The proxy's own name is its own, whatever a rule says.)
+        let ours = query.name.eq_ignore_ascii_case(crate::caserve::MAGIC_HOST);
+        let spoof = (query.qtype == TYPE_A && query.askable && !ours).then(|| self.spoofs.spoof(&query.name)).flatten();
+        let lookup = match spoof.map(|spoof| spoof.to) {
+            Some(crate::spoof::Target::Addr(std::net::IpAddr::V4(address))) => {
+                let name: Arc<str> = Arc::from(query.name.as_str());
+                self.names.remember(peer, address, &name);
+                return reply(NOERROR, &[address]);
+            }
+            // IPv6 is not routed in the tunnel: a name of an IPv6 address has no A record.
+            Some(crate::spoof::Target::Addr(std::net::IpAddr::V6(_))) => return reply(NOERROR, &[]),
+            Some(crate::spoof::Target::Name(other)) => other,
+            None => query.name.clone(),
+        };
         match query.qtype {
             TYPE_A if query.name.eq_ignore_ascii_case(crate::caserve::MAGIC_HOST) => reply(NOERROR, &[SERVER_ADDR]),
             TYPE_A if !query.askable => reply(NXDOMAIN, &[]),
             TYPE_A => match self.lookups.clone().try_acquire_owned() {
-                Ok(place) => Step::Lookup(Pending { dns: self.clone(), peer, query, limit, place }),
+                Ok(place) => Step::Lookup(Pending { dns: self.clone(), peer, query, lookup, limit, place }),
                 Err(_) => reply(SERVFAIL, &[]),
             },
             TYPE_AAAA => reply(NOERROR, &[]),
@@ -422,9 +455,9 @@ impl Pending {
     /// the name. The resolver has [`LOOKUP_PATIENCE`]; its place among the lookups is
     /// held until it has really come back, however long that is.
     pub async fn answer(self) -> Vec<u8> {
-        let Pending { dns, peer, query, limit, place } = self;
+        let Pending { dns, peer, query, lookup, limit, place } = self;
         let resolver = dns.resolver.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let name = query.name.clone();
+        let name = lookup;
         let asking = tokio::task::spawn_blocking(move || {
             let _place = place;
             resolver.lookup(&name)

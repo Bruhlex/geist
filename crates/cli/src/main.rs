@@ -12,7 +12,7 @@ use geist_core::bridge;
 use geist_core::http1::Header;
 use geist_core::marks::{self, Mark, Marks};
 use geist_core::replay::{self, ComposeRequest};
-use geist_core::rules::{Block, BlockAction, Breakpoint, MapLocal, MapRemote, Match, Op, Rewrite, Rules, Step, Throttle, ThrottlePreset, Toggle, What, Where};
+use geist_core::rules::{Block, BlockAction, Breakpoint, Dns, MapLocal, MapRemote, Match, Op, Rewrite, Rules, Step, Throttle, ThrottlePreset, Toggle, What, Where};
 use geist_core::trust::{self, SystemRunner};
 use geist_core::upstream::{DEFAULT_PROFILE, Identity, UpstreamConfig};
 use geist_core::session::{IndexEntry, Session, SessionReader};
@@ -66,7 +66,7 @@ enum Command {
     /// written down in a file, or one made of flags alone; prints the new exchange's number
     Compose(ComposeArgs),
     /// The rules by which the proxy changes traffic: the block list, Map Local, Map
-    /// Remote, Rewrite, No Caching, Block Cookies, Throttle (breakpoints: `breakpoint`). They are a running proxy's (set at once, and written to its rule file),
+    /// Remote, Rewrite, No Caching, Block Cookies, Throttle, DNS (breakpoints: `breakpoint`). They are a running proxy's (set at once, and written to its rule file),
     /// or, with --file, a rule file's
     Rules {
         #[command(subcommand)]
@@ -382,6 +382,39 @@ enum RulesCommand {
         /// Each connection a bandwidth of its own (the default)
         #[arg(long)]
         per_connection: bool,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// DNS spoofing: a name (with wildcards) that resolves to another address, or to another
+    /// name's addresses, wherever the proxy looks it up — and for WireGuard devices, in what
+    /// its DNS answers them
+    Dns {
+        #[command(subcommand)]
+        command: DnsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DnsCommand {
+    /// Resolve HOST (`*.shop.example`: every name below it) to TO: an address
+    /// (`127.0.0.1`, `::1`) or a name, resolved in its place
+    Add {
+        #[arg(value_name = "HOST")]
+        host: String,
+        #[arg(value_name = "TO")]
+        to: String,
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// List the DNS rules, each with its id (`dns#N`)
+    List {
+        #[command(flatten)]
+        at: RulesAt,
+    },
+    /// Remove the rule `dns#N`. The rules after it move up by one
+    Remove {
+        #[arg(value_name = "N")]
+        n: usize,
         #[command(flatten)]
         at: RulesAt,
     },
@@ -1314,6 +1347,11 @@ fn breakpoint(command: BreakpointCommand) -> io::Result<()> {
     }
 }
 
+/// One DNS rule as `rules dns` lists it: `*.shop.example → 127.0.0.1`.
+fn dns_line(rule: &Dns) -> String {
+    format!("{} → {}", rule.host, rule.to)
+}
+
 /// The throttle as `rules throttle` says it: `throttle off`, or what it sets and for what.
 fn throttle_line(throttle: &Throttle) -> String {
     if !throttle.on {
@@ -1512,6 +1550,20 @@ fn rules(command: RulesCommand) -> io::Result<()> {
             }
             rules_put(&at, &rules)?;
             print(&throttle_line(&rules.throttle))
+        }
+        RulesCommand::Dns { command: DnsCommand::Add { host, to, at } } => {
+            let mut rules = rules_get(&at)?;
+            rules.dns.push(Dns { on: true, host, to });
+            rules_put(&at, &rules)?;
+            let n = rules.dns.len() - 1;
+            print(&format!("dns#{n}  on   {}\n", dns_line(&rules.dns[n])))
+        }
+        RulesCommand::Dns { command: DnsCommand::List { at } } => print(&rule_lines("dns", rules_get(&at)?.dns.iter().map(|rule| (rule.on, dns_line(rule))), "no dns rules")),
+        RulesCommand::Dns { command: DnsCommand::Remove { n, at } } => {
+            let mut rules = rules_get(&at)?;
+            let removed = remove_rule(&mut rules.dns, n, "dns", "dns")?;
+            rules_put(&at, &rules)?;
+            print(&format!("removed dns#{n}  {}\n", dns_line(&removed)))
         }
     }
 }

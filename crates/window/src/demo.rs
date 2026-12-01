@@ -350,6 +350,20 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
             form.per_host = true;
         }
     }),
+    // Menu, "DNS…": the names the proxy resolves itself.
+    ("proxy-dns", |s| {
+        ruled_live(s);
+        s.select(Some(CART));
+        s.open_dns();
+    }),
+    // A DNS rule being added.
+    ("proxy-dns-editor", |s| {
+        ruled_live(s);
+        s.open_dns();
+        s.add_rule();
+        s.rules.edit(crate::rules_ui::Slot::DnsHost).replace_text("*.shop.example.com");
+        s.rules.edit(crate::rules_ui::Slot::To).replace_text("192.168.1.20");
+    }),
     // A request held before it leaves: its head and body, to be changed and let go.
     ("proxy-breakpoint", |s| {
         ruled_live(s);
@@ -504,7 +518,11 @@ fn demo_rules() -> Value {
             {"where": "response", "what": "header", "op": "remove", "name": "vary"}]}],
         "breakpoints": [{"match": {"host": "shop.example.com", "path": "/api/checkout/*"}, "request": true, "response": true}],
         "no_caching": {"on": true, "match": [{"host": "m.example.com"}]},
-        "throttle": {"on": true, "preset": "slow-4g", "down_kbps": 1600, "up_kbps": 750, "latency_ms": 150, "match": [{"host": "shop.example.com"}]}})
+        "throttle": {"on": true, "preset": "slow-4g", "down_kbps": 1600, "up_kbps": 750, "latency_ms": 150, "match": [{"host": "shop.example.com"}]},
+        "dns": [
+            {"host": "api.example.org", "to": "127.0.0.1"},
+            {"host": "staging.example.com", "to": "shop.example.com"},
+            {"on": false, "host": "*.cdn.example.net", "to": "10.0.0.5"}]})
 }
 
 /// The body the held request carries.

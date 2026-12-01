@@ -311,15 +311,21 @@ fn chain(e: &dyn std::error::Error) -> String {
     text
 }
 
-/// Resolves names for clients that came over the network: a name with an address on
-/// loopback, link-local or unspecified is not resolved at all.
-struct NoLocalTargets;
+/// How the upstream client resolves names: by the `dns` rules first ([`crate::spoof`]),
+/// then the system's resolver. For clients that came over the network (`no_local`), a
+/// name with an address on loopback, link-local or unspecified is not resolved at all —
+/// whether the system or a rule says it is there.
+struct Names {
+    resolver: Arc<crate::spoof::Resolver>,
+    no_local: bool,
+}
 
-impl wreq::dns::Resolve for NoLocalTargets {
+impl wreq::dns::Resolve for Names {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
+        let (resolver, no_local) = (self.resolver.clone(), self.no_local);
         Box::pin(async move {
-            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            if addrs.iter().any(|addr| crate::tls::is_local_target(addr.ip())) {
+            let addrs = resolver.lookup(name.as_str(), 0).await?.addrs;
+            if no_local && addrs.iter().any(|addr| crate::tls::is_local_target(addr.ip())) {
                 return Err(io::Error::other(crate::tls::local_target_refusal(name.as_str())).into());
             }
             Ok(Box::new(addrs.into_iter()) as wreq::dns::Addrs)
@@ -334,9 +340,10 @@ enum Make {
     Mirror(Box<Mirror>),
 }
 
-/// How names resolve in a client: whether those with local addresses are refused, and the
-/// address a client chose for a name.
-type Resolving = (bool, Option<(String, SocketAddr)>);
+/// How names resolve in a client: whether those with local addresses are refused, the
+/// address a client chose for a name, and the `dns` rules it was made under (their
+/// generation: a client made under other rules has connections to where those led).
+type Resolving = (bool, Option<(String, SocketAddr)>, u64);
 
 /// The identity the requests of one client connection go to sites with.
 pub struct ClientIdentity {
@@ -456,6 +463,8 @@ struct ClientKey {
     identity: String,
     no_local_targets: bool,
     pin: Option<(String, SocketAddr)>,
+    /// The generation of the `dns` rules it was made under.
+    names: u64,
 }
 
 /// The clients all requests to sites go through. They differ in identity and in how names
@@ -484,6 +493,9 @@ pub struct Upstream {
     /// The plain QUIC client of `--h3-upstream quic`, and the identity it is.
     quic: QuicClient,
     plain_quic: Arc<ClientIdentity>,
+    /// The `dns` rules: how every name a request goes to is resolved, by this side and
+    /// by every other path of the proxy ([`crate::spoof`]).
+    resolver: Arc<crate::spoof::Resolver>,
 }
 
 fn find_profile(name: &str) -> Result<Profile, UpstreamError> {
@@ -530,6 +542,7 @@ impl Upstream {
                 Make::Plain,
             )),
             cfg: cfg.clone(),
+            resolver: Arc::default(),
             // The proxy is named, its credentials are not: this goes into every record.
             label: match cfg.proxy.as_deref().and_then(crate::tls::via_label) {
                 Some(via) => format!("{label} via {via}"),
@@ -546,12 +559,38 @@ impl Upstream {
         self.alpn.clone()
     }
 
+    /// How names are resolved, by every path of the proxy: the `dns` rules, then the system.
+    pub(crate) fn resolver(&self) -> &Arc<crate::spoof::Resolver> {
+        &self.resolver
+    }
+
+    /// What the record of a request for `url` says of the `dns` rules, when one spoofs its
+    /// host: the rule's id (when it was applied) and a note. `connect_to` is the address
+    /// the client chose for the name: a rule is not applied to that, and only said when the
+    /// client was told that address by the proxy's DNS (a WireGuard device).
+    pub(crate) fn spoof_note(&self, url: &str, connect_to: Option<SocketAddr>) -> Option<(Option<String>, String)> {
+        let host = crate::listener::host_of(url);
+        let spoof = self.resolver.spoof(&host)?;
+        if self.cfg.proxy.is_some() {
+            return Some((None, format!("{}: not applied: the request went through the upstream proxy, which resolves {host} itself", spoof.id)));
+        }
+        match connect_to {
+            None => Some((Some(spoof.id.clone()), spoof.note(&host))),
+            Some(addr) if spoof.to == crate::spoof::Target::Addr(addr.ip()) => Some((
+                Some(spoof.id.clone()),
+                format!("{}: the client connected to {addr} for {host}: the address the proxy's DNS answered it with by the DNS rule {}", spoof.id, spoof.said()),
+            )),
+            Some(_) => None,
+        }
+    }
+
     fn build(
         cfg: &UpstreamConfig,
         roots: Option<&wreq::tls::trust::CertStore>,
         make: &Make,
         no_local_targets: bool,
         pin: Option<(&str, SocketAddr)>,
+        resolver: &Arc<crate::spoof::Resolver>,
     ) -> Result<wreq::Client, UpstreamError> {
         let config = |e: wreq::Error| UpstreamError::Config(chain(&e));
 
@@ -572,9 +611,10 @@ impl Upstream {
             builder = builder.tls_cert_store(store.clone());
         }
         // Through an upstream proxy names are resolved there; the resolver here would only
-        // ever see the proxy's own name.
-        if no_local_targets && cfg.proxy.is_none() {
-            builder = builder.dns_resolver(NoLocalTargets);
+        // ever see the proxy's own name (and the `dns` rules are not applied: the record
+        // says so).
+        if cfg.proxy.is_none() {
+            builder = builder.dns_resolver(Arc::new(Names { resolver: resolver.clone(), no_local: no_local_targets }));
         }
         // The port of an override is not used: the URL's is, and that is the tunnel's.
         if let Some((name, addr)) = pin {
@@ -588,17 +628,21 @@ impl Upstream {
     /// connection's own and kept with its identity; the others are shared by all clients
     /// of that profile: used last, forgotten last.
     fn client(&self, identity: &ClientIdentity, no_local_targets: bool, pin: Option<(&str, SocketAddr)>) -> Result<wreq::Client, UpstreamError> {
-        let resolving: Resolving = (no_local_targets, pin.map(|(name, addr)| (name.to_ascii_lowercase(), addr)));
+        let names = self.resolver.generation();
+        let resolving: Resolving = (no_local_targets, pin.map(|(name, addr)| (name.to_ascii_lowercase(), addr)), names);
         if identity.mirror().is_some() {
             let mut own = identity.own.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, client)) = own.iter().find(|(r, _)| *r == resolving) {
                 return Ok(client.clone());
             }
-            let client = Upstream::build(&self.cfg, self.roots.as_ref(), &identity.make, no_local_targets, pin)?;
+            let client = Upstream::build(&self.cfg, self.roots.as_ref(), &identity.make, no_local_targets, pin, &self.resolver)?;
+            // Those made under other `dns` rules are not asked again (a request still in
+            // flight keeps its own).
+            own.retain(|(r, _)| r.2 == names);
             own.push((resolving, client.clone()));
             return Ok(client);
         }
-        let key = ClientKey { identity: identity.key.clone(), no_local_targets: resolving.0, pin: resolving.1 };
+        let key = ClientKey { identity: identity.key.clone(), no_local_targets: resolving.0, pin: resolving.1, names };
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = clients.iter().position(|(k, _)| *k == key) {
             let entry = clients.remove(at).expect("the position just found");
@@ -606,7 +650,8 @@ impl Upstream {
             clients.push_back(entry);
             return Ok(client);
         }
-        let client = Upstream::build(&self.cfg, self.roots.as_ref(), &identity.make, no_local_targets, pin)?;
+        let client = Upstream::build(&self.cfg, self.roots.as_ref(), &identity.make, no_local_targets, pin, &self.resolver)?;
+        clients.retain(|(k, _)| k.names == names);
         if clients.len() >= MAX_CLIENTS {
             clients.pop_front();
         }
@@ -938,11 +983,12 @@ impl Upstream {
         if !req.allow_local && crate::tls::is_localhost_name(&host) {
             return Err(UpstreamError::LocalTarget(crate::tls::local_target_refusal(&host)));
         }
-        // Where: the address the client chose, else every address of the name (tried in
-        // turn, a quarter of a second apart, the first to answer taken).
+        // Where: the address the client chose, else every address of the name, as the `dns`
+        // rules or the system say (tried in turn, a quarter of a second apart, the first to
+        // answer taken).
         let candidates: Vec<SocketAddr> = match req.connect_to {
             Some(addr) => vec![addr],
-            None => tokio::net::lookup_host((host.as_str(), port)).await.map_err(|e| UpstreamError::Send(format!("{host}: {e}")))?.collect(),
+            None => self.resolver.lookup(&host, port).await.map_err(|e| UpstreamError::Send(format!("{host}: {e}")))?.addrs,
         };
         let candidates: Vec<SocketAddr> = candidates.into_iter().filter(|addr| req.allow_local || !crate::tls::is_local_target(addr.ip())).collect();
         if candidates.is_empty() {
@@ -1364,7 +1410,7 @@ mod tests {
     /// by its spelling before this in `client_for`; here the resolver is asked directly.)
     #[tokio::test]
     async fn the_guarded_client_resolves_no_name_with_a_local_address() {
-        let client = Upstream::build(&UpstreamConfig::default(), None, &Make::Plain, true, None).unwrap();
+        let client = Upstream::build(&UpstreamConfig::default(), None, &Make::Plain, true, None, &Arc::default()).unwrap();
         // Port 9 (discard): nothing listens there, and nothing may be tried.
         let error = client.get("http://localhost:9/").send().await.err().expect("a request to localhost was sent");
         let text = chain(&error);

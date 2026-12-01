@@ -23,6 +23,8 @@ mod browser_tests;
 mod compose;
 mod demo;
 mod detail;
+#[cfg(test)]
+mod dns_tests;
 mod devices_ui;
 #[cfg(test)]
 mod devices_tests;

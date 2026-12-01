@@ -424,6 +424,12 @@ fn action(ui: &Rc<Ui>, form: &RuleForm) -> El {
             .child(title(ui, "An exchange that matches is held"))
             .child(ticked(ui, form.request, "at the request: before it leaves for the site").key("rule-at-request").on_press(change(|form| form.request = !form.request)))
             .child(ticked(ui, form.response, "at the response: before it is delivered to the client").key("rule-at-response").on_press(change(|form| form.response = !form.response))),
+        Kind::Dns => col().w_full().gap(8.0)
+            .child(row().w_full().gap(8.0).items_end()
+                .child(named(ui, "Name", field(ui, &form.name, Slot::DnsHost, "*.shop.example").autofocus()).grow(1.0))
+                .child(text("→").set_in(theme::body()).color(ui.text_muted).pb(6.0))
+                .child(named(ui, "Resolves to", field(ui, &form.to, Slot::To, "127.0.0.1  or  other.host.example")).grow(1.0)))
+            .child(small(ui, "* stands for any run of characters (*.shop.example: every name below shop.example), ? for exactly one. An address, or a name whose addresses are taken. A client from the network is not taken to this machine's own services by a spoof either.").wrap()),
     }
 }
 
@@ -433,10 +439,13 @@ fn editor(ui: &Rc<Ui>, form: &RuleForm) -> El {
         Some((at, _)) => format!("{}#{at}", form.kind.list()),
         None => "A new rule".to_string(),
     };
-    let mut all = col().w_full().gap(14.0)
-        .child(row().child(parts::fact(ui, heading, None)))
-        .child(pattern(ui, form))
-        .child(parts::rule(ui))
+    let mut all = col().w_full().gap(14.0).child(row().child(parts::fact(ui, heading, None)));
+    // A DNS rule is a name and where it leads; every other rule, a pattern of requests and
+    // what is done with them.
+    if form.kind != Kind::Dns {
+        all = all.child(pattern(ui, form)).child(parts::rule(ui));
+    }
+    let mut all = all
         .child(action(ui, form))
         .child(ticked(ui, form.on, "Switched on").key("rule-on").on_press(|s: &mut WinState| {
             if let Some(form) = s.rules.form_mut() {
