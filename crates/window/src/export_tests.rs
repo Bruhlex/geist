@@ -43,7 +43,7 @@ fn awkward(dir: &Path) {
         record.finish(Outcome::Complete).unwrap();
     };
     one("GET", "https://shop.example/a?ids=[1,2]&q={x}", "HTTP/2.0", headers(&[(":method", b"GET"), (":authority", b"shop.example"), (":scheme", b"https"), (":path", b"/a?ids=[1,2]&q={x}"), ("accept", b"*/*"), ("x-empty", b"")]), b"");
-    one("POST", "http://api.example.org/v1/orders", "HTTP/1.1", headers(&[("Host", b"api.example.org"), ("Content-Type", b"application/json"), ("Content-Length", b"16")]), br#"{"listing":"l1"}"#);
+    one("POST", "http://api.example.org/v1/orders", "HTTP/1.1", headers(&[("Host", b"api.example.org"), ("Content-Type", b"application/json"), ("Content-Length", b"16")]), br#"{"product":"p1"}"#);
     one("PUT", "http://api.example.org/raw", "HTTP/1.1", headers(&[("Host", b"api.example.org"), ("Content-Length", b"5")]), b"a\0b\0c");
     one("POST", "http://api.example.org/bin", "HTTP/1.1", headers(&[("Host", b"api.example.org")]), &[0xff, 0xfe, 0x00, 0x80]);
     one("HEAD", "http://api.example.org/", "HTTP/1.1", headers(&[("Host", b"api.example.org"), ("X-Quote", b"it's")]), b"");

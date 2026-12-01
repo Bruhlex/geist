@@ -14,7 +14,7 @@
 
 ## Verified facts (2026-11-29)
 
-Toolchain on this machine: `cargo 1.99.1`, `rustc 1.99.1`; `gui-rune` uses `edition = "2024"`.
+Toolchain on this machine: `cargo 1.99.1`, `rustc 1.99.1`; `edition = "2024"` is used.
 
 | Crate | Pin | What the plan relies on (checked in the source or on crates.io) |
 |---|---|---|
@@ -27,11 +27,11 @@ Toolchain on this machine: `cargo 1.99.1`, `rustc 1.99.1`; `gui-rune` uses `edit
 | `httparse` | `1.10.1` | Returns headers in order with the original name bytes. |
 | `tokio` `1.54`, `clap` `4.6`, `serde` `1`, `serde_json` `1`, `time` `0.3`, `regex` `1`, `tempfile` `3` (dev), `flate2`/`brotli`/`zstd` (rendering only) | | |
 
-The readable session layer mirrors the Go inspector (`internal/devtools/recorder_on.go`): index keys `seq, t, kind, role, method, url, status, ms, req_bytes, res_bytes, err?, incomplete?, file`; detail file = header line, timing line `15:04:05.000  →  15:04:05.000  (N ms, headers after N ms)`, `>>> REQUEST (…)`, `<METHOD> <URL>`, `name: value` lines, blank, body, `<<< RESPONSE`, status, headers, body, `<<< ERROR` + text on failure; JSON bodies indented two spaces; `\r`/`\n` in header values escaped; index JSON without HTML escaping.
+The readable session layer is a format designed to be read by people and agents: index keys `seq, t, kind, role, method, url, status, ms, req_bytes, res_bytes, err?, incomplete?, file`; detail file = header line, timing line `15:04:05.000  →  15:04:05.000  (N ms, headers after N ms)`, `>>> REQUEST (…)`, `<METHOD> <URL>`, `name: value` lines, blank, body, `<<< RESPONSE`, status, headers, body, `<<< ERROR` + text on failure; JSON bodies indented two spaces; `\r`/`\n` in header values escaped; index JSON without HTML escaping.
 
 ## Global Constraints
 
-- Everything lives in `geist/`. It shares no code with `gui-rune` or the Go engine. Rust only.
+- Everything lives in `geist/`. It shares no code with other programs. Rust only.
 - **Do not commit.** The user commits.
 - **Tests touch nothing outside their temp directories:** no real sites, no real keychain, no system proxy, no fixed ports (bind `127.0.0.1:0`). `ca install`/`uninstall` are tested through a fake command runner only.
 - **The CA private key never leaves the machine:** generated under the config dir, file mode `0600`, directory `0700`; never printed, never written into a session.
@@ -215,7 +215,7 @@ geist/
   - `raw/NNNNNN.json`: `{seq, start, headers_at, end, client, host, method, url, proto, upstream, req_headers:[[name,value],…], req_headers_normalised, status, res_headers:[[name,value],…], res_headers_normalised:true, req_bytes, res_bytes, outcome, error, notes:[…]}`; header values that are not UTF-8 are written as `{"base64":"…"}`.
   - `raw/NNNNNN.req` / `.res`: the bodies, byte for byte, written as they pass; absent when empty.
   - `index.jsonl` line: `{"seq":N,"t":RFC3339 ms,"kind":"http","client":…,"host":…,"role":"proxy","method":…,"url":…,"status":N,"ms":N,"req_bytes":N,"res_bytes":N,"proto":…,"upstream":…,"file":"http/NNNNNN.txt","raw":"raw/NNNNNN.json"}` plus `err` and `incomplete` only when set. A tunnel: `{"seq":N,"t":…,"kind":"tunnel","client":…,"host":…,"reason":"passthrough"|"not tls"|…,"up_bytes":N,"down_bytes":N,"ms":N}`.
-  - `http/NNNNNN.txt`: header line `#N  client <client>  host <host>  role proxy  upstream <upstream>  <proto>`; the timing line in the inspector's format; notes, one per line; `>>> REQUEST (as the client sent it)` or `>>> REQUEST (as the client sent it; header order normalised by the HTTP/2 server)`; `<METHOD> <URL>`; headers; body; `<<< RESPONSE (header names and order as the upstream client returned them)`; status; headers; body; `<<< ERROR` + text when failed.
+  - `http/NNNNNN.txt`: header line `#N  client <client>  host <host>  role proxy  upstream <upstream>  <proto>`; the timing line in the format above; notes, one per line; `>>> REQUEST (as the client sent it)` or `>>> REQUEST (as the client sent it; header order normalised by the HTTP/2 server)`; `<METHOD> <URL>`; headers; body; `<<< RESPONSE (header names and order as the upstream client returned them)`; status; headers; body; `<<< ERROR` + text when failed.
   - Body rendering in the `.txt`: decoded for `content-encoding` gzip/deflate/br/zstd when that succeeds; text up to 256 KB then `… <n> more bytes in raw/NNNNNN.res`; valid JSON indented two spaces; not text → `[binary, <n> bytes, see raw/NNNNNN.res]`.
 
 - [ ] **Step 1: Write the failing tests:**

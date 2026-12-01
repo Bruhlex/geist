@@ -240,7 +240,7 @@ fn arrow_keys_move_the_selection_through_visible_rows() {
             visited.push(s.selected.unwrap());
         }
     }
-    // Chrome's shop (1 2 3 4 7 15), its folded CDN (5 6) passed over, the captcha host (8)
+    // Chrome's shop (1 2 3 4 7 15), its folded CDN (5 6) passed over, the stats host (8)
     // and the socket (14); then the local client nobody could name (9), curl (10 11) and
     // the phone (12 13): clients and hosts in the order they were first seen.
     assert_eq!(visited, [4, 7, 15, 8, 14, 9, 10, 11, 12, 13]);
@@ -479,7 +479,7 @@ fn find_lists_hits_and_a_hit_opens_its_exchange_and_tab() {
         pump_until(s, "the search", |s| s.find.as_ref().is_some_and(|find| find.done()));
         s.find.as_ref().unwrap().hits.iter().map(|hit| (hit.seq, hit.place)).collect::<Vec<_>>()
     };
-    assert_eq!(look_for(&mut s, "seen_fees"), [(4, Place::ResponseHeader)]);
+    assert_eq!(look_for(&mut s, "seen_promo"), [(4, Place::ResponseHeader)]);
     s.detail.view.response = Viewer::Json;
     s.open_hit(0);
     assert_eq!((s.selected, s.tab, s.detail.view.response), (Some(4), Tab::Response, Viewer::Headers));
@@ -487,7 +487,7 @@ fn find_lists_hits_and_a_hit_opens_its_exchange_and_tab() {
     assert_eq!(s.find.as_ref().unwrap().at, Some(0));
 
     // A hit in a body opens the body; a viewer that shows the body already is kept.
-    assert_eq!(look_for(&mut s, "listing_id"), [(10, Place::RequestBody), (8, Place::RequestBody), (4, Place::RequestBody)]);
+    assert_eq!(look_for(&mut s, "offer_id"), [(10, Place::RequestBody), (8, Place::RequestBody), (4, Place::RequestBody)]);
     assert_eq!(s.find.as_ref().unwrap().at, None, "new hits: none of them is open");
     s.open_hit(1);
     assert_eq!((s.selected, s.tab, s.detail.view.request), (Some(8), Tab::Request, Viewer::Text));
@@ -496,7 +496,7 @@ fn find_lists_hits_and_a_hit_opens_its_exchange_and_tab() {
     assert_eq!((s.selected, s.tab, s.detail.view.request), (Some(4), Tab::Request, Viewer::Json));
 
     // A message of a WebSocket is opened in its list.
-    assert_eq!(look_for(&mut s, "another buyer"), [(14, Place::WebSocket)]);
+    assert_eq!(look_for(&mut s, "another cart"), [(14, Place::WebSocket)]);
     s.open_hit(0);
     assert_eq!((s.selected, s.tab, s.detail.view.message), (Some(14), Tab::WebSocket, Some(2)));
     assert_eq!(look_for(&mut s, "pinned.example"), [(13, Place::Url)]);

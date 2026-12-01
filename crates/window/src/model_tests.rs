@@ -383,7 +383,7 @@ fn an_exchange_begun_then_ended_is_one_entry() {
 fn filter_terms_combine_and_negate() {
     let (_tmp, s) = session();
     append(s.dir(), &conn_line(1, "127.0.0.1:50001", Some((4211, "Google Chrome")), "mirrored"));
-    exchange(&s, "127.0.0.1:50001", Some(1), "GET", "https://shop.example.com/event/5521904", 200); // 1
+    exchange(&s, "127.0.0.1:50001", Some(1), "GET", "https://shop.example.com/products/1042", 200); // 1
     exchange(&s, "127.0.0.1:50001", Some(1), "POST", "https://shop.example.com/api/Cart", 200); // 2
     exchange(&s, "127.0.0.1:50002", None, "GET", "https://cdn.example.net/app.js", 200); // 3
     exchange(&s, "127.0.0.1:50002", None, "POST", "https://api.example.org/cart/items", 403); // 4

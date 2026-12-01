@@ -30,7 +30,7 @@
 //! closed (it would take opening every component by itself, without following links).
 //!
 //! Refused is `403`, with nothing of the local path in the answer; the reason is in a note
-//! on the exchange. What is not there is `404`, a directory too (there are no listings);
+//! on the exchange. What is not there is `404`, a directory too (no directory is listed);
 //! the path that was looked for is named in the note, not in the answer.
 //!
 //! **Map Remote** ([`remote`]). The request goes to the rule's `to` — its scheme, host and

@@ -53,38 +53,38 @@ fn finds_in_url_headers_and_decoded_bodies() {
     assert!(found.iter().all(|(seq, _)| [7, 15].contains(seq)), "{found:?}");
     // The newest entry first.
     assert!(hits.windows(2).all(|pair| pair[0].seq >= pair[1].seq), "{found:?}");
-    let url = hits.iter().find(|hit| *hit == &Hit { seq: 7, place: Place::Url, line: "https://shop.example.com/event/5521904/checkout".into(), message: None });
+    let url = hits.iter().find(|hit| *hit == &Hit { seq: 7, place: Place::Url, line: "https://shop.example.com/checkout/c-18f2".into(), message: None });
     assert!(url.is_some(), "{hits:?}");
 
     // A response header, with the line it is in.
-    let hits = find(&dir, "seen_fees", false);
+    let hits = find(&dir, "seen_promo", false);
     assert_eq!(places(&hits), [(4, Place::ResponseHeader)]);
-    assert_eq!(hits[0].line, "set-cookie: seen_fees=1; Max-Age=86400; Path=/api; SameSite=Lax");
+    assert_eq!(hits[0].line, "set-cookie: seen_promo=1; Max-Age=86400; Path=/api; SameSite=Lax");
 
     // A request header of the clients that speak HTTP/1.1 (the WebSocket's upgrade is one).
     let found = places(&find(&dir, "curl/8.7.1", false));
     assert_eq!(found, [(14, Place::RequestHeader), (11, Place::RequestHeader), (10, Place::RequestHeader), (9, Place::RequestHeader)]);
 
     // The body that was sent.
-    let hits = find(&dir, "listing_id", false);
+    let hits = find(&dir, "offer_id", false);
     assert_eq!(places(&hits), [(10, Place::RequestBody), (8, Place::RequestBody), (4, Place::RequestBody)]);
-    assert!(hits[0].line.contains(r#""listing_id":"l1""#), "{}", hits[0].line);
+    assert!(hits[0].line.contains(r#""offer_id":"o1""#), "{}", hits[0].line);
 
-    // The listings came gzipped: found in what they say, not in the bytes that were sent.
-    let hits = find(&dir, r#"{"listings":[{"id":"l0""#, false);
+    // The offers came gzipped: found in what they say, not in the bytes that were sent.
+    let hits = find(&dir, r#"{"offers":[{"id":"o0""#, false);
     let found = places(&hits);
     assert!(found.contains(&(3, Place::ResponseBody)), "the gzipped body was not searched decoded: {found:?}");
     let listed = hits.iter().find(|hit| hit.seq == 3).unwrap();
-    assert!(listed.line.contains(r#""id":"l0""#) && listed.line.len() <= 400, "a long line is cut around what was found: {}", listed.line.len());
+    assert!(listed.line.contains(r#""id":"o0""#) && listed.line.len() <= 400, "a long line is cut around what was found: {}", listed.line.len());
 
     // A page that says it on every line (a thousand of them) is not a thousand hits.
-    let hits = find(&dir, "Row 12, two seats", false);
+    let hits = find(&dir, "Size M, in stock", false);
     assert_eq!(places(&hits), vec![(1, Place::ResponseBody); TEXT_HITS]);
-    assert_eq!(hits[0].line, r#"<li class="listing">Row 12, two seats</li>"#);
+    assert_eq!(hits[0].line, r#"<li class="offer">Size M, in stock</li>"#);
 
     // Whatever the case, unless asked otherwise.
-    assert_eq!(places(&find(&dir, "SEEN_Fees", false)), [(4, Place::ResponseHeader)]);
-    assert_eq!(find(&dir, "SEEN_Fees", true), []);
+    assert_eq!(places(&find(&dir, "SEEN_Promo", false)), [(4, Place::ResponseHeader)]);
+    assert_eq!(find(&dir, "SEEN_Promo", true), []);
     assert_eq!(places(&find(&dir, "Max-Age", true)), [(4, Place::ResponseHeader)]);
     assert_eq!(find(&dir, "max-age", true), []);
 
@@ -100,20 +100,20 @@ fn finds_in_url_headers_and_decoded_bodies() {
 #[test]
 fn finds_in_websocket_messages() {
     let (_tmp, dir) = canned();
-    let hits = find(&dir, "another buyer", false);
+    let hits = find(&dir, "another cart", false);
     assert_eq!(places(&hits), [(14, Place::WebSocket)]);
     assert_eq!(hits[0].message, Some(2), "the message's place in the list");
-    assert!(hits[0].line.contains(r#""holder":"another buyer""#), "{}", hits[0].line);
+    assert!(hits[0].line.contains(r#""reason":"in another cart""#), "{}", hits[0].line);
 
     // One hit for each message that has it, in the order they passed.
-    let hits = find(&dir, "\"channel\":\"listings\"", false);
+    let hits = find(&dir, "\"channel\":\"offers\"", false);
     assert_eq!(hits.iter().map(|hit| (hit.seq, hit.place, hit.message)).collect::<Vec<_>>(), [
         (14, Place::WebSocket, Some(0)),
         (14, Place::WebSocket, Some(1)),
         (14, Place::WebSocket, Some(7)),
     ]);
     // The upgrade itself is an exchange like any other.
-    assert!(places(&find(&dir, "room=5521904", false)).contains(&(14, Place::Url)));
+    assert!(places(&find(&dir, "product=1042", false)).contains(&(14, Place::Url)));
 }
 
 /// A session of `exchanges` exchanges, each with `lines` request headers that hold `needle`.

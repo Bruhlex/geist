@@ -163,7 +163,7 @@ fn send_makes_a_recorded_exchange_and_the_tab_shows_its_answer() {
     open.draft.method = "POST".into();
     open.draft.set_url(&site.url("/api/cart?x=1"));
     open.draft.headers = vec![Field::new("X-Zulu", "1"), Field::new("Content-Type", "application/json"), Field { on: false, name: "Cookie".into(), value: "session=demo-0000".into() }, Field::new("accept", "*/*")];
-    open.draft.body = Body::Text("{\"listing_id\":\"l1\"}".into());
+    open.draft.body = Body::Text("{\"offer_id\":\"o1\"}".into());
     open.refresh();
     let id = open.draft.id;
 
@@ -189,7 +189,7 @@ fn send_makes_a_recorded_exchange_and_the_tab_shows_its_answer() {
     assert!(head.starts_with("POST /api/cart?x=1 HTTP/1.1\r\n"), "{head}");
     assert_eq!(names[..3], ["X-Zulu", "Content-Type", "accept"], "{head}");
     assert!(!head.to_ascii_lowercase().contains("cookie"), "a line that is switched off was sent: {head}");
-    assert_eq!(body, b"{\"listing_id\":\"l1\"}");
+    assert_eq!(body, b"{\"offer_id\":\"o1\"}");
 
     // The answer pane: how it went, and the same viewers as the list's detail pane.
     let (said, wrong) = line(&s);
@@ -226,7 +226,7 @@ fn send_makes_a_recorded_exchange_and_the_tab_shows_its_answer() {
     // "Edit in Compose" on the recorded exchange: the same request, as that exchange's client.
     s.edit_in_compose(seq);
     let made = &s.compose.current().unwrap().draft;
-    assert_eq!((made.method.as_str(), made.url.as_str(), &made.body, made.from_seq, made.from_session.as_deref()), ("POST", site.url("/api/cart?x=1").as_str(), &Body::Text("{\"listing_id\":\"l1\"}".into()), Some(seq), Some(s.model.dir())));
+    assert_eq!((made.method.as_str(), made.url.as_str(), &made.body, made.from_seq, made.from_session.as_deref()), ("POST", site.url("/api/cart?x=1").as_str(), &Body::Text("{\"offer_id\":\"o1\"}".into()), Some(seq), Some(s.model.dir())));
     assert_eq!(made.wire_identity(s.model.dir()), (None, Some(seq), None));
     assert_eq!(s.screen, Screen::Compose);
     s.send_draft();
@@ -241,7 +241,7 @@ fn send_makes_a_recorded_exchange_and_the_tab_shows_its_answer() {
 #[test]
 fn repeat_from_traffic_selects_the_new_entry() {
     let Bench { tmp: _tmp, runtime, running, site, mut s } = bench();
-    let first = get(&mut s, &site.url("/listings?sort=price"));
+    let first = get(&mut s, &site.url("/offers?sort=price"));
     s.screen = Screen::Traffic;
     s.select(Some(first));
 
@@ -251,7 +251,7 @@ fn repeat_from_traffic_selects_the_new_entry() {
     let new = s.selected.unwrap();
     pump_until(&mut s, "the repeat to end", |s| ended(s, new));
     let entry = s.model.entry(new).unwrap();
-    assert_eq!((entry.client.as_str(), entry.status, entry.url.as_str()), ("repeat", Some(200), site.url("/listings?sort=price").as_str()));
+    assert_eq!((entry.client.as_str(), entry.status, entry.url.as_str()), ("repeat", Some(200), site.url("/offers?sort=price").as_str()));
     assert_eq!((s.selection(), marks::read(s.model.dir()).unwrap().selection), (vec![new], vec![new]), "selected as a press on its row would select it");
     assert!(s.reveal, "and scrolled into sight");
     assert_eq!(s.status.error, "");

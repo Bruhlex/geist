@@ -40,7 +40,7 @@ fn pairs(fields: &[(&str, &str)]) -> Vec<(String, String)> {
 #[test]
 fn a_draft_from_an_entry_sends_back_the_same_head() {
     // HTTP/1.1: every line, in its order and spelling, and the body's bytes.
-    let body = br#"{"listing_id":"l1","quantity":2}"#;
+    let body = br#"{"offer_id":"o1","quantity":2}"#;
     let lines = [
         ("Host", "api.example.org"),
         ("User-Agent", "curl/8.7.1"),
@@ -48,7 +48,7 @@ fn a_draft_from_an_entry_sends_back_the_same_head() {
         ("X-Trace", "a"),
         ("Content-Type", "application/json"),
         ("X-Trace", "b"),
-        ("Content-Length", "32"),
+        ("Content-Length", "30"),
         ("COOKIE", "session=demo-0000; theme=dark"),
     ];
     let raw = recorded("POST", "https://api.example.org/v1/orders?sort=price&sort=&q=a%20b&flag#top", "HTTP/1.1", &lines);
@@ -69,12 +69,12 @@ fn a_draft_from_an_entry_sends_back_the_same_head() {
         (":method", "GET"),
         (":authority", "shop.example.com"),
         (":scheme", "https"),
-        (":path", "/api/event/5521904/listings?sort=price&quantity=2"),
+        (":path", "/api/products/1042/offers?sort=price&limit=20"),
         ("sec-ch-ua-platform", "\"macOS\""),
         ("user-agent", "Mozilla/5.0"),
         ("accept", "application/json, text/plain, */*"),
     ];
-    let raw = recorded("GET", "https://shop.example.com/api/event/5521904/listings?sort=price&quantity=2", "HTTP/2.0", &h2);
+    let raw = recorded("GET", "https://shop.example.com/api/products/1042/offers?sort=price&limit=20", "HTTP/2.0", &h2);
     let draft = Draft::from_entry(&raw, b"");
     assert_eq!(draft.headers, on(&h2[4..]));
     assert_eq!(draft.body, Body::None);
@@ -258,9 +258,9 @@ fn curl_parse_handles_quoting_and_the_common_flags() {
             method: "GET", url: "https://shop.example.com/api/cart?a=1&b=2",
             headers: &[("Accept", "application/json"), ("X-Note", "it's \"here\" $HOME"), ("X-Plain", "spaced")], body: Body::None, proto: None },
         // As Chrome copies it: a body means POST, with the content type curl would send.
-        Case { command: "curl 'https://shop.example.com/api/cart' -H 'content-type: application/json' --data-raw '{\"listing_id\":\"l1\",\"quantity\":2}' --compressed -k",
+        Case { command: "curl 'https://shop.example.com/api/cart' -H 'content-type: application/json' --data-raw '{\"offer_id\":\"o1\",\"quantity\":2}' --compressed -k",
             method: "POST", url: "https://shop.example.com/api/cart",
-            headers: &[("content-type", "application/json"), ("Accept-Encoding", "deflate, gzip, br, zstd")], body: text("{\"listing_id\":\"l1\",\"quantity\":2}"), proto: None },
+            headers: &[("content-type", "application/json"), ("Accept-Encoding", "deflate, gzip, br, zstd")], body: text("{\"offer_id\":\"o1\",\"quantity\":2}"), proto: None },
         Case { command: "curl -d a=1 -d 'b=two words' https://shop.example.com/form",
             method: "POST", url: "https://shop.example.com/form",
             headers: &[("Content-Type", "application/x-www-form-urlencoded")], body: text("a=1&b=two words"), proto: None },
@@ -319,7 +319,7 @@ fn curl_parse_handles_quoting_and_the_common_flags() {
 fn curl_render_then_parse_round_trips() {
     let mut drafts = Vec::new();
     let mut get = Draft::new(0);
-    get.set_url("https://shop.example.com/api/event/5521904/listings?sort=price&quantity=2");
+    get.set_url("https://shop.example.com/api/products/1042/offers?sort=price&limit=20");
     get.headers = on(&[("accept", "application/json"), ("cookie", "session=demo-0000; theme=dark"), ("x-quote", "it's \"quoted\" $HOME `x` \\ !")]);
     drafts.push(get.clone());
 
@@ -327,7 +327,7 @@ fn curl_render_then_parse_round_trips() {
     post.method = "POST".into();
     post.set_url("https://shop.example.com/api/cart");
     post.headers.push(Field::new("content-type", "application/json"));
-    post.body = Body::Text("{\n  \"listing_id\": \"l1\",\n  \"note\": \"it's\"\n}".into());
+    post.body = Body::Text("{\n  \"offer_id\": \"o1\",\n  \"note\": \"it's\"\n}".into());
     post.proto = Some("h2".into());
     drafts.push(post.clone());
 
@@ -380,7 +380,7 @@ fn curl_render_then_parse_round_trips() {
     params[0].on = false;
     partly.set_params(params);
     let command = curl::render(&partly);
-    assert!(!command.contains("cookie") && !command.contains("sort=price") && command.contains("quantity=2"), "{command}");
+    assert!(!command.contains("cookie") && !command.contains("sort=price") && command.contains("limit=20"), "{command}");
     let mut fields = post.clone();
     fields.body = Body::Form(on(&[("name", "Ada Lovelace"), ("note", "a&b")]));
     assert_eq!(curl::parse(&curl::render(&fields)).unwrap().body, Body::Text("name=Ada+Lovelace&note=a%26b".into()));
@@ -421,7 +421,7 @@ fn saved_requests_round_trip_and_a_corrupt_file_is_set_aside() {
     cart.from_seq = Some(4);
     cart.from_session = Some(PathBuf::from("/tmp/sessions/one"));
     cart.content_length_typed = true;
-    let mut mirrored = draft_named(2, "Listings");
+    let mut mirrored = draft_named(2, "Offers");
     mirrored.identity = Identity::MirrorOf(3);
     mirrored.body = Body::File(PathBuf::from("/tmp/body.json"));
     let saved = Saved {
@@ -442,7 +442,7 @@ fn saved_requests_round_trip_and_a_corrupt_file_is_set_aside() {
     let mut edited = saved.clone();
     assert_eq!((edited.find(2), edited.find(3), edited.find(9), edited.max_id()), (Some((0, 1)), Some((2, 0)), None, 3));
     let mut renamed = mirrored.clone();
-    renamed.name = "Listings, cheapest first".into();
+    renamed.name = "Offers, cheapest first".into();
     edited.put(renamed.clone(), 1);
     assert_eq!(edited.folders[0].drafts[1], renamed, "a saved draft is replaced where it is");
     edited.put(draft_named(4, "New"), 1);

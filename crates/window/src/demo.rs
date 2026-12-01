@@ -53,7 +53,7 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
     }),
     ("proxy-filtered", |s| {
         fill(s);
-        s.filter = TextEdit::new("is:error -host:captcha");
+        s.filter = TextEdit::new("is:error -host:stats");
     }),
     ("proxy-marks", |s| {
         fill(s);
@@ -94,7 +94,7 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         fill(s);
         s.select(Some(4));
         s.status.auto_save = Some(AutoSaveStatus {
-            dir: "/Users/you/Library/Caches/geist/sessions".into(),
+            dir: "~/Library/Caches/geist/sessions".into(),
             keep: Some(10),
             max_bytes: Some(20_000_000_000),
             removed: 3,
@@ -121,7 +121,7 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         if let Ok(mut raw) = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())) {
             if let Some(notes) = raw["notes"].as_array_mut() {
                 notes.push(json!(
-                    "client certificate CN=shop-tester (/Users/you/certs/shop-client.pem), for hosts matching *.example.com (--client-cert), was offered on this request's TLS connection to shop.example.com: the site gets it when it asks for one"
+                    "client certificate CN=shop-tester (~/certs/shop-client.pem), for hosts matching *.example.com (--client-cert), was offered on this request's TLS connection to shop.example.com: the site gets it when it asks for one"
                 ));
             }
             let _ = std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap_or_default());
@@ -131,14 +131,14 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
     }),
     // The tabs of the detail pane, each on the exchange that has most to show there.
     ("proxy-overview", |s| show(s, CART, Tab::Overview)),
-    ("proxy-request-headers", |s| show(s, LISTINGS, Tab::Request)),
+    ("proxy-request-headers", |s| show(s, OFFERS, Tab::Request)),
     ("proxy-request-json", |s| {
         show(s, CART, Tab::Request);
         s.detail.view.request = Viewer::Json;
     }),
     // Sent gzipped, shown decoded and indented.
     ("proxy-response-json", |s| {
-        show(s, LISTINGS, Tab::Response);
+        show(s, OFFERS, Tab::Response);
         s.detail.view.response = Viewer::Json;
     }),
     ("proxy-response-hex", |s| {
@@ -163,9 +163,9 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         s.screen = Screen::Compose;
     }),
     // A recorded request, opened to be changed: its query as rows.
-    ("proxy-compose-draft", |s| compose(s, LISTINGS, Section::Params)),
+    ("proxy-compose-draft", |s| compose(s, OFFERS, Section::Params)),
     ("proxy-compose-headers", |s| {
-        compose(s, LISTINGS, Section::Headers);
+        compose(s, OFFERS, Section::Headers);
         if let Some(open) = s.compose.current_mut() {
             // The cookie is left out of this sending.
             open.toggle_row(List::Headers, 3);
@@ -211,7 +211,7 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         fill(s);
         s.screen = Screen::Compose;
         s.compose.new_draft();
-        s.compose.offer_curl("curl 'https://shop.example.com/api/cart' -H 'content-type: application/json' --data-raw '{\"listing_id\":\"l1\"}'");
+        s.compose.offer_curl("curl 'https://shop.example.com/api/cart' -H 'content-type: application/json' --data-raw '{\"offer_id\":\"o1\"}'");
     }),
     ("proxy-compose-form", |s| {
         fill(s);
@@ -236,7 +236,7 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
     ("proxy-traffic-repeat-menu", |s| {
         fill(s);
         s.select(Some(CART));
-        s.toggle_selected(LISTINGS);
+        s.toggle_selected(OFFERS);
         s.context = Some(rune::PointerPress { x: 330.0, y: 176.0 });
     }),
     ("proxy-repeat-dialog", |s| {
@@ -247,15 +247,15 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
     // Find, open under the list: the whole session searched, and a hit in a body opened.
     ("proxy-find", |s| {
         fill(s);
-        find(s, "listing");
-        let hit = s.find.as_ref().and_then(|find| find.hits.iter().position(|hit| hit.seq == LISTINGS && hit.place == Place::ResponseBody));
+        find(s, "offer");
+        let hit = s.find.as_ref().and_then(|find| find.hits.iter().position(|hit| hit.seq == OFFERS && hit.place == Place::ResponseBody));
         s.open_hit(hit.unwrap_or(0));
     }),
     // The menu of the list's rows on three selected exchanges, two of them marked.
     ("proxy-context-menu", |s| {
         fill(s);
         marked(s);
-        s.select_many(&[CART, LISTINGS, 7]);
+        s.select_many(&[CART, OFFERS, 7]);
         s.context = Some(rune::PointerPress { x: 300.0, y: 206.0 });
     }),
     // The same, asked for in the window's last corner: it opens where there is room.
@@ -292,7 +292,7 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         s.select(Some(CART));
         // As the real window says it; the directory is not looked into from a scene.
         let mut panel = Certificate::of(None);
-        (panel.path, panel.exists) = (Some("/Users/you/Library/Application Support/geist/ca.pem".into()), true);
+        (panel.path, panel.exists) = (Some("~/Library/Application Support/geist/ca.pem".into()), true);
         s.certificate = Some(panel);
     }),
     // "Chrome extension…" with an extension connected. The paths are said, not looked into.
@@ -301,15 +301,15 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
         s.select(Some(CART));
         chrome(s);
         s.extension = Some(Extension {
-            folder: Some("/Users/you/geist/extension".into()),
-            config_dir: Some("/Users/you/Library/Application Support/geist".into()),
+            folder: Some("~/geist/extension".into()),
+            config_dir: Some("~/Library/Application Support/geist".into()),
         });
     }),
     // The same before anything is connected: what the person does first.
     ("proxy-extension-panel-waiting", |s| {
         fill(s);
         s.status.bridge = Some(BridgeStatus { addr: "127.0.0.1:7778".into(), connected: false, browser: None });
-        s.extension = Some(Extension { folder: Some("/Users/you/geist/extension".into()), config_dir: Some("/Users/you/Library/Application Support/geist".into()) });
+        s.extension = Some(Extension { folder: Some("~/geist/extension".into()), config_dir: Some("~/Library/Application Support/geist".into()) });
     }),
     // Identity with Chrome chosen: what Chrome will not send as written, before sending.
     ("proxy-compose-chrome-identity", |s| {
@@ -346,7 +346,7 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
                 status_text: "OK".into(),
                 url: "https://shop.example.com/api/cart".into(),
                 headers: vec![("cache-control".into(), "no-store".into()), ("content-type".into(), "application/json".into()), ("x-request-id".into(), "demo-7f3a".into())],
-                body: br#"{"cart_id":"c-18f2","items":[{"listing_id":"l1","quantity":2}],"total":"184.00"}"#.to_vec(),
+                body: br#"{"cart_id":"c-18f2","items":[{"offer_id":"o1","quantity":2}],"total":"99.00"}"#.to_vec(),
                 truncated: false,
             };
             open.answer = Some(Answer {
@@ -425,7 +425,7 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
     // Menu, "Export HAR…", with three exchanges selected and a filter typed.
     ("proxy-export-har", |s| {
         fill(s);
-        s.select_many(&[CART, LISTINGS, 7]);
+        s.select_many(&[CART, OFFERS, 7]);
         s.filter = TextEdit::new("host:shop");
         s.ask_export_har();
     }),
@@ -572,7 +572,7 @@ pub const SCENES: &[(&str, fn(&mut WinState))] = &[
 
 /// The exchanges of the canned session that rules touched ([`ruled`]), by their numbers.
 pub const RULED: [u64; 5] = [2, REWRITTEN, BLOCKED, 9, 12];
-pub const REWRITTEN: u64 = LISTINGS;
+pub const REWRITTEN: u64 = OFFERS;
 pub const BLOCKED: u64 = 7;
 /// The two exchanges that are held: one at its response, one at its request.
 pub const HELD_RESPONSE: u64 = 15;
@@ -582,14 +582,14 @@ pub const HELD_REQUEST: u64 = 16;
 fn demo_rules() -> Value {
     json!({"version": 1,
         "block": [
-            {"match": {"host": "shop.example.com", "path": "/event/*/checkout"}},
+            {"match": {"host": "shop.example.com", "path": "/checkout/*"}},
             {"match": {"host": "*.ads.example"}, "action": "drop"},
             {"on": false, "match": {"host": "telemetry.example.net", "method": "POST"}}],
-        "map_local": [{"match": {"scheme": "https", "host": "shop.example.com", "path": "/assets/app.*.js"}, "path": "/Users/you/site/dist/app.js", "content_type": "text/javascript"}],
+        "map_local": [{"match": {"scheme": "https", "host": "shop.example.com", "path": "/assets/app.*.js"}, "path": "/srv/shop/dist/app.js", "content_type": "text/javascript"}],
         "map_remote": [{"match": {"host": "api.example.org", "path": "/v1/*"}, "to": "http://127.0.0.1:3000/v1"}],
-        "rewrite": [{"match": {"host": "shop.example.com", "path": "/api/event/*/listings"}, "steps": [
+        "rewrite": [{"match": {"host": "shop.example.com", "path": "/api/products/*/offers"}, "steps": [
             {"where": "request", "what": "header", "op": "set", "name": "X-Debug", "value": "1"},
-            {"where": "request", "what": "query", "op": "set", "name": "quantity", "value": "4"},
+            {"where": "request", "what": "query", "op": "set", "name": "limit", "value": "50"},
             {"where": "response", "what": "body", "op": "replace", "find": "\"price\":\\d+", "regex": true, "value": "\"price\":1"},
             {"where": "response", "what": "header", "op": "remove", "name": "vary"}]}],
         "breakpoints": [{"match": {"host": "shop.example.com", "path": "/api/checkout/*"}, "request": true, "response": true}],
@@ -602,7 +602,7 @@ fn demo_rules() -> Value {
 }
 
 /// The body the held request carries.
-const PAYING: &str = r#"{"cart_id":"c-18f2","method":"card","amount":"184.00","currency":"EUR"}"#;
+const PAYING: &str = r#"{"cart_id":"c-18f2","method":"card","amount":"99.00","currency":"EUR"}"#;
 
 /// What the scenes' proxy "holds": as `breakpoints list` words it.
 fn demo_held() -> Vec<HeldItem> {
@@ -712,17 +712,17 @@ pub fn ruled(dir: &Path) -> io::Result<()> {
                 // A header set and a query parameter set on the way out; on the way back
                 // the prices replaced in the body (decoded, so it is delivered without its
                 // coding) and a header removed.
-                let url = record["url"].as_str().unwrap_or_default().replace("quantity=2", "quantity=4");
+                let url = record["url"].as_str().unwrap_or_default().replace("limit=20", "limit=50");
                 let sent = with(&record["req_headers"], &|lines| {
                     for line in lines.iter_mut().filter(|line| named(line, ":path")) {
-                        line[1] = line[1].as_str().unwrap_or_default().replace("quantity=2", "quantity=4").into();
+                        line[1] = line[1].as_str().unwrap_or_default().replace("limit=20", "limit=50").into();
                     }
                     lines.push(json!(["X-Debug", "1"]));
                 });
                 record["sent"] = json!({"method": record["method"], "url": url, "headers": sent});
                 let body = String::from_utf8_lossy(&json_body(3_482 * 4)).into_owned();
                 let mut changed = String::with_capacity(body.len());
-                // "price":157.5 becomes "price":1.5: the whole part is what the rule finds.
+                // "price":49.5 becomes "price":1.5: the whole part is what the rule finds.
                 let mut rest = body.as_str();
                 while let Some(at) = rest.find("\"price\":") {
                     let (before, after) = rest.split_at(at + 8);
@@ -899,7 +899,7 @@ fn browser_sheet(s: &mut WinState, running: bool) {
     sheet.executable = TextEdit::new("/Applications/Google Chrome.app");
     sheet.default_executable = Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
     sheet.hosts = TextEdit::new("video.example.com, www.example.org");
-    sheet.profile = "/Users/you/Library/Application Support/geist/browser-profile".into();
+    sheet.profile = "~/Library/Application Support/geist/browser-profile".into();
     sheet.port = Some(9999);
     if running {
         sheet.running = Some(crate::browser_ui::RunningBrowser {
@@ -976,7 +976,7 @@ fn marked(s: &mut WinState) {
 }
 
 /// The exchanges of the canned session the scenes open, by their numbers.
-const LISTINGS: u64 = 3;
+const OFFERS: u64 = 3;
 const CART: u64 = 4;
 const HERO: u64 = 5;
 const FONT: u64 = 6;
@@ -1009,16 +1009,16 @@ fn saved(s: &mut WinState) {
         draft
     };
     let shop = vec![
-        made(100, "Listings, cheapest first", "curl 'https://shop.example.com/api/event/5521904/listings?sort=price&quantity=2' -H 'accept: application/json'"),
-        made(101, "Add to cart", "curl https://shop.example.com/api/cart -H 'content-type: application/json' --data-raw '{\"listing_id\":\"l1\",\"quantity\":2}'"),
-        made(102, "Change quantity", "curl -X PATCH https://shop.example.com/api/cart/l1 -H 'content-type: application/json' --data-raw '{\"quantity\":4}'"),
+        made(100, "Offers, cheapest first", "curl 'https://shop.example.com/api/products/1042/offers?sort=price&limit=20' -H 'accept: application/json'"),
+        made(101, "Add to cart", "curl https://shop.example.com/api/cart -H 'content-type: application/json' --data-raw '{\"offer_id\":\"o1\",\"quantity\":2}'"),
+        made(102, "Change quantity", "curl -X PATCH https://shop.example.com/api/cart/o1 -H 'content-type: application/json' --data-raw '{\"quantity\":4}'"),
         made(103, "Empty the cart", "curl -X DELETE https://shop.example.com/api/cart"),
         made(104, "Checkout status", "curl https://shop.example.com/api/checkout/status"),
     ];
-    let captcha = vec![made(110, "Interstitial", "curl https://geo.captcha.example.org/interstitial/ -d 'cid=demo&hash=0000'")];
+    let analytics = vec![made(110, "Page view", "curl https://stats.example.org/v1/collect -d 'event=page_view&path=%2Fcart'")];
     s.compose.saved.folders = vec![
         Folder { name: "Shop".into(), drafts: shop.clone() },
-        Folder { name: "Captcha".into(), drafts: captcha.clone() },
+        Folder { name: "Analytics".into(), drafts: analytics.clone() },
         Folder { name: "Scratch".into(), drafts: Vec::new() },
     ];
     let moment = now();
@@ -1027,7 +1027,7 @@ fn saved(s: &mut WinState) {
         sent(&shop[1], 4, 20, Some(201)),
         sent(&shop[0], 3, 140, Some(200)),
         sent(&shop[4], 7, 900, Some(403)),
-        sent(&captcha[0], 8, 4_000, Some(200)),
+        sent(&analytics[0], 8, 4_000, Some(200)),
         sent(&shop[3], 10, 9_000, Some(500)),
         sent(&shop[2], 11, 100_000, Some(0)),
     ];
@@ -1112,7 +1112,7 @@ struct Canned {
 
 const CHROME: &str = "127.0.0.1:52011";
 const CHROME_CDN: &str = "127.0.0.1:52012";
-const CHROME_CAPTCHA: &str = "127.0.0.1:52013";
+const CHROME_STATS: &str = "127.0.0.1:52013";
 const CHROME_SOCKET: &str = "127.0.0.1:52014";
 const CURL: &str = "127.0.0.1:52040";
 const CURL_TLS: &str = "127.0.0.1:52041";
@@ -1128,12 +1128,12 @@ const PIXEL: &str = "10.77.0.3:40112";
 const EXCHANGES: [Canned; 12] = [
     Canned { conn: Some(1), client: CHROME, method: "GET", url: "https://shop.example.com/", h1: false, status: 200, content_type: "text/html; charset=utf-8", res_bytes: 49_254, ms: 310, at: 0 },
     Canned { conn: Some(1), client: CHROME, method: "GET", url: "https://shop.example.com/assets/app.3f9a1c.js", h1: false, status: 200, content_type: "text/javascript", res_bytes: 217_088, ms: 88, at: 340 },
-    Canned { conn: Some(1), client: CHROME, method: "GET", url: "https://shop.example.com/api/event/5521904/listings?sort=price&quantity=2", h1: false, status: 200, content_type: "application/json", res_bytes: 3_482, ms: 128, at: 610 },
+    Canned { conn: Some(1), client: CHROME, method: "GET", url: "https://shop.example.com/api/products/1042/offers?sort=price&limit=20", h1: false, status: 200, content_type: "application/json", res_bytes: 3_482, ms: 128, at: 610 },
     Canned { conn: Some(1), client: CHROME, method: "POST", url: "https://shop.example.com/api/cart", h1: false, status: 201, content_type: "application/json", res_bytes: 1_240, ms: 182, at: 2_150 },
     Canned { conn: Some(2), client: CHROME_CDN, method: "GET", url: "https://cdn.example.net/img/hero.png", h1: false, status: 200, content_type: "image/png", res_bytes: 0, ms: 61, at: 2_180 },
     Canned { conn: Some(2), client: CHROME_CDN, method: "GET", url: "https://cdn.example.net/fonts/inter-var.woff2", h1: false, status: 200, content_type: "font/woff2", res_bytes: 18_432, ms: 22, at: 2_195 },
-    Canned { conn: Some(1), client: CHROME, method: "GET", url: "https://shop.example.com/event/5521904/checkout", h1: false, status: 403, content_type: "application/json", res_bytes: 1_126, ms: 95, at: 4_020 },
-    Canned { conn: Some(3), client: CHROME_CAPTCHA, method: "POST", url: "https://geo.captcha.example.org/interstitial/", h1: false, status: 200, content_type: "application/json", res_bytes: 412, ms: 140, at: 4_300 },
+    Canned { conn: Some(1), client: CHROME, method: "GET", url: "https://shop.example.com/checkout/c-18f2", h1: false, status: 403, content_type: "application/json", res_bytes: 1_126, ms: 95, at: 4_020 },
+    Canned { conn: Some(3), client: CHROME_STATS, method: "POST", url: "https://stats.example.org/v1/collect", h1: false, status: 200, content_type: "application/json", res_bytes: 412, ms: 140, at: 4_300 },
     Canned { conn: None, client: CURL, method: "GET", url: "http://api.example.org/v1/status", h1: true, status: 200, content_type: "application/json", res_bytes: 87, ms: 35, at: 6_000 },
     Canned { conn: Some(4), client: CURL_TLS, method: "POST", url: "https://api.example.org/v1/orders", h1: true, status: 500, content_type: "text/plain", res_bytes: 21, ms: 1_412, at: 7_250 },
     Canned { conn: Some(4), client: CURL_TLS, method: "GET", url: "https://api.example.org/v1/orders/7781", h1: true, status: 0, content_type: "", res_bytes: 0, ms: 30_002, at: 9_100 },
@@ -1152,7 +1152,7 @@ const DEVICE_EXCHANGES: [Canned; 4] = [
 ];
 
 /// The body every canned POST sends.
-const POSTED: &[u8] = br#"{"listing_id":"l1","quantity":2,"fees":true}"#;
+const POSTED: &[u8] = br#"{"offer_id":"o1","quantity":2,"notify":true}"#;
 
 fn meta(client: &str, conn: Option<u64>, stream: Option<u32>, method: &str, url: &str, h1: bool) -> ExchangeMeta {
     let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
@@ -1191,12 +1191,12 @@ fn meta(client: &str, conn: Option<u64>, stream: Option<u32>, method: &str, url:
     }
 }
 
-/// A list of listings as JSON, `len` bytes of it.
+/// A list of offers as JSON, `len` bytes of it.
 fn json_body(len: usize) -> Vec<u8> {
     const END: &str = r#"],"pad":""#;
-    let mut out = String::from(r#"{"listings":["#);
+    let mut out = String::from(r#"{"offers":["#);
     for n in 0.. {
-        let item = format!(r#"{}{{"id":"l{n}","row":"{}","price":{}.5,"fees":true}}"#, if n > 0 { "," } else { "" }, 12 + n % 9, 150 + n * 7 % 90);
+        let item = format!(r#"{}{{"id":"o{n}","size":"{}","price":{}.5,"shipping":true}}"#, if n > 0 { "," } else { "" }, ["S", "M", "L", "XL"][n % 4], 42 + n * 7 % 30);
         if out.len() + item.len() + END.len() + 2 > len {
             break;
         }
@@ -1244,7 +1244,7 @@ fn png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> 
     out
 }
 
-/// The shop's picture: an evening sky, a sun, and the rows of a stand.
+/// The shop's picture: an evening sky, a sun, and rows of shelves under it.
 fn hero() -> Vec<u8> {
     png(480, 270, |x, y| {
         let (fx, fy) = (x as f32, y as f32);
@@ -1253,7 +1253,7 @@ fn hero() -> Vec<u8> {
         if (fx - 350.0).hypot(fy - 96.0) < 38.0 {
             [246, 178, 72]
         } else if y > 170 && (y - 170) % 20 < 12 && x % 26 < 18 {
-            // A seat; the nearer rows are lighter.
+            // A shelf; the nearer rows are lighter.
             let near = ((y - 170) / 20) as u8;
             [52 + near * 14, 96 + near * 12, 150 + near * 10]
         } else if y > 164 {
@@ -1295,7 +1295,7 @@ fn answer(c: &Canned) -> (Vec<Header>, Vec<u8>) {
             return (headers, body);
         }
         t if t.contains("json") => {
-            if c.url.contains("/listings") {
+            if c.url.contains("/offers") {
                 // The one answer that came compressed.
                 headers.push(Header::new("content-encoding", b"gzip"));
                 headers.push(Header::new("vary", b"accept-encoding"));
@@ -1303,12 +1303,12 @@ fn answer(c: &Canned) -> (Vec<Header>, Vec<u8>) {
             }
             if c.status == 201 {
                 headers.push(Header::new("set-cookie", b"cart=demo-1111; Path=/; Secure; HttpOnly"));
-                headers.push(Header::new("set-cookie", b"seen_fees=1; Max-Age=86400; Path=/api; SameSite=Lax"));
+                headers.push(Header::new("set-cookie", b"seen_promo=1; Max-Age=86400; Path=/api; SameSite=Lax"));
             }
             return (headers, json_body(c.res_bytes));
         }
-        t if t.contains("html") => b"<li class=\"listing\">Row 12, two seats</li>\n",
-        t if t.contains("javascript") => b"export const listing=(row,price)=>({row,price});\n",
+        t if t.contains("html") => b"<li class=\"offer\">Size M, in stock</li>\n",
+        t if t.contains("javascript") => b"export const offer=(size,price)=>({size,price});\n",
         _ => b"internal server error\n",
     };
     (headers, unit.iter().copied().cycle().take(c.res_bytes).collect())
@@ -1394,7 +1394,7 @@ struct Connection {
 const CONNECTIONS: [Connection; 6] = [
     Connection { id: 1, client: CHROME, process: Some((4211, "Google Chrome")), peer: None, intercepted: true, host: "shop.example.com", h2: true, identity: ("mirrored", None, ""), at: 0 },
     Connection { id: 2, client: CHROME_CDN, process: Some((4211, "Google Chrome")), peer: None, intercepted: true, host: "cdn.example.net", h2: true, identity: ("mirrored", None, ""), at: 2_170 },
-    Connection { id: 3, client: CHROME_CAPTCHA, process: Some((4211, "Google Chrome")), peer: None, intercepted: true, host: "geo.captcha.example.org", h2: true, identity: ("nearest", Some("chrome_149"), "the client's ClientHello has an extension the upstream client cannot send"), at: 4_290 },
+    Connection { id: 3, client: CHROME_STATS, process: Some((4211, "Google Chrome")), peer: None, intercepted: true, host: "stats.example.org", h2: true, identity: ("nearest", Some("chrome_149"), "the client's ClientHello has an extension the upstream client cannot send"), at: 4_290 },
     Connection { id: 4, client: CURL_TLS, process: Some((5120, "curl")), peer: None, intercepted: true, host: "api.example.org", h2: false, identity: ("plain", None, "the client is not a browser: it is sent on as it came"), at: 7_240 },
     Connection { id: 5, client: PHONE, process: None, peer: None, intercepted: true, host: "m.example.com", h2: true, identity: ("nearest", Some("safari_ios_18"), "the client's cipher suite order cannot be mirrored exactly"), at: 11_390 },
     Connection { id: 6, client: CHROME_SOCKET, process: Some((4211, "Google Chrome")), peer: None, intercepted: true, host: "live.example.com", h2: false, identity: ("mirrored", None, ""), at: 12_040 },
@@ -1557,14 +1557,14 @@ impl Connection {
 fn socket_frames() -> Vec<(u64, bool, &'static str, Vec<u8>)> {
     let text = |t: &str| t.as_bytes().to_vec();
     vec![
-        (12_070, true, "text", text(r#"{"type":"subscribe","channel":"listings","event":5521904}"#)),
-        (12_092, false, "text", text(r#"{"type":"subscribed","channel":"listings","snapshot":{"available":412,"lowest":182.5,"sections":["A","B","C"]}}"#)),
-        (13_510, false, "text", text(r#"{"type":"update","listing":{"id":"l1","row":"12","price":182.5,"left":2},"reason":"held","holder":"another buyer"}"#)),
+        (12_070, true, "text", text(r#"{"type":"subscribe","channel":"offers","product":1042}"#)),
+        (12_092, false, "text", text(r#"{"type":"subscribed","channel":"offers","snapshot":{"in_stock":412,"lowest":42.5,"sizes":["S","M","L","XL"]}}"#)),
+        (13_510, false, "text", text(r#"{"type":"update","offer":{"id":"o1","size":"M","price":49.5,"stock":2},"reason":"in another cart"}"#)),
         (14_200, false, "binary", font_file(48)),
         (15_000, true, "ping", Vec::new()),
         (15_004, false, "pong", Vec::new()),
-        (16_820, false, "text", text(r#"{"type":"update","listing":{"id":"l1","row":"12","price":182.5,"left":0},"reason":"sold"}"#)),
-        (18_400, true, "text", text(r#"{"type":"unsubscribe","channel":"listings"}"#)),
+        (16_820, false, "text", text(r#"{"type":"update","offer":{"id":"o1","size":"M","price":49.5,"stock":0},"reason":"sold out"}"#)),
+        (18_400, true, "text", text(r#"{"type":"unsubscribe","channel":"offers"}"#)),
         (20_340, true, "close", vec![0x03, 0xe8]),
         (20_346, false, "close", vec![0x03, 0xe8]),
     ]
@@ -1783,7 +1783,7 @@ fn canned_as(dir: &Path, devices: bool, h3: bool) -> io::Result<()> {
         ms: 12_400,
     })?;
     times.push((11_900, Some(12_400), None));
-    let mut socket = session.begin(meta(CHROME_SOCKET, Some(6), None, "GET", "https://live.example.com/socket?room=5521904", true))?;
+    let mut socket = session.begin(meta(CHROME_SOCKET, Some(6), None, "GET", "https://live.example.com/socket?product=1042", true))?;
     socket.identity("mirrored");
     socket.response_head(101, vec![Header::new("upgrade", b"websocket"), Header::new("connection", b"Upgrade")]);
     let socket_seq = socket.seq();

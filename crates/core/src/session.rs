@@ -5,8 +5,8 @@
 //!   head byte for byte as it was received in `raw/NNNNNN.reqhead` (also when the proxy
 //!   refused it), and the bodies as untouched bytes in `raw/NNNNNN.req` / `.res`, written
 //!   as they pass.
-//! - `index.jsonl` and `http/NNNNNN.txt` are the readable rendering, in the format of the
-//!   engine's inspector.
+//! - `index.jsonl` and `http/NNNNNN.txt` are the readable rendering: plain text, for a
+//!   person or an agent to read with ordinary tools.
 //!
 //! An exchange's files are written before its index line, and the line in one `write`, so a
 //! reader never sees a line without its files or half a line. Everything holds cookies and

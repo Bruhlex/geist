@@ -112,15 +112,15 @@ fn json_is_recognised_without_a_content_type() {
     assert_eq!(viewers::kind_of(None, b"a=1&b=2"), Kind::Text);
 
     // And through a session: no content type at all, and the JSON viewer is offered.
-    let (_tmp, reader) = session("GET", "https://example.com/", &[], b"", &[], br#"{"listing":{"row":"12"}}"#);
+    let (_tmp, reader) = session("GET", "https://example.com/", &[], b"", &[], br#"{"offer":{"size":"M"}}"#);
     let page = response_page(&reader, Viewer::Json);
     assert_eq!(page.choices, [Viewer::Headers, Viewer::Json, Viewer::Text, Viewer::Hex]);
     assert_eq!(page.viewer, Viewer::Json);
-    assert_eq!(text_of(&page), "{\n  \"listing\": {\n    \"row\": \"12\"\n  }\n}");
+    assert_eq!(text_of(&page), "{\n  \"offer\": {\n    \"size\": \"M\"\n  }\n}");
     let (label, copied) = page.copy.as_ref().unwrap();
     assert_eq!((*label, &**copied), ("Copy JSON", text_of(&page)));
     // As text it is what was sent.
-    assert_eq!(text_of(&response_page(&reader, Viewer::Text)), r#"{"listing":{"row":"12"}}"#);
+    assert_eq!(text_of(&response_page(&reader, Viewer::Text)), r#"{"offer":{"size":"M"}}"#);
 }
 
 #[test]
@@ -195,7 +195,7 @@ fn viewer_caps_what_it_renders() {
     assert!(page.notes.iter().any(|note| note == "showing the first 64.0 KB of 1.0 MB"), "{:?}", page.notes);
 
     // JSON that is far too large to lay out is cut after it is indented, and says so too.
-    let items: Vec<String> = (0..40_000).map(|i| format!(r#"{{"id":{i},"row":"12"}}"#)).collect();
+    let items: Vec<String> = (0..40_000).map(|i| format!(r#"{{"id":{i},"size":"M"}}"#)).collect();
     let json = format!("[{}]", items.join(","));
     let (_tmp, reader) = session("GET", "https://example.com/all", &[], b"", &[("content-type", "application/json")], json.as_bytes());
     let page = response_page(&reader, Viewer::Json);
@@ -214,7 +214,7 @@ fn viewer_caps_what_it_renders() {
 
 #[test]
 fn gzip_brotli_and_zstd_bodies_are_shown_decoded() {
-    let plain = br#"{"listings":[{"id":"l1","row":"12","price":182.5}]}"#;
+    let plain = br#"{"offers":[{"id":"o1","size":"M","price":49.5}]}"#;
     let brotli = {
         let mut out = Vec::new();
         brotli::CompressorWriter::new(&mut out, 4096, 5, 22).write_all(plain).unwrap();
@@ -248,9 +248,9 @@ fn gzip_brotli_and_zstd_bodies_are_shown_decoded() {
     let (_tmp, reader) = session("GET", "https://example.com/", &[], b"", &[("content-encoding", "gzip")], &gzip(plain));
     let page = response_page(&reader, Viewer::Json);
     assert_eq!(page.choices, [Viewer::Headers, Viewer::Json, Viewer::Text, Viewer::Hex]);
-    assert!(text_of(&page).starts_with("{\n  \"listings\": ["));
+    assert!(text_of(&page).starts_with("{\n  \"offers\": ["));
     assert!(page.notes.iter().any(|note| note.starts_with("decoded from gzip (")), "{:?}", page.notes);
-    assert!(text_of(&response_page(&reader, Viewer::Hex)).starts_with("00000000  7b 22 6c 69 73 74 69 6e"));
+    assert!(text_of(&response_page(&reader, Viewer::Hex)).starts_with("00000000  7b 22 6f 66 66 65 72 73"));
 }
 
 #[test]
@@ -286,8 +286,8 @@ fn a_body_that_does_not_decode_is_shown_raw_with_a_note() {
 fn query_and_form_keep_order_and_duplicates() {
     let pairs = |list: &[(&str, &str)]| list.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect::<Vec<_>>();
     assert_eq!(
-        viewers::query("https://shop.example.com/api/listings?sort=price&quantity=2&sort=row&empty=&flag&q=two+seats%20%26%20more&caf%C3%A9=%E2%82%AC#top"),
-        pairs(&[("sort", "price"), ("quantity", "2"), ("sort", "row"), ("empty", ""), ("flag", ""), ("q", "two seats & more"), ("café", "€")])
+        viewers::query("https://shop.example.com/api/offers?sort=price&limit=20&sort=size&empty=&flag&q=red+shoes%20%26%20more&caf%C3%A9=%E2%82%AC#top"),
+        pairs(&[("sort", "price"), ("limit", "20"), ("sort", "size"), ("empty", ""), ("flag", ""), ("q", "red shoes & more"), ("café", "€")])
     );
     assert_eq!(viewers::query("https://example.com/path"), pairs(&[]));
     assert_eq!(viewers::query("https://example.com/path?"), pairs(&[]));

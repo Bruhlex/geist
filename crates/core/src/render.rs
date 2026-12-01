@@ -1,6 +1,5 @@
-//! The readable layer of a session: one exchange as text, in the format of the engine's
-//! inspector (`internal/devtools/recorder_on.go`), so an agent reads a proxy session the
-//! way it reads an engine run.
+//! The readable layer of a session: one exchange as text, in the session's readable format,
+//! so a person or an agent can read a proxy session with ordinary tools.
 //!
 //! Nothing here is read back by the program. The lossless layer is `raw/`; this one may
 //! cut, decode and indent, and says so where it does.
@@ -931,7 +930,7 @@ mod tests {
     }
 
     #[test]
-    fn times_are_written_like_the_inspector() {
+    fn times_are_written_to_the_millisecond_with_their_offset() {
         let t = datetime!(2026-11-29 09:05:03.0074 UTC);
         assert_eq!(index_time(t), "2026-11-29T09:05:03.007Z");
         assert_eq!(stamp(t), "09:05:03.007");

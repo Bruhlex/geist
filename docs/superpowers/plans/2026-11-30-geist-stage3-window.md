@@ -15,17 +15,17 @@ crate `crates/window` with Rune, with all logic in a Rune-free model that is uni
 
 **Tech Stack:** Rust 2024, the existing workspace (`core`, `cli`, `fingerprint`), tokio,
 `flate2` (already there) for permessage-deflate, `libc` for the macOS process lookup, Rune
-at the revision `gui-rune/Cargo.toml` pins (`73bf4e5b540a1998ee8b13ed3f3bf5b471f7a156`).
+at the revision `73bf4e5b540a1998ee8b13ed3f3bf5b471f7a156`.
 
 **Spec:** `docs/superpowers/specs/2026-11-29-geist-design.md` (sections "Window",
 "Data API", "Command line", the Charles table rows for stage 3).
 
 ## Global Constraints
 
-- Everything in `geist/`. No code shared with `gui-rune/` or the Go engine: what the
-  window needs from `gui-rune/src/theme.rs` (colours, type, spacing) is copied, not linked.
-  `gui-rune/src/devtools/` is the reference for how a Rune window, its list, its headless
-  scenes (`--scene NAME --snap out.png`) and its caches are built.
+- Everything in `geist/`. No code shared with other programs: what the window takes from
+  an existing Rune app's theme (colours, type, spacing) is copied, not linked. That app is
+  the reference for how a Rune window, its list, its headless scenes (`--scene NAME --snap
+  out.png`) and its caches are built.
 - No commits, no worktree; work in the tree as it is. Do not touch files outside
   `geist/` and `docs/`.
 - Tests never touch the real keychain, the real network settings, real websites, or
@@ -211,7 +211,7 @@ selection shapes differ from the above in field names, follows powhttp and notes
 
 **Files:**
 - Create: `crates/window/Cargo.toml`, `crates/window/src/{main,model,feed,theme}.rs`, `crates/window/src/model_tests.rs`
-- Modify: `geist/Cargo.toml` (member, Rune dependencies and the `[patch.crates-io]` block copied from `gui-rune/Cargo.toml`, `opt-level = 3` for Rune's packages by name), `crates/cli/src/main.rs` (`window` subcommand)
+- Modify: `geist/Cargo.toml` (member, Rune dependencies and the `[patch.crates-io]` block Rune's revision needs, `opt-level = 3` for Rune's packages by name), `crates/cli/src/main.rs` (`window` subcommand)
 
 **Interfaces:**
 - Produces, in `model.rs` (no Rune types):
@@ -242,7 +242,7 @@ selection shapes differ from the above in field names, follows powhttp and notes
 Layout as in the spec's mock-up: toolbar (recording dot and button, the proxy's address,
 `Structure | Sequence`, filter field, pause = `record off`, clear, a menu with "Open
 session…", "System proxy", "Copy Data API address"), the list on the left (virtualised, as
-`gui-rune/src/devtools/requests.rs` does it; a row shows method, path or URL, status,
+the reference app's request list does it; a row shows method, path or URL, status,
 duration, size, `h2`/`h1`, a bookmark star, the highlight as a coloured edge, struck rows
 dimmed and struck through), the detail pane on the right (Task 7 fills it; here the tab bar
 and the one-line summary `200 · 182 ms · 1.2 KB · h2 · mirrored`), a status line at the

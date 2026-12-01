@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Work only inside `geist/`. No code shared with `gui-rune` or the Go engine.
+- Work only inside `geist/`. No code shared with other programs.
 - Never touch the real macOS keychain, system proxy settings or `~/Library/Application Support/geist`; never run `ca install` / `ca uninstall`; tests bind loopback only and talk to no real website. The CA key never leaves its directory.
 - No commits, no pushes. The user decides.
 - TDD: a test is seen failing before the code that satisfies it. Whole workspace green (`cargo test --workspace`) and `cargo build --workspace --all-targets` without warnings at the end of every task.

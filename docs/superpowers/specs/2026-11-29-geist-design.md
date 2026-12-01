@@ -5,8 +5,8 @@
 
 ## Intent
 
-The team uses Charles to read what real clients send — a browser on the target site, a
-store's phone app — and then rebuilds that in its own client. Charles is in the way: it is a closed
+The team uses Charles to read what real clients send — a browser on a site, a phone
+app — and then rebuilds that in its own client. Charles is in the way: it is a closed
 program, an agent cannot read its sessions, and it neither shows nor preserves the things
 that matter most here (the client's TLS fingerprint, its HTTP/2 settings, its exact header
 order). It also talks to the site with its own TLS stack, so the site sees Charles rather
@@ -16,17 +16,15 @@ The team wants its own: a standalone program that intercepts **other programs' t
 way Charles does, with a graphical and a command-line interface, with HTTP/3. Start by copying
 what Charles does; more features will follow.
 
-It is a sibling of the inspector in `2026-11-29-devtools-design.md`, not a part of it. The
-inspector records what the sibling app itself sends, from inside the engine and without certificates.
-This records what anything else sends, as a man-in-the-middle, and needs a certificate
-authority. They share one thing on purpose: the session files on disk.
+It records what other programs send, as a man-in-the-middle, and needs a certificate
+authority. What it keeps on disk is a session format designed to be read by people and agents.
 
 ## Decided with the user (2026-11-29)
 
-- It reads **foreign programs**, like Charles — not only its sibling app.
-- **A standalone program.** Not a module of the sibling app, not part of the engine.
+- It reads **foreign programs**, like Charles.
+- **A standalone program.** Not a module of another application.
 - **Rust only.** No Go, no Python.
-- **Graphical and command-line** interface; the look takes its cues from the sibling app.
+- **Graphical and command-line** interface; the look takes its cues from an existing Rune app.
 - **An existing Rust TLS client** makes the connection to the site.
 - **HTTP/3** is wanted.
 - **Copy Charles** rather than invent; the feature table below is the target.
@@ -38,13 +36,13 @@ Claude's calls, to be checked when reading:
 
 - **Team tool.** It installs a certificate authority and reads other programs' traffic; it is
   built for the developers' own machines and devices, with no installer or licensing.
-- **It lives in this repository** as its own Cargo workspace in `geist/`, sharing no
-  code with `gui-rune` or the Go engine, so it can move to a repository of its own later.
-- **Same UI toolkit as the app (Rune).** That is what "inspired by our interface" costs least
+- **It lives in its own Cargo workspace** in `geist/`, sharing no code with other
+  programs, so it can move to a repository of its own later.
+- **Same UI toolkit as an existing app (Rune).** That is what "inspired by our interface" costs least
   with: the theme, the list and table patterns and the window chrome can be carried over by
   copying, without a dependency between the two programs.
-- **Sessions are written in the inspector's file format** (`index.jsonl`, `http/NNNNNN.txt`),
-  so an agent reads a proxy session exactly as it reads an engine run.
+- **Sessions are written in a format designed to be read by people and agents**
+  (`index.jsonl`, `http/NNNNNN.txt`): plain files, read with ordinary tools.
 - **The site-facing client is `wreq`** (the former `rquest`). See "Findings".
 - **HTTP/3 comes late in the order**, for the reason under "HTTP/3".
 
@@ -66,8 +64,8 @@ Claude's calls, to be checked when reading:
 
 - Defeating certificate pinning in apps. A pinned app refuses our certificate; that needs
   instrumentation of the app. Pinned hosts can be passed through untouched.
-- Sharing code or browser profiles with other programs. Profiles elsewhere may be Go (`tls-client`);
-  this program's are whatever its Rust client provides. What it learns about a client is
+- Sharing code or browser profiles with other programs. This program's profiles are
+  whatever its Rust client provides. What it learns about a client is
   shown and exported as data, for a person to carry over.
 - Windows and Linux helpers for certificate trust and system proxy in the first stages. The
   proxy itself is portable; the helpers start with macOS, where the team works.
@@ -195,15 +193,15 @@ One directory with two layers (Claude's call):
   profile facts) and the bodies as untouched bytes in `raw/NNNNNN.req` / `.res`. Nothing is
   re-indented, cut or capped here. Reloading a session, HAR export, repeat and compose work
   from this layer.
-- **The readable rendering**, in the inspector's format, for people and agents:
+- **The readable rendering**, in a format designed for people and agents:
   `index.jsonl` with one line per exchange and `http/NNNNNN.txt` with the exchange as text
-  (JSON indented, long bodies cut with a note pointing at the raw file). The index uses
-  `client` and `host` where the inspector has `group` and `task`; `role` is `proxy`.
+  (JSON indented, long bodies cut with a note pointing at the raw file). The index names
+  each exchange's `client` and `host`; `role` is `proxy`.
 
-Added for the proxy: `tls/NNNNNN.txt` per client connection with ClientHello, JA3/JA4 and
-HTTP/2 settings; `ws/NNNNNN.txt` for WebSocket frames. The inspector's 2 MB body cap and 1 GB
-run limit do not apply; a session's size limit is a setting, off by default. Like the inspector's
-recordings it holds cookies and credentials in clear text and stays on the machine.
+Beside these: `tls/NNNNNN.txt` per client connection with ClientHello, JA3/JA4 and
+HTTP/2 settings; `ws/NNNNNN.txt` for WebSocket frames. There is no fixed body cap and no fixed
+run limit; a session's size limit is a setting, off by default. A session holds cookies and
+credentials in clear text and stays on the machine.
 
 ### Data API
 
@@ -264,7 +262,7 @@ entries to the window). Rules cover changing traffic; extending the window can f
 
 ### Window
 
-Built with Rune, in the visual language of the sibling app (colours, type, spacing, sidebar
+Built with Rune, in the visual language of an existing Rune app (colours, type, spacing, sidebar
 and table patterns), as its own window layout:
 
 ```
@@ -385,7 +383,7 @@ Each is planned and built on its own and is useful when it ends.
   JA4 in equals JA4 out.
 - Trust-store and system-proxy commands are tested for their undo and never run by tests
   against the developer's real keychain or network settings.
-- The window has headless scenes with canned sessions, as the sibling app does.
+- The window has headless scenes with canned sessions.
 
 ## Left to the builder
 
@@ -396,6 +394,6 @@ Each is planned and built on its own and is useful when it ends.
 
 ## Open for later
 
-- Generating a ready-made profile (for `wreq-util`, or Go code for another client) from a capture.
+- Generating a ready-made profile (for `wreq-util`, or code for another client) from a capture.
 - Browser-emulated HTTP/3 upstream, when the Rust client has it.
 - Windows and Linux helpers. Scripting beyond rules.

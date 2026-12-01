@@ -973,6 +973,8 @@ mod tests {
 
     const CONFIG: &str = "/tmp/geist test/config";
     const PROFILE: &str = "/tmp/geist test/config/browser-profile";
+    /// The user's own Google Chrome directory, where macOS keeps it, in a home of the tests' own.
+    const USERS_CHROME: &str = "/tmp/geist test/home/Library/Application Support/Google/Chrome";
     const PIN: &str = "qYVEz2yfwSf1Y0Gh+2hHrhW8sLSyVNkK2HR0E1NPgCg=";
 
     fn launch(hosts: H3Hosts) -> Launch {
@@ -1036,12 +1038,12 @@ mod tests {
             assert!(why.contains(says), "{what}: {why}");
         };
         refused("no BREAKPAD_DUMP_LOCATION", &|line| line.env.clear(), "BREAKPAD_DUMP_LOCATION");
-        refused("the user's own Crashpad", &|line| line.env[0].1 = "/Users/you/Library/Application Support/Google/Chrome/Crashpad".into(), "BREAKPAD_DUMP_LOCATION");
+        refused("the user's own Crashpad", &|line| line.env[0].1 = format!("{USERS_CHROME}/Crashpad"), "BREAKPAD_DUMP_LOCATION");
         refused("out of the profile by ..", &|line| line.env[0].1 = format!("{PROFILE}/../../Crashpad"), "BREAKPAD_DUMP_LOCATION");
         refused("said twice", &|line| line.env.push(("BREAKPAD_DUMP_LOCATION".into(), format!("{PROFILE}/Crashpad"))), "BREAKPAD_DUMP_LOCATION");
         refused("no profile", &|line| line.args.retain(|arg| !arg.starts_with("--user-data-dir")), "user-data-dir");
-        refused("a second profile, one dash", &|line| line.args.push("-user-data-dir=/Users/you/Library/Application Support/Google/Chrome".into()), "user-data-dir");
-        refused("another profile", &|line| line.args[0] = "--user-data-dir=/Users/you/Library/Application Support/Google/Chrome".into(), "user-data-dir");
+        refused("a second profile, one dash", &|line| line.args.push(format!("-user-data-dir={USERS_CHROME}")), "user-data-dir");
+        refused("another profile", &|line| line.args[0] = format!("--user-data-dir={USERS_CHROME}"), "user-data-dir");
         refused("no mock keychain", &|line| line.args.retain(|arg| arg != "--use-mock-keychain"), "use-mock-keychain");
         refused("a proxy may be used", &|line| line.args.retain(|arg| arg != "--no-proxy-server"), "no-proxy-server");
         refused("a proxy is named", &|line| line.args.push("--proxy-server=http://127.0.0.1:9999".into()), "proxy-server");

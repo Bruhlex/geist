@@ -745,12 +745,12 @@ fn a_rule_made_from_a_row_is_prefilled_and_set_only_when_saved() {
 fn original_and_changed_show_the_right_bytes() {
     let rules = json!({"version": 1, "rewrite": [{"match": {"path": "/api/*"}, "steps": [
         {"where": "request", "what": "header", "op": "set", "name": "X-Debug", "value": "on"},
-        {"where": "request", "what": "body", "op": "replace", "find": "l1", "value": "listing-two"},
+        {"where": "request", "what": "body", "op": "replace", "find": "o1", "value": "offer-two"},
         {"where": "response", "what": "status", "op": "set", "value": "202"},
         {"where": "response", "what": "body", "op": "replace", "find": "true", "value": "\"rewritten\""}]}]});
     let mut b = bench_with(rules, None);
     known(&mut b.s);
-    let sent_body = "{\"listing_id\":\"l1\"}";
+    let sent_body = "{\"offer_id\":\"o1\"}";
     let open = b.s.compose.new_draft();
     open.draft.method = "POST".into();
     open.draft.set_url(&b.site.url("/api/cart"));
@@ -770,7 +770,7 @@ fn original_and_changed_show_the_right_bytes() {
     assert_eq!(b.s.model.entry(seq).unwrap().rules, ["rewrite#0"]);
     // What really happened, for what the pages are held against.
     let (site_head, site_body) = b.site.seen.lock().unwrap()[0].clone();
-    assert!(site_head.contains("X-Debug: on") && site_body == b"{\"listing_id\":\"listing-two\"}", "{site_head}");
+    assert!(site_head.contains("X-Debug: on") && site_body == b"{\"offer_id\":\"offer-two\"}", "{site_head}");
     let reader = geist_core::session::Session::open(b.s.model.dir()).unwrap();
     assert_eq!(std::fs::read(reader.sent_body_path(seq)).unwrap(), site_body);
     let delivered = std::fs::read(reader.delivered_body_path(seq)).unwrap();
@@ -790,11 +790,11 @@ fn original_and_changed_show_the_right_bytes() {
     // Changed: the head and the body that left.
     b.s.detail.view.request_changed = true;
     let changed = page(&b.s, seq, Tab::Request);
-    assert_eq!((changed.changed, text_of(&changed).as_str()), (Some(true), "{\"listing_id\":\"listing-two\"}"));
+    assert_eq!((changed.changed, text_of(&changed).as_str()), (Some(true), "{\"offer_id\":\"offer-two\"}"));
     assert!(changed.notes[0].starts_with("Changed: this is what the rules made of it (head and body). The site saw this one."), "{:?}", changed.notes);
     b.s.detail.view.request = Viewer::Headers;
     let head = text_of(&page(&b.s, seq, Tab::Request));
-    assert!(head.starts_with(&format!("POST {}\n", b.site.url("/api/cart"))) && head.contains("X-Debug: on") && head.to_ascii_lowercase().contains("content-length: 28"), "{head}");
+    assert!(head.starts_with(&format!("POST {}\n", b.site.url("/api/cart"))) && head.contains("X-Debug: on") && head.to_ascii_lowercase().contains("content-length: 24"), "{head}");
 
     // Response: the site's own first; Changed is what the client got.
     b.s.detail.view.response = Viewer::Text;

@@ -165,7 +165,7 @@ The request is not sent anywhere; the answer is a file.
   without its body being read, and its connection ends.
 - The file is read as it is delivered — one piece (64 KiB) in memory at a time, over
   HTTP/1 and over HTTP/2 alike — and is opened anew for every request: change it, reload.
-- **No listings, no guessing.** A directory is `404`, with or without a trailing `/`;
+- **No directory index, no guessing.** A directory is `404`, with or without a trailing `/`;
   no `index.html` is tried. A file that is not there is `404`. The answer says `Map
   Local: there is no file for this request` and nothing of this machine's paths; the
   path that was looked for is in a note on the exchange.
